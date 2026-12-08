@@ -1,6 +1,6 @@
 //! Composition d'une frame : chrome (onglets, barre d'outils / sidebar), page, overlay.
 
-use imagine_core::{Bookmark, BrowserState, DownloadItem, EngineKind, PasswordMeta, InternalPage, LayoutMode, Lifecycle, ResolvedTheme, TabMeta};
+use imagine_core::{Bookmark, BrowserState, DownloadItem, EngineKind, InternalPage, LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta};
 use imagine_engine::{Rect, ReaderDocument};
 use imagine_gpu::{Color, DrawList, FontWeight, Quad, TextAlign};
 use imagine_platform::{format_bytes, MemorySnapshot};
@@ -47,6 +47,8 @@ pub struct RenderInput<'a> {
     pub reader_doc: Option<&'a ReaderDocument>,
     pub width: f32,
     pub height: f32,
+    /// Gouttière de redimensionnement à laisser autour du contenu.
+    pub resize_inset: f32,
     pub inline_overlay: bool,
     /// La fenêtre overlay est opaque (pas de surface transparente) : pas de marge d'ombre.
     pub overlay_opaque: bool,
@@ -61,8 +63,13 @@ pub struct FrameOutput {
     /// Rectangle exact du panneau overlay (sans marge d'ombre), en coordonnées fenêtre.
     pub overlay_panel_rect: Option<Rect>,
     pub content_rect: Rect,
+    /// Zone de dépôt des onglets, hors des contrôles de fenêtre.
+    pub tab_bar_rect: Rect,
+    /// Rectangles des onglets visibles, dans l'ordre de la liste.
+    pub tab_rects: Vec<(TabId, Rect)>,
     pub hit_boxes: Vec<HitBox>,
     pub overlay_hit_boxes: Vec<HitBox>,
+    inline_menu_backdrop: Option<(Rect, usize)>,
 }
 
 fn hit_in(boxes: &[HitBox], x: f32, y: f32) -> Option<UiAction> {
@@ -72,6 +79,9 @@ fn hit_in(boxes: &[HitBox], x: f32, y: f32) -> Option<UiAction> {
 impl FrameOutput {
     /// Action située sous `(x, y)` (coordonnées fenêtre) ; le dernier dessiné gagne.
     pub fn hit_test_main(&self, x: f32, y: f32) -> Option<UiAction> {
+        if let Some((_, start)) = self.inline_menu_backdrop.filter(|(rect, _)| contains(rect, x, y)) {
+            return hit_in(&self.hit_boxes[start..], x, y).or(Some(UiAction::ToggleMenu));
+        }
         hit_in(&self.hit_boxes, x, y)
     }
 
@@ -88,17 +98,25 @@ pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
 
 /// Variante réservant aussi la largeur du badge de zoom (affiché quand le zoom ≠ 100 %).
 fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool) -> Rect {
-    let left = 12.0 + 3.0 * 32.0 + 8.0;
-    let right = 12.0
-        + DOTS_W
-        + 8.0
-        + RAM_W
-        + 8.0
-        + if show_zoom { ZOOM_W + 8.0 } else { 0.0 }
-        + if show_reader { READER_W + 8.0 } else { 0.0 };
-    let avail = (width - left - right).max(120.0);
+    let right = toolbar_menu_rect(width).x
+        - if width >= 720.0 { RAM_W + 8.0 } else { 0.0 }
+        - if show_zoom && width >= 560.0 { ZOOM_W + 8.0 } else { 0.0 }
+        - if show_reader && width >= 560.0 { READER_W + 8.0 } else { 0.0 };
+    let end = (right - 8.0).max(0.0);
+    let left = (20.0 + toolbar_nav_count(width) as f32 * 32.0).min(end);
+    let avail = end - left;
     let w = avail.min(660.0);
     r(left + (avail - w) / 2.0, TAB_BAR_H + (TOOLBAR_H - 30.0) / 2.0, w, 30.0)
+}
+
+fn toolbar_nav_count(w: f32) -> usize {
+    if w >= 400.0 { 3 } else if w >= 300.0 { 2 } else { 0 }
+}
+
+fn toolbar_menu_rect(w: f32) -> Rect {
+    let width = DOTS_W.min(w);
+    let margin = 12.0_f32.min((w - width).max(0.0));
+    r(w - margin - width, TAB_BAR_H + 8.0, width, 28.0)
 }
 
 fn shows_reader(tab: Option<&TabMeta>) -> bool {
@@ -107,18 +125,36 @@ fn shows_reader(tab: Option<&TabMeta>) -> bool {
 
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let pal = ThemePalette::for_theme(input.theme);
-    let mut p = Painter::new(pal.chrome_bg, pal, input.ui.hovered_action.clone());
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
-    let vertical = input.browser.settings.layout == LayoutMode::Vertical;
+    let content_rect = r(0.0, 0.0, w, h);
+    let mut out = FrameOutput {
+        main_list: DrawList::new(pal.content_bg),
+        overlay_list: None,
+        overlay_rect: None,
+        overlay_panel_rect: None,
+        content_rect,
+        tab_bar_rect: Rect::default(),
+        tab_rects: Vec::new(),
+        hit_boxes: Vec::new(),
+        overlay_hit_boxes: Vec::new(),
+        inline_menu_backdrop: None,
+    };
+    if input.ui.content_fullscreen {
+        return out;
+    }
+
+    let mut p = Painter::new(pal.chrome_bg, pal, input.ui.hovered_action.clone());
+    let inset = input.resize_inset.max(0.0);
+    let vertical = input.browser.settings.layout == LayoutMode::Vertical && w >= 640.0 && h >= 360.0;
 
     let (mut cr, anchor) = if vertical {
-        let cr = r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0, h - 16.0);
-        draw_sidebar(&mut p, input, h);
+        let cr = r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0 - inset, h - 16.0 - inset);
+        out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out.tab_rects);
         (cr, Anchor::Vertical)
     } else {
-        draw_tab_bar(&mut p, input, w);
+        out.tab_bar_rect = draw_tab_bar(&mut p, input, w, h, &mut out.tab_rects);
         let bar = draw_toolbar(&mut p, input, w);
-        (r(0.0, TAB_BAR_H + TOOLBAR_H, w, h - TAB_BAR_H - TOOLBAR_H), Anchor::Horizontal(bar))
+        (r(inset, TAB_BAR_H + TOOLBAR_H, w - 2.0 * inset, h - TAB_BAR_H - TOOLBAR_H - inset), Anchor::Horizontal(bar))
     };
 
     // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
@@ -132,33 +168,16 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         cr.y += PASSWORD_BAR_H;
         cr.height = (cr.height - PASSWORD_BAR_H).max(0.0);
     }
-    let content_rect = cr;
-
-    draw_content(&mut p, input, content_rect, vertical);
-
-    let mut out = FrameOutput {
-        main_list: DrawList::default(),
-        overlay_list: None,
-        overlay_rect: None,
-        overlay_panel_rect: None,
-        content_rect,
-        hit_boxes: Vec::new(),
-        overlay_hit_boxes: Vec::new(),
-    };
+    out.content_rect = cr;
+    if cr.width > 0.0 && cr.height > 0.0 {
+        draw_content(&mut p, input, cr, vertical);
+    }
 
     let overlay = build_overlay(input, pal, anchor, w, h);
     if let Some((rect, panel, mut op)) = overlay {
         if input.inline_overlay {
             // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
-            let modal = true;
             let ctx = input.ui.context_menu.is_some();
-            let backdrop = if ctx {
-                UiAction::CloseContextMenu
-            } else if input.ui.omnibox_open {
-                UiAction::CloseOmnibox
-            } else {
-                UiAction::ToggleMenu
-            };
             if input.ui.omnibox_open && !ctx {
                 // Scrim subtil dans la couche overlay (sous le panneau, au-dessus de la page).
                 let alpha = if input.theme == ResolvedTheme::Dark { 0.30 } else { 0.08 };
@@ -166,8 +185,12 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
                 scrim.quad(r(0.0, 0.0, w, h), Color::from_hex_alpha(0x000000, alpha), 0.0);
                 p.append_as_overlay(scrim);
             }
-            if modal {
-                p.hit(r(0.0, 0.0, w, h), backdrop);
+            if ctx {
+                p.hit(content_rect, UiAction::CloseContextMenu);
+            } else if input.ui.omnibox_open {
+                p.hit(content_rect, UiAction::CloseOmnibox);
+            } else {
+                out.inline_menu_backdrop = Some((content_rect, p.hits.len()));
             }
             p.append_as_overlay(op);
         } else {
@@ -202,17 +225,18 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, w: 
         draw_context_menu(&mut op, menu, panel);
         panel
     } else if input.ui.omnibox_open {
-        let panel = match anchor {
+        let height = omnibox::panel_height(input.ui).min(h);
+        let (x, y, width) = match anchor {
             Anchor::Horizontal(bar) => {
-                let height = omnibox::panel_height(input.ui);
-                let pw = bar.width.max(560.0).min(w - 40.0);
-                r(bar.x + (bar.width - pw) / 2.0, TAB_BAR_H + 4.0, pw, height)
+                let width = bar.width.max(560.0).min((w - 40.0).max(w.min(120.0)));
+                (bar.x + (bar.width - width) / 2.0, TAB_BAR_H + 4.0, width)
             }
             Anchor::Vertical => {
-                let bw = 640.0_f32.min(w - 80.0).max(200.0);
-                r((w - bw) / 2.0, h * 0.18, bw, omnibox::panel_height(input.ui))
+                let width = 640.0_f32.min((w - 80.0).max(w.min(200.0)));
+                ((w - width) / 2.0, h * 0.18, width)
             }
         };
+        let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
         omnibox::draw_omnibox(&mut op, input, panel);
         panel
     } else if input.ui.menu_open {
@@ -318,26 +342,34 @@ fn draw_toast(p: &mut Painter, msg: &str, w: f32, h: f32) {
 
 const MENU_W: f32 = 248.0;
 const MENU_ITEM_H: f32 = 30.0;
-const MENU_ITEMS: usize = 11;
+const MENU_ITEMS: usize = 12;
 
-const CTX_W: f32 = 244.0;
-const CTX_PAD_Y: f32 = 6.0;
-const CTX_ITEM_H: f32 = 30.0;
+const MENU_PAD_Y: f32 = 6.0;
 const CTX_SEP_H: f32 = 7.0;
-const CTX_MARGIN: f32 = 8.0;
+const MENU_MARGIN: f32 = 8.0;
 
-/// Taille du menu contextuel (largeur fixe, hauteur selon les lignes et séparateurs).
-fn context_menu_size(menu: &ContextMenuState) -> (f32, f32) {
+fn context_menu_height(menu: &ContextMenuState) -> f32 {
     let seps = menu.items.iter().enumerate().filter(|(i, it)| *i > 0 && it.separator_before).count();
-    (CTX_W, 2.0 * CTX_PAD_Y + menu.items.len() as f32 * CTX_ITEM_H + seps as f32 * CTX_SEP_H)
+    2.0 * MENU_PAD_Y + menu.items.len() as f32 * MENU_ITEM_H + seps as f32 * CTX_SEP_H
 }
 
-/// Rectangle du menu contextuel, replacé pour ne jamais sortir de la fenêtre `w × h`.
+fn menu_width(w: f32) -> f32 {
+    MENU_W.min((w - 2.0 * MENU_MARGIN).max(120.0))
+}
+
+fn menu_height(natural_height: f32, h: f32) -> f32 {
+    natural_height.min(if h > 2.0 * MENU_MARGIN { h - 2.0 * MENU_MARGIN } else { h })
+}
+
+fn menu_position(position: f32, size: f32, extent: f32) -> f32 {
+    let upper = (extent - size - MENU_MARGIN).max(0.0);
+    position.clamp(MENU_MARGIN.min(upper), upper)
+}
+
 pub(crate) fn context_menu_rect(menu: &ContextMenuState, w: f32, h: f32) -> Rect {
-    let (mw, mh) = context_menu_size(menu);
-    let max_x = (w - mw - CTX_MARGIN).max(CTX_MARGIN);
-    let max_y = (h - mh - CTX_MARGIN).max(CTX_MARGIN);
-    r(menu.x.clamp(CTX_MARGIN, max_x), menu.y.clamp(CTX_MARGIN, max_y), mw, mh)
+    let mw = menu_width(w);
+    let mh = menu_height(context_menu_height(menu), h);
+    r(menu_position(menu.x, mw, w), menu_position(menu.y, mh, h), mw, mh)
 }
 
 fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
@@ -348,13 +380,18 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
             .with_shadow(pal.shadow, 24.0, 8.0),
     );
     p.hit(panel, UiAction::NoOp);
-    let mut y = panel.y + CTX_PAD_Y;
+    let scale = panel.height / context_menu_height(menu);
+    let mut y = panel.y + MENU_PAD_Y * scale;
+    let font_size = 13.0_f32.min(MENU_ITEM_H * scale - 2.0);
     for (i, item) in menu.items.iter().enumerate() {
         if i > 0 && item.separator_before {
-            p.separator_h(panel.x + 12.0, y + (CTX_SEP_H / 2.0).floor(), panel.width - 24.0);
-            y += CTX_SEP_H;
+            let sep_h = CTX_SEP_H * scale;
+            if sep_h >= 1.0 {
+                p.separator_h(panel.x + 12.0, y + (sep_h / 2.0).floor(), panel.width - 24.0);
+            }
+            y += sep_h;
         }
-        let row = r(panel.x + 6.0, y, panel.width - 12.0, CTX_ITEM_H);
+        let row = r(panel.x + 6.0, y, panel.width - 12.0, MENU_ITEM_H * scale);
         let enabled = !item.disabled;
         if enabled && p.is_hovered(&item.action) {
             p.quad(row, pal.overlay_selected, 7.0);
@@ -362,24 +399,30 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
         let color = if enabled { pal.text_primary } else { pal.text_muted };
         let sc_w = item.shortcut.as_ref().map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
         let label_w = (row.width - 20.0 - sc_w).max(0.0);
-        p.label(r(row.x + 10.0, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), 13.0, color);
-        if let Some(sc) = &item.shortcut {
-            p.text_ex(r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height), sc, 12.0, pal.text_muted, FontWeight::Regular, imagine_gpu::TextAlign::Right);
+        if font_size >= 8.0 {
+            p.label(r(row.x + 10.0, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), font_size, color);
+            if let Some(sc) = &item.shortcut {
+                p.text_ex(r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height), sc, font_size.min(12.0), pal.text_muted, FontWeight::Regular, TextAlign::Right);
+            }
         }
         if enabled {
             p.hit(row, item.action.clone());
         }
-        y += CTX_ITEM_H;
+        y += row.height;
     }
 }
 
+const MENU_H: f32 = MENU_ITEMS as f32 * MENU_ITEM_H + 2.0 * MENU_PAD_Y;
+
 fn menu_rect(vertical: bool, w: f32, h: f32) -> Rect {
-    let mh = MENU_ITEMS as f32 * MENU_ITEM_H + 12.0;
-    if vertical {
-        r(12.0, h - 44.0 - mh - 4.0, MENU_W, mh)
+    let mw = menu_width(w);
+    let mh = menu_height(MENU_H, h);
+    let (x, y) = if vertical {
+        (12.0, h - 44.0 - mh - 4.0)
     } else {
-        r(w - MENU_W - 12.0, TAB_BAR_H + TOOLBAR_H - 6.0, MENU_W, mh)
-    }
+        (w - mw - 12.0, TAB_BAR_H + TOOLBAR_H - 6.0)
+    };
+    r(menu_position(x, mw, w), menu_position(y, mh, h), mw, mh)
 }
 
 fn draw_menu(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
@@ -395,6 +438,7 @@ fn draw_menu(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
         LayoutMode::Vertical => "Onglets horizontaux",
     };
     let items: [(&str, UiAction); MENU_ITEMS] = [
+        ("Nouvelle fenêtre", UiAction::NewWindow),
         (layout_label, UiAction::ToggleLayout),
         ("Thème", UiAction::CycleTheme),
         ("Mode Lecture", UiAction::ToggleReaderMode),
@@ -407,12 +451,19 @@ fn draw_menu(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
         ("Moniteur Mémoire", UiAction::OpenInternalPage(InternalPage::Memory)),
         ("Réglages", UiAction::OpenInternalPage(InternalPage::Settings)),
     ];
+    let scale = panel.height / MENU_H;
+    let row_h = MENU_ITEM_H * scale;
+    let font_size = 13.0_f32.min(row_h - 2.0);
     for (i, (label, action)) in items.into_iter().enumerate() {
-        let row = r(panel.x + 6.0, panel.y + 6.0 + i as f32 * MENU_ITEM_H, panel.width - 12.0, MENU_ITEM_H);
+        let row = r(panel.x + 6.0, panel.y + MENU_PAD_Y * scale + i as f32 * row_h, panel.width - 12.0, row_h);
         if p.is_hovered(&action) {
             p.quad(row, pal.overlay_selected, 8.0);
         }
-        p.label(r(row.x + 12.0, row.y, row.width - 24.0, row.height), label, 13.0, pal.text_primary);
+        if font_size >= 8.0 {
+            let width = row.width - 24.0;
+            let label = truncate(label, (width / (font_size * 0.56)) as usize);
+            p.label(r(row.x + 12.0, row.y, width, row.height), &label, font_size, pal.text_primary);
+        }
         p.hit(row, action);
     }
 }
@@ -470,49 +521,106 @@ fn draw_window_controls(p: &mut Painter, right: f32, top: f32, bw: f32, bh: f32)
     p.icon_button(r(x0 + 2.0 * bw, top, bw, bh), "×", c, UiAction::WindowClose);
 }
 
-fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32) {
+fn visible_tabs(browser: &BrowserState, capacity: usize) -> std::ops::Range<usize> {
+    let count = browser.tabs.len().min(capacity);
+    let active = browser.tabs.iter().position(|tab| Some(tab.id) == browser.active_tab).unwrap_or(0);
+    let start = active.saturating_sub(count / 2).min(browser.tabs.len() - count);
+    start..start + count
+}
+
+fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, compact: bool, show_close: bool) {
     let pal = p.pal;
-    p.quad(r(0.0, 0.0, w, TAB_BAR_H), pal.chrome_bg, 0.0);
-    p.hit(r(0.0, 0.0, w, TAB_BAR_H), UiAction::StartWindowDrag);
+    let active = input.browser.active_tab == Some(tab.id);
+    let action = UiAction::ActivateTab(tab.id);
+    if input.ui.dragging_tab == Some(tab.id) {
+        p.bordered(rc, pal.surface_hover.with_alpha(0.65), 8.0, pal.accent_bright);
+    } else if active {
+        p.bordered(rc, pal.surface, 8.0, pal.border);
+    } else if p.is_hovered(&action) {
+        p.quad(rc, pal.surface_hover, 8.0);
+    }
+    p.hit(rc, action);
+
+    if rc.width >= 22.0 {
+        let icon_x = if !compact { 10.0 } else if show_close { 4.0 } else { (rc.width - 16.0) / 2.0 };
+        tab_icon(p, tab, r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0));
+    }
+    if !compact {
+        let title_w = (rc.width - 60.0).max(0.0);
+        let color = if active { pal.text_primary } else { pal.text_secondary };
+        p.label(r(rc.x + 34.0, rc.y, title_w, rc.height), &truncate(&tab_title(tab), (title_w / 7.0) as usize), 12.5, color);
+    }
+    if show_close {
+        let right = if compact { 22.0 } else { 24.0 };
+        p.icon_button(r(rc.x + rc.width - right, rc.y + (rc.height - 20.0) / 2.0, 20.0, 20.0), "×", pal.text_muted, UiAction::CloseTab(tab.id));
+    }
+}
+
+fn draw_tab_drop_indicator(
+    p: &mut Painter,
+    index: Option<usize>,
+    first: usize,
+    bar: Rect,
+    tabs: &[(TabId, Rect)],
+    vertical: bool,
+) {
+    let Some(index) = index else { return };
+    let next = tabs.get(index.saturating_sub(first)).map(|(_, rect)| *rect);
+    let last = tabs.last().map(|(_, rect)| *rect);
+    let marker = if vertical {
+        let y = next.map_or_else(|| last.map_or(bar.y, |tab| tab.y + tab.height), |tab| tab.y);
+        r(bar.x, (y - 1.0).clamp(bar.y, bar.y + (bar.height - 2.0).max(0.0)), bar.width, 2.0_f32.min(bar.height))
+    } else {
+        let x = next.map_or_else(|| last.map_or(bar.x, |tab| tab.x + tab.width), |tab| tab.x);
+        let height = 28.0_f32.min(bar.height);
+        r((x - 1.0).clamp(bar.x, bar.x + (bar.width - 2.0).max(0.0)), (bar.height - height) / 2.0, 2.0_f32.min(bar.width), height)
+    };
+    p.quad(marker, p.pal.accent_bright, 0.0);
+}
+
+fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, tab_rects: &mut Vec<(TabId, Rect)>) -> Rect {
+    let pal = p.pal;
+    let height = TAB_BAR_H.min(h);
+    let chrome = r(0.0, 0.0, w, height);
+    p.quad(chrome, pal.chrome_bg, 0.0);
+    p.hit(chrome, UiAction::StartWindowDrag);
     let (left, right) = match input.platform {
         PlatformChrome::MacOs => (MAC_TRAFFIC_LIGHTS_W, 8.0),
         PlatformChrome::Windows => (8.0, 3.0 * WIN_BTN_H),
     };
-    if input.platform == PlatformChrome::Windows {
-        draw_window_controls(p, w, 0.0, WIN_BTN_H, WIN_BTN_H);
-    }
-    let tabs = &input.browser.tabs;
-    let n = tabs.len().max(1) as f32;
-    let avail = (w - left - right - 40.0).max(60.0);
-    let tab_w = (avail / n).clamp(60.0, 220.0);
-    let mut x = left;
-    for tab in tabs {
-        let active = input.browser.active_tab == Some(tab.id);
-        let rc = r(x, 5.0, tab_w - 6.0, 28.0);
-        if active {
-            p.push_quad(Quad::rounded(rc.x, rc.y, rc.width, rc.height, pal.surface, 8.0).with_border(pal.border, 1.0));
-        } else if p.is_hovered(&UiAction::ActivateTab(tab.id)) {
-            p.quad(rc, pal.surface_hover, 8.0);
+    let avail_total = (w - left - right).max(0.0);
+    let bar = r(left.min(w), 0.0, avail_total, height);
+    let plus = avail_total >= 40.0;
+    let avail_tabs = avail_total - if plus { 32.0 } else { 0.0 };
+    let capacity = ((avail_tabs / 32.0) as usize).max(usize::from(avail_tabs > 0.0));
+    let visible = visible_tabs(input.browser, capacity);
+    let tab_w = (avail_tabs / visible.len().max(1) as f32).min(220.0);
+    let tab_h = 28.0_f32.min(height);
+    let y = (height - tab_h) / 2.0;
+    if height >= 28.0 {
+        for (i, tab) in input.browser.tabs[visible.clone()].iter().enumerate() {
+            let x = left + i as f32 * tab_w;
+            let rc = r(x, y, tab_w - 4.0_f32.min(tab_w / 4.0), tab_h);
+            let compact = tab_w < 72.0;
+            let show_close = !compact || (tab_w >= 46.0 && input.browser.active_tab == Some(tab.id));
+            draw_tab(p, input, tab, rc, compact, show_close);
+            tab_rects.push((tab.id, rc));
         }
-        p.hit(rc, UiAction::ActivateTab(tab.id));
-        tab_icon(p, tab, r(rc.x + 10.0, rc.y + 6.0, 16.0, 16.0));
-        let title_w = (rc.width - 10.0 - 16.0 - 8.0 - 26.0).max(0.0);
-        let color = if active { pal.text_primary } else { pal.text_secondary };
-        p.label(
-            r(rc.x + 34.0, rc.y, title_w, rc.height),
-            &truncate(&tab_title(tab), (title_w / 7.0) as usize),
-            12.5,
-            color,
-        );
-        p.icon_button(r(rc.x + rc.width - 24.0, rc.y + 4.0, 20.0, 20.0), "×", pal.text_muted, UiAction::CloseTab(tab.id));
-        x += tab_w;
+        if plus {
+            let x = bar.x + (visible.len() as f32 * tab_w).min(avail_tabs);
+            p.icon_button(r(x + 2.0, y, 28.0, tab_h), "+", pal.text_secondary, UiAction::NewTab);
+        }
+        draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, bar, tab_rects, false);
     }
-    p.icon_button(r(x + 2.0, 5.0, 28.0, 28.0), "+", pal.text_secondary, UiAction::NewTab);
+    if input.platform == PlatformChrome::Windows {
+        draw_window_controls(p, w, 0.0, WIN_BTN_H.min(w / 3.0), height);
+    }
+    bar
 }
 
 // ───────────────────────────── Barre d'outils ─────────────────────────────
 
-fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f32, step: f32) {
+fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f32, step: f32, full: bool) {
     let pal = p.pal;
     let tab = input.browser.active_tab_meta();
     let back = tab.is_some_and(|t| t.can_go_back);
@@ -528,11 +636,14 @@ fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f
         }
     };
     mk(p, 0.0, "<", dim(back), UiAction::GoBack, back);
-    mk(p, 1.0, ">", dim(fwd), UiAction::GoForward, fwd);
+    if full {
+        mk(p, 1.0, ">", dim(fwd), UiAction::GoForward, fwd);
+    }
+    let reload = if full { 2.0 } else { 1.0 };
     if loading {
-        mk(p, 2.0, "✕", pal.text_secondary, UiAction::StopLoading, true);
+        mk(p, reload, "✕", pal.text_secondary, UiAction::StopLoading, true);
     } else {
-        mk(p, 2.0, "↻", pal.text_secondary, UiAction::Reload, true);
+        mk(p, reload, "↻", pal.text_secondary, UiAction::Reload, true);
     }
 }
 
@@ -545,35 +656,52 @@ fn ram_badge(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     p.hit(rc, action);
 }
 
-fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
+fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
+    if bar.width <= 0.0 {
+        return;
+    }
     let pal = p.pal;
-    p.quad(r(0.0, TAB_BAR_H, w, TOOLBAR_H), pal.toolbar_bg, 0.0);
-    p.separator_h(0.0, TAB_BAR_H + TOOLBAR_H - 1.0, w);
-    let y = TAB_BAR_H + 8.0;
-    nav_buttons(p, input, 12.0, y, 28.0, 32.0);
-
-    let tab = input.browser.active_tab_meta();
-    let reader = shows_reader(tab);
-    let zoomed = tab.is_some_and(|t| (t.zoom_factor - 1.0).abs() > 0.01);
-    let bar = address_bar_rect_ex(w, reader, zoomed);
     p.bordered(bar, pal.surface_alt, bar.height / 2.0, pal.border);
     p.hit(bar, UiAction::OpenOmnibox);
+    if input.ui.omnibox_open && input.inline_overlay {
+        return;
+    }
+    let tab = input.browser.active_tab_meta();
     let is_web = tab.is_some_and(|t| t.url.starts_with("http://") || t.url.starts_with("https://"));
-    if !(input.ui.omnibox_open && input.inline_overlay) {
+    if is_web && bar.width >= 120.0 {
+        let badge = r(bar.x + 6.0, bar.y + 3.0, 26.0, bar.height - 6.0);
+        p.icon_button(badge, "↗", pal.text_muted, UiAction::DragCurrentUrl);
+    } else if bar.width >= 32.0 {
         p.magnifier(bar.x + 14.0, bar.y + (bar.height - 15.0) / 2.0, pal.text_muted);
-        let (text, color) = match tab {
-            Some(t) if t.url != InternalPage::NewTab.url() && !t.url.is_empty() => (t.url.clone(), pal.text_primary),
-            _ => ("Rechercher sur Google ou saisir une URL".to_string(), pal.text_muted),
-        };
-        let tw = bar.width - 44.0 - if is_web { 34.0 } else { 0.0 };
-        p.label(r(bar.x + 38.0, bar.y, tw, bar.height), &truncate(&text, (tw / 7.5) as usize), 13.0, color);
     }
 
-    if is_web && !(input.ui.omnibox_open && input.inline_overlay) {
+    let show_page_actions = is_web && bar.width >= 220.0;
+    let password = input.data.matching_passwords.first();
+    let show_key = password.is_none() && input.browser.settings.sync_os_keychain;
+    let mut text_right = bar.x + bar.width - 6.0;
+    if show_page_actions {
+        text_right -= 30.0;
+        if password.is_some() {
+            text_right -= 66.0;
+        } else if show_key {
+            text_right -= 38.0;
+        }
+    }
+    let text_x = bar.x + 38.0;
+    let tw = (text_right - text_x).max(0.0);
+    if tw >= 7.5 {
+        let (text, color) = match tab {
+            Some(t) if t.url != InternalPage::NewTab.url() && !t.url.is_empty() => (t.url.as_str(), pal.text_primary),
+            _ => ("Rechercher sur Google ou saisir une URL", pal.text_muted),
+        };
+        p.label(r(text_x, bar.y, tw, bar.height), &truncate(text, (tw / 7.5) as usize), 13.0, color);
+    }
+
+    if show_page_actions {
         let star = r(bar.x + bar.width - 32.0, bar.y + 3.0, 26.0, 24.0);
         let (glyph, c) = if input.data.active_bookmarked { ("★", pal.accent_bright) } else { ("☆", pal.text_muted) };
         p.icon_button(star, glyph, c, UiAction::ToggleBookmark);
-        if input.data.matching_passwords.is_empty() && input.browser.settings.sync_os_keychain {
+        if show_key {
             let key = r(star.x - 4.0 - 34.0, bar.y + 4.0, 34.0, 22.0);
             let action = UiAction::LookupOsKeychain;
             if p.is_hovered(&action) {
@@ -583,7 +711,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
             p.centered(key, "Clé", 11.0, pal.text_muted, FontWeight::Medium);
             p.hit(key, action);
         }
-        if let Some(m) = input.data.matching_passwords.first() {
+        if let Some(m) = password {
             let fill = r(star.x - 4.0 - 62.0, bar.y + 4.0, 62.0, 22.0);
             let action = UiAction::AutofillPassword(m.id);
             if p.is_hovered(&action) {
@@ -594,14 +722,34 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
             p.hit(fill, action);
         }
     }
+}
+
+fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
+    let pal = p.pal;
+    p.quad(r(0.0, TAB_BAR_H, w, TOOLBAR_H), pal.toolbar_bg, 0.0);
+    p.separator_h(0.0, TAB_BAR_H + TOOLBAR_H - 1.0, w);
+    let nav_count = toolbar_nav_count(w);
+    if nav_count > 0 {
+        nav_buttons(p, input, 12.0, TAB_BAR_H + 8.0, 28.0, 32.0, nav_count == 3);
+    }
+
+    let tab = input.browser.active_tab_meta();
+    let show_ram = w >= 720.0;
+    let show_reader = shows_reader(tab) && w >= 560.0;
+    let zoomed = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01 && w >= 560.0);
+    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some());
+    draw_address_bar(p, input, bar);
 
     // Contrôles ancrés au bord droit.
-    let dots = r(w - 12.0 - DOTS_W, y, DOTS_W, 28.0);
+    let dots = toolbar_menu_rect(w);
     p.icon_button(dots, "•••", pal.text_secondary, UiAction::ToggleMenu);
-    let ram = r(dots.x - 8.0 - RAM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, RAM_W, 24.0);
-    ram_badge(p, input, ram);
-    let mut left_edge = ram.x;
-    if let Some(t) = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01) {
+    let mut left_edge = dots.x;
+    if show_ram {
+        let ram = r(left_edge - 8.0 - RAM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, RAM_W, 24.0);
+        ram_badge(p, input, ram);
+        left_edge = ram.x;
+    }
+    if let Some(t) = zoomed {
         let rc = r(left_edge - 8.0 - ZOOM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, ZOOM_W, 24.0);
         let action = UiAction::ResetZoom;
         let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.badge_bg };
@@ -610,7 +758,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
         p.hit(rc, action);
         left_edge = rc.x;
     }
-    if reader {
+    if show_reader {
         let rc = r(left_edge - 8.0 - READER_W, TAB_BAR_H + (TOOLBAR_H - 26.0) / 2.0, READER_W, 26.0);
         p.bordered(rc, pal.surface_alt, 8.0, pal.border);
         let active = tab.is_some_and(|t| t.engine == EngineKind::Reader);
@@ -629,24 +777,16 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
 
 // ───────────────────────────── Sidebar ─────────────────────────────
 
-fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32) {
+fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mut Vec<(TabId, Rect)>) -> Rect {
     let pal = p.pal;
     p.quad(r(0.0, 0.0, SIDEBAR_W, h), pal.chrome_bg, 0.0);
     p.hit(r(0.0, 0.0, SIDEBAR_W, TAB_BAR_H), UiAction::StartWindowDrag);
-    match input.platform {
-        PlatformChrome::MacOs => nav_buttons(p, input, MAC_TRAFFIC_LIGHTS_W, 5.0, 28.0, 30.0),
-        PlatformChrome::Windows => {
-            nav_buttons(p, input, 8.0, 5.0, 28.0, 30.0);
-            draw_window_controls(p, SIDEBAR_W, 0.0, WIN_BTN_V, TAB_BAR_H);
-        }
-    }
+    let nav_x = if input.platform == PlatformChrome::MacOs { MAC_TRAFFIC_LIGHTS_W } else { 8.0 };
+    nav_buttons(p, input, nav_x, 5.0, 28.0, 30.0, true);
 
     // Champ de recherche pilule.
     let field = r(12.0, TAB_BAR_H + 8.0, SIDEBAR_W - 24.0, 32.0);
-    p.bordered(field, pal.surface_alt, 16.0, pal.border);
-    p.magnifier(field.x + 14.0, field.y + 9.0, pal.text_muted);
-    p.label(r(field.x + 38.0, field.y, field.width - 44.0, field.height), "Rechercher sur Google", 13.0, pal.text_muted);
-    p.hit(field, UiAction::OpenOmnibox);
+    draw_address_bar(p, input, field);
 
     // Raccourcis épinglés : grille de 4 tuiles.
     let gap = 8.0;
@@ -664,31 +804,21 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32) {
     // Liste d'onglets.
     let bottom = h - 44.0;
     let mut y = sep_y + 10.0;
-    for tab in &input.browser.tabs {
-        if y + 34.0 > bottom - 40.0 {
-            break;
-        }
-        let active = input.browser.active_tab == Some(tab.id);
-        let rc = r(10.0, y, SIDEBAR_W - 20.0, 34.0);
-        if active {
-            p.push_quad(Quad::rounded(rc.x, rc.y, rc.width, rc.height, pal.surface, 8.0).with_border(pal.border, 1.0));
-        } else if p.is_hovered(&UiAction::ActivateTab(tab.id)) {
-            p.quad(rc, pal.surface_hover, 8.0);
-        }
-        p.hit(rc, UiAction::ActivateTab(tab.id));
-        tab_icon(p, tab, r(rc.x + 10.0, rc.y + 9.0, 16.0, 16.0));
-        let title_w = rc.width - 36.0 - 30.0;
-        let color = if active { pal.text_primary } else { pal.text_secondary };
-        p.label(r(rc.x + 36.0, rc.y, title_w, rc.height), &truncate(&tab_title(tab), (title_w / 7.0) as usize), 12.5, color);
-        p.icon_button(r(rc.x + rc.width - 28.0, rc.y + 7.0, 20.0, 20.0), "×", pal.text_muted, UiAction::CloseTab(tab.id));
+    let tab_bar = r(10.0, y, SIDEBAR_W - 20.0, bottom - y);
+    let visible = visible_tabs(input.browser, ((tab_bar.height - 36.0) / 38.0) as usize);
+    for tab in &input.browser.tabs[visible.clone()] {
+        let rc = r(tab_bar.x, y, tab_bar.width, 34.0);
+        draw_tab(p, input, tab, rc, false, true);
+        tab_rects.push((tab.id, rc));
         y += 38.0;
     }
-    let new_row = r(10.0, y, SIDEBAR_W - 20.0, 34.0);
+    let new_row = r(tab_bar.x, y, tab_bar.width, 34.0);
     if p.is_hovered(&UiAction::NewTab) {
         p.quad(new_row, pal.surface_hover, 8.0);
     }
     p.label(r(new_row.x + 12.0, new_row.y, new_row.width - 12.0, new_row.height), "+  Nouvel onglet", 12.5, pal.text_secondary);
     p.hit(new_row, UiAction::NewTab);
+    draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, tab_bar, tab_rects, true);
 
     // Barre inférieure.
     p.separator_h(0.0, bottom, SIDEBAR_W);
@@ -703,6 +833,10 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32) {
     p.push_quad(Quad::rounded(tg.x + 7.0, tg.y + 8.0, 20.0, 16.0, imagine_gpu::Color::TRANSPARENT, 4.0).with_border(pal.text_secondary, 1.5));
     p.quad(r(tg.x + 13.0, tg.y + 8.0, 1.5, 16.0), pal.text_secondary, 0.0);
     p.hit(tg, UiAction::ToggleLayout);
+    if input.platform == PlatformChrome::Windows {
+        draw_window_controls(p, SIDEBAR_W, 0.0, WIN_BTN_V, TAB_BAR_H);
+    }
+    tab_bar
 }
 
 // ───────────────────────────── Contenu ─────────────────────────────

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use imagine_core::{
     default_shortcuts, extract_origin, AppSettings, Bookmark, EngineKind, ImportedCookie,
@@ -44,7 +45,7 @@ pub struct HistoryEntry {
     pub last_visited_ms: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedTab {
     pub url: String,
     pub title: String,
@@ -53,10 +54,31 @@ pub struct SavedTab {
     pub scroll_y: f64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl PartialEq for SavedTab {
+    fn eq(&self, other: &Self) -> bool {
+        // Traite les positions NaN comme équivalentes pour garantir la réflexivité de Eq.
+        self.url == other.url
+            && self.title == other.title
+            && self.engine == other.engine
+            && self.pinned == other.pinned
+            && (self.scroll_y == other.scroll_y
+                || (self.scroll_y.is_nan() && other.scroll_y.is_nan()))
+    }
+}
+
+impl Eq for SavedTab {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTab>,
     pub active_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindows {
+    pub version: u32,
+    pub windows: Vec<SavedSession>,
+    pub focused: usize,
 }
 
 pub struct Storage {
@@ -650,11 +672,18 @@ impl Storage {
     }
 
     fn write_json<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> StorageResult<()> {
+        static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
         let Some(dir) = &self.dir else { return Ok(()) };
         let bytes = serde_json::to_vec_pretty(value)?;
-        let tmp = dir.join(format!("{name}.tmp"));
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, dir.join(name))?;
+        let process = std::process::id();
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{name}.{process}.{id}.tmp"));
+        let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dir.join(name)));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result?;
         Ok(())
     }
 
@@ -681,6 +710,22 @@ impl Storage {
 
     pub fn save_session(&self, session: &SavedSession) -> StorageResult<()> {
         self.write_json("session.json", session)
+    }
+
+    pub fn save_windows_session(&self, session: &SavedWindows) -> StorageResult<()> {
+        self.write_json("sessions.json", session)
+    }
+
+    pub fn load_windows_session(&self) -> Option<SavedWindows> {
+        self.read_json::<SavedWindows>("sessions.json")
+            .filter(|session| !session.windows.is_empty())
+            .or_else(|| {
+                self.load_session().map(|session| SavedWindows {
+                    version: 1,
+                    windows: vec![session],
+                    focused: 0,
+                })
+            })
     }
 }
 
@@ -852,8 +897,80 @@ mod tests {
         assert_eq!(s.load_shortcuts(), sc);
         assert_eq!(s.load_session(), Some(sess));
         assert_eq!(s.recent_history(5).unwrap().len(), 1);
-        assert!(!d.join("settings.json.tmp").exists());
+        assert!(fs::read_dir(&d)
+            .unwrap()
+            .all(|entry| entry.unwrap().path().extension() != Some("tmp".as_ref())));
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn windows_session_roundtrip_takes_priority_over_legacy_session() {
+        let dir = tmpdir("windows-session");
+        let storage = Storage::open_at(&dir).unwrap();
+        let first = SavedSession {
+            tabs: vec![SavedTab {
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                engine: EngineKind::WebView,
+                pinned: true,
+                scroll_y: 12.5,
+            }],
+            active_index: 0,
+        };
+        let mut second = first.clone();
+        second.tabs[0].url = "https://doc.rust-lang.org".into();
+        let session = SavedWindows {
+            version: 1,
+            windows: vec![first.clone(), second],
+            focused: 1,
+        };
+        storage.save_session(&first).unwrap();
+        storage.save_windows_session(&session).unwrap();
+        drop(storage);
+
+        let storage = Storage::open_at(&dir).unwrap();
+        assert_eq!(storage.load_windows_session().as_ref(), Some(&session));
+        assert_eq!(storage.load_session(), Some(first));
+        let bytes = fs::read(dir.join("sessions.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<SavedWindows>(&bytes).unwrap(),
+            session
+        );
+        drop(storage);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_session_falls_back_to_single_window() {
+        let dir = tmpdir("legacy-session");
+        let storage = Storage::open_at(&dir).unwrap();
+        let legacy = SavedSession {
+            tabs: vec![SavedTab {
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                engine: EngineKind::WebView,
+                pinned: false,
+                scroll_y: 120.0,
+            }],
+            active_index: 0,
+        };
+        assert_eq!(storage.load_windows_session(), None);
+        storage.save_session(&legacy).unwrap();
+        let expected = SavedWindows {
+            version: 1,
+            windows: vec![legacy],
+            focused: 0,
+        };
+        assert_eq!(storage.load_windows_session().as_ref(), Some(&expected));
+        for contents in ["", "{oops", r#"{"version":1,"windows":[],"focused":0}"#] {
+            fs::write(dir.join("sessions.json"), contents).unwrap();
+            assert_eq!(storage.load_windows_session().as_ref(), Some(&expected));
+        }
+        let memory = Storage::open_in_memory().unwrap();
+        memory.save_windows_session(&expected).unwrap();
+        assert_eq!(memory.load_windows_session(), None);
+        drop(storage);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,6 +1,51 @@
 //! Chrome de fenêtre et overlay (dispatch par OS).
 
-use winit::window::Window;
+use winit::window::{ResizeDirection, Window};
+
+/// Détecte le coin ou le bord de redimensionnement à la position du pointeur.
+/// Si des zones se chevauchent, privilégie les côtés les plus proches.
+pub fn resize_direction(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    edge: f32,
+    corner: f32,
+) -> Option<ResizeDirection> {
+    if width <= 0.0
+        || height <= 0.0
+        || edge <= 0.0
+        || !(0.0..=width).contains(&x)
+        || !(0.0..=height).contains(&y)
+    {
+        return None;
+    }
+
+    use ResizeDirection::*;
+
+    let right = width - x;
+    let bottom = height - y;
+    let horizontal = x.min(right);
+    let vertical = y.min(bottom);
+    let west = x <= right;
+    let north = y <= bottom;
+
+    if horizontal <= corner && vertical <= corner {
+        return Some(match (west, north) {
+            (true, true) => NorthWest,
+            (false, true) => NorthEast,
+            (true, false) => SouthWest,
+            (false, false) => SouthEast,
+        });
+    }
+    if vertical <= horizontal && vertical <= edge {
+        return Some(if north { North } else { South });
+    }
+    if horizontal <= edge {
+        return Some(if west { West } else { East });
+    }
+    None
+}
 
 /// Configure la fenêtre principale (barre de titre transparente sur macOS).
 pub fn configure_main_window(window: &Window) {
@@ -39,4 +84,44 @@ pub fn focus_chrome(window: &Window) {
     #[cfg(target_os = "windows")]
     crate::windows::focus_chrome(window);
     window.focus_window();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ResizeDirection::*;
+
+    #[test]
+    fn detects_corners_edges_and_interior() {
+        let cases = [
+            ((10.0, 10.0), Some(NorthWest)),
+            ((90.0, 10.0), Some(NorthEast)),
+            ((10.0, 70.0), Some(SouthWest)),
+            ((90.0, 70.0), Some(SouthEast)),
+            ((50.0, 4.0), Some(North)),
+            ((50.0, 76.0), Some(South)),
+            ((4.0, 40.0), Some(West)),
+            ((96.0, 40.0), Some(East)),
+            ((50.0, 40.0), None),
+            ((-1.0, 40.0), None),
+        ];
+        for ((x, y), expected) in cases {
+            assert_eq!(resize_direction(x, y, 100.0, 80.0, 4.0, 10.0), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_dimensions_and_resolves_overlapping_zones() {
+        assert_eq!(resize_direction(0.0, 0.0, 0.0, 80.0, 4.0, 10.0), None);
+        assert_eq!(resize_direction(0.0, 0.0, 100.0, 0.0, 4.0, 10.0), None);
+        assert_eq!(resize_direction(0.0, 0.0, 100.0, 80.0, 0.0, 10.0), None);
+        assert_eq!(
+            resize_direction(5.0, 5.0, 6.0, 6.0, 4.0, 10.0),
+            Some(SouthEast)
+        );
+        assert_eq!(
+            resize_direction(5.0, 40.0, 6.0, 80.0, 4.0, 10.0),
+            Some(East)
+        );
+    }
 }

@@ -25,6 +25,11 @@ pub enum UiAction {
     ActivateTab(TabId),
     CloseTab(TabId),
     NewTab,
+    NewWindow,
+    DetachTabToNewWindow(TabId),
+    MoveTabToWindow { tab: TabId, window_key: u32 },
+    OpenUrlInNewWindow(String),
+    DragCurrentUrl,
     GoBack,
     GoForward,
     Reload,
@@ -130,6 +135,10 @@ pub struct HitBox {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiState {
+    pub content_fullscreen: bool,
+    pub dragging_tab: Option<TabId>,
+    /// Position d'insertion dans la liste complète des onglets.
+    pub tab_drop_index: Option<usize>,
     pub omnibox_open: bool,
     pub omnibox_input: String,
     /// Index en `char`, toujours `<= omnibox_input.chars().count()`.

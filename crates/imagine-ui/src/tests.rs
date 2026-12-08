@@ -1,5 +1,5 @@
 use imagine_core::{BrowserState, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId};
-use imagine_engine::{ReaderBlock, ReaderDocument};
+use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::TextAlign;
 use imagine_platform::MemorySnapshot;
 use imagine_search::{Suggestion, SuggestionKind};
@@ -29,18 +29,29 @@ fn frame(
     doc: Option<&ReaderDocument>,
 ) -> FrameOutput {
     build_frame(&RenderInput {
-        browser: b,
-        ui,
         theme,
         platform,
-        memory: mem(),
         reader_doc: doc,
+        inline_overlay: inline,
+        ..test_input(b, ui)
+    })
+}
+
+fn test_input<'a>(b: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
+    RenderInput {
+        browser: b,
+        ui,
+        theme: ResolvedTheme::Light,
+        platform: PlatformChrome::MacOs,
+        memory: mem(),
+        reader_doc: None,
         width: 1280.0,
         height: 800.0,
-        inline_overlay: inline,
+        resize_inset: 0.0,
+        inline_overlay: false,
         overlay_opaque: false,
         data: PageData::default(),
-    })
+    }
 }
 
 fn browser(layout: LayoutMode) -> BrowserState {
@@ -80,6 +91,181 @@ fn content_rect_all_combinations() {
             assert_eq!((f.content_rect.x, f.content_rect.y, f.content_rect.width, f.content_rect.height), (248.0, 8.0, 1024.0, 784.0));
             // La chrome (sidebar) ne chevauche pas le contenu.
             assert!(f.content_rect.x >= 240.0);
+        }
+    }
+}
+
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.width && b.x < a.x + a.width
+        && a.y < b.y + b.height && b.y < a.y + a.height
+}
+
+#[test]
+fn responsive_chrome_handles_small_windows_with_overlays() {
+    let mut omnibox = UiState::default();
+    omnibox.open_omnibox("https://example.com");
+    omnibox.omnibox_cursor_x_px = 800.0;
+    omnibox.omnibox_suggestions = (0..6).map(|i| sugg(&format!("suggestion {i}"), "")).collect();
+    let menu = UiState { menu_open: true, ..UiState::default() };
+    let context = UiState { context_menu: Some(ctx_menu(900.0, 900.0)), ..UiState::default() };
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let b = browser(layout);
+        for width in [1.0, 120.0, 125.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
+            for height in [1.0, 180.0, 240.0, 480.0] {
+                for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+                    for ui in [&omnibox, &menu, &context] {
+                        for inline_overlay in [true, false] {
+                            let f = build_frame(&RenderInput { width, height, platform, inline_overlay, ..test_input(&b, ui) });
+                            let vertical = layout == LayoutMode::Vertical && width >= 640.0 && height >= 360.0;
+                            assert_eq!(f.content_rect.x, if vertical { 248.0 } else { 0.0 });
+                            assert!(f.content_rect.width >= 0.0 && f.content_rect.height >= 0.0);
+                            if width >= 240.0 {
+                                let bar = find(&f, &UiAction::OpenOmnibox);
+                                let dots = find(&f, &UiAction::ToggleMenu);
+                                assert!(!overlaps(bar, dots));
+                                if platform == PlatformChrome::Windows {
+                                    let close = find(&f, &UiAction::WindowClose);
+                                    assert!(!overlaps(close, bar) && !overlaps(close, dots));
+                                }
+                                if !vertical {
+                                    let address = address_bar_rect(width, false);
+                                    assert!(address.x >= 0.0 && address.x + address.width <= dots.x - 8.0);
+                                }
+                            }
+                            if let Some(rect) = f.overlay_rect {
+                                assert!(rect.width > 0.0 && rect.height > 0.0);
+                                assert!(rect.x >= 0.0 && rect.x + rect.width <= width + 0.01);
+                                assert!(rect.y >= 0.0 && rect.y + rect.height <= height + 0.01);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fullscreen_clears_chrome_and_uses_the_entire_window() {
+    let b = browser(LayoutMode::Vertical);
+    let ui = UiState {
+        content_fullscreen: true,
+        omnibox_open: true,
+        find_open: true,
+        menu_open: true,
+        context_menu: Some(ctx_menu(20.0, 30.0)),
+        pending_password: Some(crate::PendingPassword { origin: String::new(), username: String::new(), password: String::new() }),
+        toast: Some("Message".into()),
+        ..UiState::default()
+    };
+    for inline_overlay in [true, false] {
+        let f = build_frame(&RenderInput { width: 720.0, height: 480.0, resize_inset: 6.0, inline_overlay, ..test_input(&b, &ui) });
+        assert_eq!(f.content_rect, Rect { x: 0.0, y: 0.0, width: 720.0, height: 480.0 });
+        assert_eq!(f.main_list.clear_color, ThemePalette::for_theme(ResolvedTheme::Light).content_bg);
+        assert!(f.main_list.quads.is_empty() && f.main_list.texts.is_empty() && !f.main_list.has_overlay());
+        assert!(f.overlay_list.is_none() && f.overlay_rect.is_none() && f.overlay_panel_rect.is_none());
+        assert!(f.hit_boxes.is_empty() && f.overlay_hit_boxes.is_empty());
+        assert_eq!(f.tab_bar_rect, Rect::default());
+        assert!(f.tab_rects.is_empty());
+    }
+}
+
+#[test]
+fn content_rect_reserves_the_resize_inset() {
+    let ui = UiState::default();
+    let mut b = browser(LayoutMode::Horizontal);
+    let frame = |browser: &BrowserState| build_frame(&RenderInput { resize_inset: 6.0, ..test_input(browser, &ui) });
+    assert_eq!(frame(&b).content_rect, Rect { x: 6.0, y: 82.0, width: 1268.0, height: 712.0 });
+    b.settings.layout = LayoutMode::Vertical;
+    assert_eq!(frame(&b).content_rect, Rect { x: 248.0, y: 8.0, width: 1018.0, height: 778.0 });
+}
+
+#[test]
+fn url_drag_badge_has_priority_over_the_address_bar() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState::default();
+    assert!(!has(&build_frame(&test_input(&b, &ui)), &UiAction::DragCurrentUrl));
+    b.open_url_in_new_tab("https://example.com", 0);
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        b.settings.layout = layout;
+        let f = build_frame(&test_input(&b, &ui));
+        let badge = find(&f, &UiAction::DragCurrentUrl);
+        let bar = find(&f, &UiAction::OpenOmnibox);
+        let (x, y) = center(&badge);
+        assert_eq!(badge.x, bar.x + 6.0);
+        assert!(contains(&bar, x, y));
+        assert_eq!(f.hit_test_main(x, y), Some(UiAction::DragCurrentUrl));
+    }
+    ui.open_omnibox("https://example.com");
+    let f = build_frame(&RenderInput { inline_overlay: true, ..test_input(&b, &ui) });
+    assert!(!has(&f, &UiAction::DragCurrentUrl));
+}
+
+#[test]
+fn toolbar_space_thresholds_keep_the_essential_controls_available() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.open_url_in_new_tab("http://example.com", 0);
+    b.set_active_zoom(1.25);
+    let tab = b.tabs.last_mut().unwrap();
+    tab.can_go_back = true;
+    tab.can_go_forward = true;
+    tab.is_loading = false;
+    let ui = UiState::default();
+    for width in [240.0, 299.0, 300.0, 399.0, 400.0, 559.0, 560.0, 719.0, 720.0] {
+        let f = build_frame(&RenderInput { width, height: 180.0, ..test_input(&b, &ui) });
+        let bar = find(&f, &UiAction::OpenOmnibox);
+        assert!(bar.width > 0.0 && bar.x + bar.width <= find(&f, &UiAction::ToggleMenu).x - 8.0);
+        for (action, shown) in [
+            (UiAction::GoBack, width >= 300.0),
+            (UiAction::GoForward, width >= 400.0),
+            (UiAction::Reload, width >= 300.0),
+            (UiAction::ToggleReaderMode, width >= 560.0),
+            (UiAction::ResetZoom, width >= 560.0),
+            (UiAction::OpenInternalPage(imagine_core::InternalPage::Memory), width >= 720.0),
+            (UiAction::DragCurrentUrl, bar.width >= 120.0),
+            (UiAction::ToggleBookmark, bar.width >= 220.0),
+            (UiAction::LookupOsKeychain, bar.width >= 220.0),
+        ] {
+            assert_eq!(has(&f, &action), shown, "{width}px, {action:?}");
+        }
+    }
+}
+
+#[test]
+fn overflowed_tab_bars_expose_visible_tabs_and_the_drop_marker() {
+    let mut b = browser(LayoutMode::Horizontal);
+    for _ in 0..15 {
+        b.open_new_tab(0);
+    }
+    let active = b.tabs[10].id;
+    b.activate_tab(active, 1);
+    let ui = UiState { dragging_tab: Some(active), tab_drop_index: Some(10), ..UiState::default() };
+    let accent = ThemePalette::for_theme(ResolvedTheme::Light).accent_bright;
+    for (layout, width, height) in [(LayoutMode::Horizontal, 240.0, 180.0), (LayoutMode::Vertical, 720.0, 360.0)] {
+        b.settings.layout = layout;
+        let f = build_frame(&RenderInput { width, height, platform: PlatformChrome::Windows, ..test_input(&b, &ui) });
+        assert!(f.tab_rects.len() < b.tabs.len());
+        assert!(f.tab_rects.windows(2).all(|tabs| tabs[0].0.0 + 1 == tabs[1].0.0));
+        let close = find(&f, &UiAction::WindowClose);
+        let plus = find(&f, &UiAction::NewTab);
+        assert!(!overlaps(close, plus));
+        for (id, rect) in &f.tab_rects {
+            let (x, y) = center(rect);
+            assert!(contains(&f.tab_bar_rect, x, y));
+            assert!(!overlaps(close, *rect));
+            assert_eq!(find(&f, &UiAction::ActivateTab(*id)), *rect);
+        }
+        let (x, y) = center(&close);
+        assert_eq!(f.hit_test_main(x, y), Some(UiAction::WindowClose));
+        let rc = f.tab_rects.iter().find(|(id, _)| *id == active).unwrap().1;
+        assert!(f.main_list.quads.iter().any(|q| q.x == rc.x && q.y == rc.y && q.border_color == accent));
+        assert!(f.main_list.quads.iter().any(|q| q.fill == accent && match layout {
+            LayoutMode::Horizontal => q.width == 2.0 && (q.x - rc.x).abs() <= 1.0,
+            LayoutMode::Vertical => q.height == 2.0 && (q.y - rc.y).abs() <= 1.0,
+        }));
+        if layout == LayoutMode::Horizontal {
+            assert!(!f.main_list.texts.iter().any(|t| t.text.starts_with("Nouvel onglet")));
+            assert!(!f.hit_boxes.iter().any(|h| matches!(h.action, UiAction::CloseTab(_))));
         }
     }
 }
@@ -418,6 +604,7 @@ fn frame_data(b: &BrowserState, ui: &UiState, inline: bool, data: PageData<'_>) 
         reader_doc: None,
         width: 1280.0,
         height: 800.0,
+        resize_inset: 0.0,
         inline_overlay: inline,
         overlay_opaque: false,
         data,
@@ -572,6 +759,7 @@ fn opaque_overlay_has_no_margin() {
         reader_doc: None,
         width: 1280.0,
         height: 800.0,
+        resize_inset: 0.0,
         inline_overlay: false,
         overlay_opaque: true,
         data: PageData::default(),
@@ -581,7 +769,7 @@ fn opaque_overlay_has_no_margin() {
 }
 
 #[test]
-fn menu_has_eleven_items() {
+fn menu_has_twelve_items_starting_with_new_window() {
     let b = browser(LayoutMode::Horizontal);
     let ui = UiState { menu_open: true, ..UiState::default() };
     let f = frame_data(&b, &ui, false, PageData::default());
@@ -595,8 +783,9 @@ fn menu_has_eleven_items() {
         assert!(f.overlay_hit_boxes.iter().any(|h| h.action == a), "{a:?}");
     }
     assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::OpenInternalPage(imagine_core::InternalPage::Import)));
-    // NoOp (fond) + 11 lignes.
-    assert_eq!(f.overlay_hit_boxes.len(), 12);
+    assert_eq!(f.overlay_hit_boxes[1].action, UiAction::NewWindow);
+    // NoOp (fond) + 12 lignes.
+    assert_eq!(f.overlay_hit_boxes.len(), 13);
 }
 
 #[test]
@@ -698,7 +887,7 @@ fn context_menu_renders_and_triggers_only_enabled_items() {
     // Fenêtre overlay : panneau = 12 + 3×30 + 1 séparateur de 7.
     let f = frame_data(&b, &ui, false, PageData::default());
     let panel = f.overlay_panel_rect.unwrap();
-    assert_eq!((panel.x, panel.y, panel.width, panel.height), (100.0, 100.0, 244.0, 109.0));
+    assert_eq!((panel.x, panel.y, panel.width, panel.height), (100.0, 100.0, 248.0, 109.0));
     assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::NewTab));
     assert!(f.overlay_hit_boxes.iter().all(|h| h.action != UiAction::Reload), "item désactivé non cliquable");
     assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::NoOp));
@@ -706,7 +895,7 @@ fn context_menu_renders_and_triggers_only_enabled_items() {
     let mut ui2 = ui.clone();
     ui2.omnibox_open = true;
     let f = frame_data(&b, &ui2, false, PageData::default());
-    assert_eq!(f.overlay_panel_rect.unwrap().width, 244.0);
+    assert_eq!(f.overlay_panel_rect.unwrap().width, 248.0);
 }
 
 #[test]

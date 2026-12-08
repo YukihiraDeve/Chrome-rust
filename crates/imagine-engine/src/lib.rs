@@ -39,6 +39,7 @@ pub enum EngineEvent {
     LoadStateChanged { tab: TabId, loading: bool },
     NavigationState { tab: TabId, can_go_back: bool, can_go_forward: bool },
     AudioPlaying { tab: TabId, playing: bool },
+    FullscreenChanged { tab: TabId, active: bool },
     FormDirty { tab: TabId, dirty: bool },
     ScrollChanged { tab: TabId, scroll_y: f64 },
     FindResults { tab: TabId, current: usize, total: usize },
@@ -118,6 +119,9 @@ pub trait TabRenderer {
     fn stop(&mut self) -> EngineResult<()>;
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()>;
     fn set_visible(&mut self, visible: bool) -> EngineResult<()>;
+    fn exit_fullscreen(&mut self) -> EngineResult<()> {
+        Ok(())
+    }
     /// Réduit la consommation ; renvoie la stratégie réellement appliquée.
     fn throttle(&mut self) -> EngineResult<ThrottleOutcome>;
     fn resume(&mut self) -> EngineResult<()>;

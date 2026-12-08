@@ -61,7 +61,7 @@ fn layout_label(b: &BrowserState) -> &'static str {
 }
 
 /// Menu d'un onglet.
-pub fn tab_menu(b: &BrowserState, id: TabId) -> Vec<ContextMenuItem> {
+pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)]) -> Vec<ContextMenuItem> {
     let Some(t) = b.tab(id) else { return Vec::new() };
     let active = b.active_tab == Some(id);
     let mut v = vec![
@@ -75,6 +75,10 @@ pub fn tab_menu(b: &BrowserState, id: TabId) -> Vec<ContextMenuItem> {
     if !active && t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated {
         v.push(item("Mettre en veille", None, UiAction::HibernateTab(id)));
     }
+    v.push(sep(item("Déplacer vers une nouvelle fenêtre", None, UiAction::DetachTabToNewWindow(id))));
+    v.extend(other_windows.iter().map(|(key, title)| {
+        item(format!("Déplacer vers : {}", excerpt(title, 26)), None, UiAction::MoveTabToWindow { tab: id, window_key: *key })
+    }));
     v.push(sep(item("Fermer l'onglet", Some(key("W")), UiAction::CloseTab(id))));
     v.push(item("Fermer les autres onglets", None, UiAction::CloseOtherTabs(id)));
     v
@@ -96,6 +100,7 @@ pub fn omnibox_menu(b: &BrowserState) -> Vec<ContextMenuItem> {
 pub fn link_menu(b: &BrowserState, url: &str) -> Vec<ContextMenuItem> {
     let mut v = vec![
         item("Ouvrir dans un nouvel onglet", None, UiAction::OpenUrlInNewTab(url.to_string())),
+        item("Ouvrir dans une nouvelle fenêtre", None, UiAction::OpenUrlInNewWindow(url.to_string())),
         item("Copier l'adresse", None, UiAction::CopyText(url.to_string())),
     ];
     if let Some(s) = b.shortcuts.iter().find(|s| s.url == url) {
@@ -143,6 +148,7 @@ pub fn web_menu(
             &mut v,
             vec![
                 item("Ouvrir le lien dans un nouvel onglet", None, UiAction::OpenUrlInNewTab(l.to_string())),
+                item("Ouvrir dans une nouvelle fenêtre", None, UiAction::OpenUrlInNewWindow(l.to_string())),
                 item("Copier l'adresse du lien", None, UiAction::CopyText(l.to_string())),
             ],
         );
@@ -208,16 +214,30 @@ mod tests {
         let mut b = BrowserState::new_with_defaults(0);
         let a = b.open_url_in_new_tab("https://a.com", 1);
         let c = b.open_url_in_new_tab("https://c.com", 2);
-        let m = tab_menu(&b, a);
+        let m = tab_menu(&b, a, &[]);
         let acts = actions(&m);
         for x in [UiAction::DuplicateTab(a), UiAction::TogglePinTab(a), UiAction::CloseTab(a), UiAction::CloseOtherTabs(a), UiAction::HibernateTab(a)] {
             assert!(acts.contains(&x), "{x:?}");
         }
         assert!(m.iter().find(|i| i.action == UiAction::ToggleReaderMode).unwrap().disabled);
-        let m = tab_menu(&b, c);
+        let m = tab_menu(&b, c, &[]);
         assert!(!actions(&m).contains(&UiAction::HibernateTab(c)));
         assert!(!m.iter().find(|i| i.action == UiAction::ToggleReaderMode).unwrap().disabled);
-        assert!(tab_menu(&b, TabId(999)).is_empty());
+        assert!(tab_menu(&b, TabId(999), &[]).is_empty());
+    }
+
+    #[test]
+    fn tab_menu_offers_a_new_window_and_each_existing_target() {
+        let b = BrowserState::new_with_defaults(0);
+        let tab = b.active_tab.unwrap();
+        let m = tab_menu(&b, tab, &[(2, "Courte".into()), (3, "abcdefghijklmnopqrstuvwxyzé".into())]);
+        let moves: Vec<_> = m.iter().filter(|i| i.label.starts_with("Déplacer")).collect();
+        assert_eq!(moves.len(), 3);
+        assert_eq!(moves[0].action, UiAction::DetachTabToNewWindow(tab));
+        assert_eq!(moves[1].label, "Déplacer vers : Courte");
+        assert_eq!(moves[1].action, UiAction::MoveTabToWindow { tab, window_key: 2 });
+        assert_eq!(moves[2].label, "Déplacer vers : abcdefghijklmnopqrstuvwxy…");
+        assert_eq!(moves[2].action, UiAction::MoveTabToWindow { tab, window_key: 3 });
     }
 
     #[test]
@@ -228,7 +248,8 @@ mod tests {
             assert!(actions(&link_menu(&b, &url)).contains(&UiAction::RemoveShortcut(id)));
         }
         let m = link_menu(&b, "https://inconnu.example/");
-        assert_eq!(m.len(), 2);
+        assert_eq!(m.len(), 3);
+        assert!(actions(&m).contains(&UiAction::OpenUrlInNewWindow("https://inconnu.example/".into())));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::RemoveShortcut(_))));
     }
 
@@ -240,6 +261,7 @@ mod tests {
         let m = web_menu(&b, true, Some("https://l.com"), Some(long), Some("https://i.com/x.png"), true);
         let acts = actions(&m);
         assert!(acts.contains(&UiAction::OpenUrlInNewTab("https://l.com".into())));
+        assert!(acts.contains(&UiAction::OpenUrlInNewWindow("https://l.com".into())));
         assert!(acts.contains(&UiAction::SearchGoogleInNewTab(long.into())));
         assert!(acts.contains(&UiAction::PasteIntoPage));
         assert!(acts.contains(&UiAction::CopyText("https://a.com/p".into())));
@@ -251,6 +273,7 @@ mod tests {
         // Page nue : seulement navigation + page.
         let m = web_menu(&b, false, None, None, None, false);
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
+        assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
     }
 

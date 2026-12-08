@@ -52,22 +52,36 @@ pub struct BrowserState {
 impl BrowserState {
     /// État initial : réglages et raccourcis par défaut, un onglet « Nouvel onglet » actif.
     pub fn new_with_defaults(now_ms: u64) -> Self {
-        let mut s = Self {
+        Self::with_id_base(1, now_ms)
+    }
+
+    /// Ouvre un premier onglet en commençant l'allocation des identifiants à `base`.
+    pub fn with_id_base(base: u64, now_ms: u64) -> Self {
+        let mut state = Self::new_empty_with_id_base(base);
+        state.open_new_tab(now_ms);
+        state
+    }
+
+    /// Initialise une fenêtre sans onglet, prête à en accueillir un.
+    pub fn new_empty_with_id_base(base: u64) -> Self {
+        Self {
             tabs: Vec::new(),
             active_tab: None,
             shortcuts: default_shortcuts(),
             settings: AppSettings::default(),
-            next_tab_id: 1,
+            next_tab_id: base.max(1),
             closed_tabs: Vec::new(),
-        };
-        s.open_new_tab(now_ms);
-        s
+        }
     }
 
     fn alloc_id(&mut self) -> TabId {
-        let id = TabId(self.next_tab_id);
-        self.next_tab_id += 1;
-        id
+        loop {
+            let id = TabId(self.next_tab_id);
+            self.next_tab_id = self.next_tab_id.wrapping_add(1).max(1);
+            if self.tab(id).is_none() {
+                return id;
+            }
+        }
     }
 
     fn tab_mut(&mut self, id: TabId) -> Option<&mut TabMeta> {
@@ -120,10 +134,9 @@ impl BrowserState {
 
     /// Ferme un onglet. L'actif est remplacé par son voisin ; fermer le dernier ouvre un nouvel onglet.
     pub fn close_tab(&mut self, id: TabId, now_ms: u64) -> bool {
-        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+        let Some(closed) = self.detach_tab(id, now_ms) else {
             return false;
         };
-        let closed = self.tabs.remove(pos);
         if InternalPage::from_url(&closed.url) != Some(InternalPage::NewTab) && !closed.url.is_empty() {
             self.closed_tabs.push((closed.url, closed.title));
             if self.closed_tabs.len() > 20 {
@@ -131,12 +144,49 @@ impl BrowserState {
             }
         }
         if self.tabs.is_empty() {
-            self.active_tab = None;
             self.open_new_tab(now_ms);
-        } else if self.active_tab == Some(id) {
-            let next = self.tabs[pos.min(self.tabs.len() - 1)].id;
-            self.activate_tab(next, now_ms);
         }
+        true
+    }
+
+    /// Retire un onglet pour le transférer vers une autre fenêtre.
+    pub fn detach_tab(&mut self, id: TabId, now_ms: u64) -> Option<TabMeta> {
+        let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let tab = self.tabs.remove(pos);
+        if self.active_tab == Some(id) {
+            if let Some(neighbor) = self.tabs.get(pos.min(self.tabs.len().saturating_sub(1))) {
+                self.activate_tab(neighbor.id, now_ms);
+            } else {
+                self.active_tab = None;
+            }
+        }
+        Some(tab)
+    }
+
+    /// Insère un onglet transféré en conservant son identifiant.
+    pub fn adopt_tab(&mut self, meta: TabMeta, index: Option<usize>, activate: bool, now_ms: u64) {
+        let id = meta.id;
+        if self.tab(id).is_some() {
+            return;
+        }
+        let index = index.map_or(self.tabs.len(), |i| i.min(self.tabs.len()));
+        self.tabs.insert(index, meta);
+        if activate || self.active_tab.is_none() {
+            self.activate_tab(id, now_ms);
+        }
+    }
+
+    /// Change la position d'un onglet dans la fenêtre.
+    pub fn move_tab(&mut self, id: TabId, to_index: usize) -> bool {
+        let Some(from_index) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let to_index = to_index.min(self.tabs.len().saturating_sub(1));
+        if from_index == to_index {
+            return false;
+        }
+        let tab = self.tabs.remove(from_index);
+        self.tabs.insert(to_index, tab);
         true
     }
 
@@ -460,6 +510,98 @@ mod tests {
         assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
         assert_eq!(s.settings.search_engine_name, "Google");
+    }
+
+    #[test]
+    fn window_id_bases_seed_both_constructors() {
+        let mut first = BrowserState::with_id_base(0, 5);
+        let mut second = BrowserState::with_id_base(1000, 6);
+        assert_eq!(first.active_tab, Some(TabId(1)));
+        assert_eq!(first.open_new_tab(7), TabId(2));
+        assert_eq!(second.active_tab, Some(TabId(1000)));
+        assert_eq!(second.active_tab_meta().unwrap().last_active_ms, 6);
+        assert_eq!(second.open_new_tab(8), TabId(1001));
+        assert_eq!(first.settings, second.settings);
+        assert_eq!(first.shortcuts, second.shortcuts);
+
+        let mut empty = BrowserState::new_empty_with_id_base(2000);
+        assert!(empty.tabs.is_empty());
+        assert_eq!(empty.active_tab, None);
+        assert_eq!(empty.open_new_tab(9), TabId(2000));
+        assert_eq!(BrowserState::with_id_base(u64::MAX, 10).active_tab, Some(TabId(u64::MAX)));
+    }
+
+    #[test]
+    fn detach_tab_activates_a_neighbor_and_leaves_the_window_empty_at_the_end() {
+        let mut s = BrowserState::new_empty_with_id_base(10);
+        let left = s.open_url_in_new_tab("https://a.com", 1);
+        let middle = s.open_url_in_new_tab("https://b.com", 2);
+        let right = s.open_url_in_new_tab("https://c.com", 3);
+        s.activate_tab(middle, 4);
+        s.tab_mut(right).unwrap().lifecycle = Lifecycle::Hibernated;
+
+        let meta = s.detach_tab(middle, 5).unwrap();
+        assert_eq!(meta.id, middle);
+        assert_eq!(meta.url, "https://b.com");
+        assert_eq!(s.active_tab, Some(right));
+        assert_eq!(s.active_tab_meta().unwrap().lifecycle, Lifecycle::Live);
+        assert_eq!(s.active_tab_meta().unwrap().last_active_ms, 5);
+        assert!(s.detach_tab(middle, 6).is_none());
+        assert_eq!(s.detach_tab(right, 7).unwrap().id, right);
+        assert_eq!(s.active_tab, Some(left));
+        assert_eq!(s.detach_tab(left, 8).unwrap().id, left);
+        assert_eq!(s.active_tab, None);
+        assert!(s.tabs.is_empty());
+        assert!(s.closed_tabs.is_empty());
+    }
+
+    #[test]
+    fn adopt_tab_preserves_identity_and_activates_only_when_needed() {
+        let mut source = BrowserState::with_id_base(100, 1);
+        let id = source.open_url_in_new_tab("https://a.com", 2);
+        let mut meta = source.detach_tab(id, 3).unwrap();
+        meta.lifecycle = Lifecycle::Lazy;
+        meta.protection.pinned = true;
+        let mut target = BrowserState::with_id_base(200, 1);
+
+        target.adopt_tab(meta.clone(), Some(0), false, 4);
+        assert_eq!(target.tabs[0], meta);
+        assert_eq!(target.active_tab, Some(TabId(200)));
+        target.adopt_tab(meta.clone(), None, true, 5);
+        assert_eq!(target.tabs.len(), 2);
+        assert_eq!(target.active_tab, Some(TabId(200)));
+
+        let mut empty = BrowserState::new_empty_with_id_base(300);
+        empty.adopt_tab(meta, Some(99), false, 6);
+        assert_eq!(empty.active_tab, Some(id));
+        let active = empty.active_tab_meta().unwrap();
+        assert_eq!(active.lifecycle, Lifecycle::Live);
+        assert_eq!(active.last_active_ms, 6);
+        assert!(active.protection.pinned);
+
+        let native = source.detach_tab(TabId(100), 7).unwrap();
+        target.adopt_tab(native, Some(99), true, 8);
+        assert_eq!(target.tabs.last().unwrap().id, TabId(100));
+        assert_eq!(target.active_tab, Some(TabId(100)));
+        assert_eq!(target.active_tab_meta().unwrap().last_active_ms, 8);
+        let mut overlapping_base = BrowserState::new_empty_with_id_base(100);
+        overlapping_base.adopt_tab(target.detach_tab(id, 9).unwrap(), None, false, 10);
+        assert_eq!(overlapping_base.open_new_tab(11), TabId(100));
+        assert_eq!(overlapping_base.open_new_tab(12), TabId(102));
+    }
+
+    #[test]
+    fn move_tab_clamps_the_final_index_and_keeps_the_active_tab() {
+        let mut s = BrowserState::with_id_base(1, 0);
+        let middle = s.open_new_tab(1);
+        let last = s.open_new_tab(2);
+        assert!(s.move_tab(TabId(1), usize::MAX));
+        assert_eq!(s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [middle, last, TabId(1)]);
+        assert!(s.move_tab(last, 0));
+        assert_eq!(s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [last, middle, TabId(1)]);
+        assert_eq!(s.active_tab, Some(last));
+        assert!(!s.move_tab(last, 0));
+        assert!(!s.move_tab(TabId(999), 1));
     }
 
     #[test]

@@ -8,6 +8,9 @@ pub enum IpcMessage {
     Audio {
         playing: bool,
     },
+    Fullscreen {
+        active: bool,
+    },
     FormDirty {
         dirty: bool,
     },
@@ -50,6 +53,9 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
     match v.get("type")?.as_str()? {
         "audio" => Some(IpcMessage::Audio {
             playing: flag("playing")?,
+        }),
+        "fullscreen" => Some(IpcMessage::Fullscreen {
+            active: flag("active")?,
         }),
         "form_dirty" => Some(IpcMessage::FormDirty {
             dirty: flag("dirty")?,
@@ -131,6 +137,7 @@ impl IpcMessage {
     pub fn into_event(self, tab: TabId) -> EngineEvent {
         match self {
             IpcMessage::Audio { playing } => EngineEvent::AudioPlaying { tab, playing },
+            IpcMessage::Fullscreen { active } => EngineEvent::FullscreenChanged { tab, active },
             IpcMessage::FormDirty { dirty } => EngineEvent::FormDirty { tab, dirty },
             IpcMessage::FindResults { current, total } => EngineEvent::FindResults {
                 tab,
@@ -214,6 +221,24 @@ mod tests {
                 can_back: true,
                 can_forward: false
             })
+        );
+    }
+
+    #[test]
+    fn parses_and_converts_fullscreen_changes() {
+        let tab = TabId(7);
+        for active in [true, false] {
+            let message = parse_ipc_message(&format!(r#"{{"type":"fullscreen","active":{active}}}"#));
+            assert_eq!(message, Some(IpcMessage::Fullscreen { active }));
+            assert_eq!(
+                message.unwrap().into_event(tab),
+                EngineEvent::FullscreenChanged { tab, active }
+            );
+        }
+        assert_eq!(parse_ipc_message(r#"{"type":"fullscreen"}"#), None);
+        assert_eq!(
+            parse_ipc_message(r#"{"type":"fullscreen","active":"true"}"#),
+            None
         );
     }
 

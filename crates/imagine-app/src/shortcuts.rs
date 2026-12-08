@@ -16,6 +16,7 @@ pub fn primary_modifier() -> ModifiersState {
 pub enum ShortcutCmd {
     OpenOmnibox,
     NewTab,
+    NewWindow,
     CloseTab,
     Reload,
     Back,
@@ -186,6 +187,7 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         ("l" | "k", false) => Some(ShortcutCmd::OpenOmnibox),
         ("k", true) => Some(ShortcutCmd::HibernateAllBackground),
         ("t", false) => Some(ShortcutCmd::NewTab),
+        ("n", false) => Some(ShortcutCmd::NewWindow),
         ("t", true) => Some(ShortcutCmd::ReopenClosedTab),
         ("g", false) => Some(ShortcutCmd::FindNext),
         ("g", true) => Some(ShortcutCmd::FindPrev),
@@ -326,6 +328,25 @@ mod tests {
 
     fn ch(s: &str) -> Key {
         Key::Character(s.into())
+    }
+
+    #[test]
+    fn new_window_on_macos_and_windows() {
+        for primary in [ModifiersState::SUPER, ModifiersState::CONTROL] {
+            assert_eq!(map_shortcut_for(&ch("n"), primary, primary), Some(ShortcutCmd::NewWindow));
+            for extra in [ModifiersState::SHIFT, ModifiersState::ALT] {
+                assert_eq!(map_shortcut_for(&ch("n"), primary | extra, primary), None);
+            }
+        }
+    }
+
+    #[test]
+    fn new_window_from_webview() {
+        let primary = primary_modifier();
+        let (meta, ctrl) = (primary.super_key(), primary.control_key());
+        assert_eq!(map_webview_shortcut("n", meta, ctrl, false, false), Some(ShortcutCmd::NewWindow));
+        assert_eq!(map_webview_shortcut("n", meta, ctrl, true, false), None);
+        assert_eq!(map_webview_shortcut("n", meta, ctrl, false, true), None);
     }
 
     const CMD: ModifiersState = ModifiersState::SUPER;

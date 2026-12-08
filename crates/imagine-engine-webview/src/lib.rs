@@ -13,6 +13,8 @@ use imagine_engine::{
     Composition, EngineError, EngineEvent, EngineResult, NavRequest, ReaderDocument, Rect,
     TabRenderer, ThrottleOutcome,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use wry::dpi::{LogicalPosition, LogicalSize};
 #[cfg(target_os = "windows")]
 use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
@@ -335,7 +337,9 @@ impl WebViewHub {
         let renderer = WebViewTabRenderer {
             webview,
             bounds,
+            bounds_dirty: false,
             visible: true,
+            content_fullscreen: false,
             throttled: false,
             loading: true,
             pending_scroll: None,
@@ -371,10 +375,28 @@ fn scroll_script(y: f64) -> Option<String> {
     (y.is_finite() && y > 1.0).then(|| format!("window.scrollTo(0, {});", y.round()))
 }
 
+const EXIT_FULLSCREEN_SCRIPT: &str = r#"(function() {
+    try {
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+            const exit = document.exitFullscreen || document.webkitExitFullscreen;
+            if (typeof exit === 'function') Promise.resolve(exit.call(document)).catch(() => {});
+        }
+    } catch (_) {}
+    for (const video of document.querySelectorAll('video')) {
+        try {
+            if (video.webkitDisplayingFullscreen && typeof video.webkitExitFullscreen === 'function') {
+                video.webkitExitFullscreen();
+            }
+        } catch (_) {}
+    }
+})();"#;
+
 pub struct WebViewTabRenderer {
     webview: WebView,
     bounds: Rect,
+    bounds_dirty: bool,
     visible: bool,
+    content_fullscreen: bool,
     throttled: bool,
     loading: bool,
     pending_scroll: Option<f64>,
@@ -387,6 +409,64 @@ pub struct WebViewTabRenderer {
 impl WebViewTabRenderer {
     pub fn is_throttled(&self) -> bool {
         self.throttled
+    }
+
+    pub fn set_content_fullscreen(&mut self, active: bool) {
+        if self.content_fullscreen == active {
+            return;
+        }
+        self.content_fullscreen = active;
+        #[cfg(target_os = "macos")]
+        if !active && self.reattach_view.is_none() {
+            self.bounds_dirty = true;
+            let _ = self.set_bounds(self.bounds);
+        }
+    }
+
+    pub fn is_content_fullscreen(&self) -> bool {
+        self.content_fullscreen
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn reparent(&mut self, window: &winit::window::Window) -> EngineResult<()> {
+        // La fermeture de rattachement référence encore l'ancienne fenêtre.
+        #[cfg(target_os = "macos")]
+        self.resume()?;
+
+        let handle = window.window_handle().map_err(other)?;
+        match handle.as_raw() {
+            #[cfg(target_os = "macos")]
+            RawWindowHandle::AppKit(handle) => {
+                use objc2::{rc::Retained, ClassType, MainThreadMarker};
+                use objc2_web_kit::WKWebView;
+                use wry::WebViewExtMacOS;
+
+                type NSView = <WKWebView as ClassType>::Super;
+
+                let _mtm =
+                    MainThreadMarker::new().ok_or_else(|| other("thread principal requis"))?;
+                // SAFETY: le handle winit référence une NSView valide sur le thread principal.
+                let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+                let ns_window = view.window().ok_or_else(|| other("NSView sans fenêtre"))?;
+                WebViewExtMacOS::reparent(&self.webview, Retained::as_ptr(&ns_window).cast_mut())
+                    .map_err(other)?;
+            }
+            #[cfg(target_os = "windows")]
+            RawWindowHandle::Win32(handle) => {
+                WebViewExtWindows::reparent(&self.webview, handle.hwnd.get()).map_err(other)?;
+            }
+            _ => return Err(EngineError::Unsupported("reparent")),
+        }
+        // Des bornes identiques doivent être recalculées dans la fenêtre de destination.
+        self.bounds_dirty = true;
+        self.visible = false;
+        let _ = self.webview.set_visible(false);
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    pub fn reparent(&mut self, _window: &winit::window::Window) -> EngineResult<()> {
+        Err(EngineError::Unsupported("reparent"))
     }
 
     /// À appeler quand la page a fini de charger : applique le scroll en attente.
@@ -447,18 +527,20 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()> {
-        if bounds == self.bounds {
+        if !self.bounds_dirty && bounds == self.bounds {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if self.reattach_view.is_some() {
+        if self.content_fullscreen || self.reattach_view.is_some() {
             self.bounds = bounds;
+            self.bounds_dirty = true;
             return Ok(());
         }
         self.webview
             .set_bounds(to_wry_rect(bounds))
             .map_err(other)?;
         self.bounds = bounds;
+        self.bounds_dirty = false;
         Ok(())
     }
 
@@ -473,6 +555,10 @@ impl TabRenderer for WebViewTabRenderer {
         self.webview.set_visible(visible).map_err(other)?;
         self.visible = visible;
         Ok(())
+    }
+
+    fn exit_fullscreen(&mut self) -> EngineResult<()> {
+        self.eval(EXIT_FULLSCREEN_SCRIPT)
     }
 
     fn throttle(&mut self) -> EngineResult<ThrottleOutcome> {
@@ -506,9 +592,8 @@ impl TabRenderer for WebViewTabRenderer {
         #[cfg(target_os = "macos")]
         if let Some(reattach) = self.reattach_view.take() {
             reattach();
-            self.webview
-                .set_bounds(to_wry_rect(self.bounds))
-                .map_err(other)?;
+            self.bounds_dirty = true;
+            self.set_bounds(self.bounds)?;
         }
         self.throttled = false;
         Ok(())
@@ -620,6 +705,18 @@ mod tests {
         assert!(scroll_script(0.5).is_none());
         assert!(scroll_script(f64::NAN).is_none());
         assert!(scroll_script(f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn exit_fullscreen_script_handles_document_and_native_video() {
+        let js = EXIT_FULLSCREEN_SCRIPT;
+        assert!(js.contains("if (document.fullscreenElement || document.webkitFullscreenElement)"));
+        assert!(js.contains("document.exitFullscreen || document.webkitExitFullscreen"));
+        assert!(js.contains("Promise.resolve(exit.call(document)).catch(() => {})"));
+        assert!(js.contains("document.querySelectorAll('video')"));
+        assert!(js.contains("video.webkitDisplayingFullscreen"));
+        assert!(js.contains("typeof video.webkitExitFullscreen === 'function'"));
+        assert!(js.contains("video.webkitExitFullscreen();"));
     }
 
     #[test]

@@ -31,35 +31,56 @@ pub fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Re
 // ───────────────────────────── Nouvel onglet ─────────────────────────────
 
 fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    if rc.width < 40.0 || rc.height < 30.0 {
+        return;
+    }
     let pal = p.pal;
     let cx = rc.x + rc.width / 2.0;
-    let top = rc.y + (rc.height * 0.2).max(24.0);
-    p.logo(r(cx - 27.0, top, 54.0, 54.0), 14.0, 20.0);
+    let compact = rc.height < 220.0;
+    let (bar_y, bar_h) = if compact {
+        let top = 4.0_f32.min(rc.height - 30.0);
+        (rc.y + top, 32.0_f32.min(rc.height - top))
+    } else {
+        let top = rc.y + (rc.height * 0.2).max(24.0);
+        p.logo(r(cx - 27.0, top, 54.0, 54.0), 14.0, 20.0);
+        (top + 82.0, 46.0)
+    };
 
-    let bw = 560.0_f32.min(rc.width - 48.0).max(200.0);
-    let bar = r(cx - bw / 2.0, top + 54.0 + 28.0, bw, 46.0);
+    let bw = 560.0_f32.min(rc.width - 48.0).max(200.0).min(rc.width);
+    let bar = r(cx - bw / 2.0, bar_y, bw, bar_h);
     p.push_quad(
-        Quad::rounded(bar.x, bar.y, bar.width, bar.height, pal.surface_alt, 23.0)
+        Quad::rounded(bar.x, bar.y, bar.width, bar.height, pal.surface_alt, bar.height / 2.0)
             .with_border(pal.border, 1.0)
             .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.35), 16.0, 4.0),
     );
-    p.magnifier(bar.x + 20.0, bar.y + 16.0, pal.text_muted);
-    p.label(r(bar.x + 48.0, bar.y, bar.width - 48.0 - 90.0, bar.height), "Rechercher avec Google ou saisir une adresse", 14.0, pal.text_muted);
-    p.pill_badge(r(bar.x + bar.width - 80.0, bar.y + 10.0, 64.0, 26.0), &input.browser.settings.search_engine_name, 11.0);
+    p.magnifier(bar.x + 14.0, bar.y + (bar.height - 15.0) / 2.0, pal.text_muted);
+    let badge_space = if bar.width >= 300.0 { 90.0 } else { 8.0 };
+    let text_w = (bar.width - 38.0 - badge_space).max(0.0);
+    if text_w >= 8.0 {
+        let label = truncate("Rechercher avec Google ou saisir une adresse", (text_w / 7.5) as usize);
+        p.label(r(bar.x + 38.0, bar.y, text_w, bar.height), &label, 14.0, pal.text_muted);
+    }
+    if badge_space > 8.0 {
+        p.pill_badge(r(bar.x + bar.width - 80.0, bar.y + (bar.height - 26.0) / 2.0, 64.0, 26.0), &input.browser.settings.search_engine_name, 11.0);
+    }
     p.hit(bar, UiAction::OpenOmnibox);
 
     // Rangée de raccourcis + tuile « Ajouter ».
-    let (tw, th, gap) = (56.0, 88.0, 24.0);
+    let (tw, th, gap) = if compact { (32.0, 54.0, 12.0) } else { (56.0, 88.0, 24.0) };
     let count = input.browser.shortcuts.len() + 1;
-    let per_row = (((rc.width - 48.0 + gap) / (tw + gap)).floor() as usize).max(1);
-    let first_row = count.min(per_row);
-    let mut y = bar.y + bar.height + 40.0;
-    for (row, chunk) in (0..count).collect::<Vec<_>>().chunks(per_row).enumerate() {
-        let n = chunk.len().max(if row == 0 { first_row } else { 0 }) as f32;
+    let margin = if compact { 16.0 } else { 48.0 };
+    let per_row = (((rc.width - margin + gap) / (tw + gap)).floor() as usize).max(1);
+    let mut y = bar.y + bar.height + if compact { 6.0 } else { 40.0 };
+    for start in (0..count).step_by(per_row) {
+        if y + th > rc.y + rc.height {
+            break;
+        }
+        let end = (start + per_row).min(count);
+        let n = (end - start) as f32;
         let x0 = cx - (n * tw + (n - 1.0) * gap) / 2.0;
-        for (col, &idx) in chunk.iter().enumerate() {
+        for (col, idx) in (start..end).enumerate() {
             let tile = r(x0 + col as f32 * (tw + gap), y, tw, tw);
-            let label = r(tile.x - 12.0, tile.y + tw + 6.0, tw + 24.0, 20.0);
+            let label = r(tile.x - gap / 2.0, tile.y + tw + 2.0, tw + gap, 20.0);
             if let Some(s) = input.browser.shortcuts.get(idx) {
                 let open = UiAction::OpenUrl(s.url.clone());
                 let rm = UiAction::RemoveShortcut(s.id.clone());
@@ -67,7 +88,8 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 let fill = if hov { pal.surface_hover } else { pal.surface_alt };
                 p.bordered(tile, fill, 14.0, pal.border);
                 p.centered(tile, &s.monogram, 18.0, pal.text_secondary, FontWeight::SemiBold);
-                p.centered(label, &truncate(&s.title, 12), 12.0, pal.text_secondary, FontWeight::Medium);
+                let label_len = if compact { 7 } else { 12 };
+                p.centered(label, &truncate(&s.title, label_len), 12.0, pal.text_secondary, FontWeight::Medium);
                 p.hit(tile, open);
                 if hov {
                     p.icon_button(r(tile.x + tw - 20.0, tile.y + 2.0, 18.0, 18.0), "×", pal.text_muted, rm);
@@ -165,7 +187,7 @@ fn protection_badges(t: &TabMeta) -> Vec<&'static str> {
 }
 
 fn column(rc: Rect, max_w: f32) -> Rect {
-    let w = max_w.min(rc.width - 48.0).max(100.0);
+    let w = max_w.min(rc.width - 48.0).max(100.0).min(rc.width);
     r(rc.x + (rc.width - w) / 2.0, rc.y + 28.0, w, rc.height - 28.0)
 }
 
@@ -754,7 +776,7 @@ fn draw_reader(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         p.centered(rc, "Chargement en Mode Lecture...", 15.0, pal.text_secondary, FontWeight::Medium);
         return;
     };
-    let col_w = 720.0_f32.min(rc.width - 48.0).max(120.0);
+    let col_w = 720.0_f32.min(rc.width - 48.0).max(120.0).min(rc.width);
     let col_x = rc.x + (rc.width - col_w) / 2.0;
     let top = rc.y + READER_BANNER_H;
     let mut y = top + 24.0 - input.ui.reader_scroll_y;

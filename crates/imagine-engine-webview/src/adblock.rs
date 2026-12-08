@@ -86,6 +86,11 @@ if (typeof origOpen === 'function') {
 }
 if (window.top !== window) return;
 const P = o => { try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {} };
+var lfs=null,fs=function(v){var a=typeof v==='boolean'?v:!!(document.fullscreenElement||document.webkitFullscreenElement);if(a!==lfs){lfs=a;P({type:'fullscreen',active:a})}};
+['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true));
+document.addEventListener('webkitbeginfullscreen',()=>fs(true),true);
+document.addEventListener('webkitendfullscreen',()=>fs(false),true);
+window.addEventListener('pagehide',()=>fs(false));
 const pl = () => Array.from(document.querySelectorAll('video,audio')).some(m => !m.paused && !m.ended && !m.muted && m.volume > 0);
 var la=null,au=function(){var p=pl();if(p!==la){la=p;P({type:'audio',playing:p})}};
 ['play','playing','pause','ended','volumechange','emptied'].forEach(function(n){document.addEventListener(n,function(e){var t=e.target;if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO'))setTimeout(au,0)},true)});
@@ -139,7 +144,7 @@ else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
 else if(a&&!x&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
 else if(x&&!a){if(k==='ArrowLeft'||k==='ArrowRight')h=true;
-else if(l.length===1){if('fglktwrdybjq,[]+=-0123456789'.indexOf(l)>=0)h=true;
+else if(l.length===1){if('fglktwrdybjqn,[]+=-0123456789'.indexOf(l)>=0)h=true;
 else if(l==='h')h=c&&!m;
 else if(l==='m'||l==='p'||l==='s')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
@@ -252,6 +257,25 @@ mod tests {
         let js = build_init_script(false);
         assert!(js.contains("!m.paused && !m.ended && !m.muted && m.volume > 0"));
         assert!(js.contains("'volumechange'"));
+    }
+
+    #[test]
+    fn fullscreen_listeners_use_capture_and_reset_on_pagehide() {
+        for listener in [
+            "['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true))",
+            "document.addEventListener('webkitbeginfullscreen',()=>fs(true),true)",
+            "document.addEventListener('webkitendfullscreen',()=>fs(false),true)",
+            "window.addEventListener('pagehide',()=>fs(false))",
+        ] {
+            assert!(BASE_SCRIPT.contains(listener), "{listener}");
+        }
+        assert!(BASE_SCRIPT.contains("if(a!==lfs){lfs=a;P({type:'fullscreen',active:a})}"));
+    }
+
+    #[test]
+    fn forwards_new_window_shortcut() {
+        let keys = BASE_SCRIPT.split_once("'.indexOf(l)").unwrap().0;
+        assert!(keys.rsplit_once('\'').unwrap().1.contains('n'));
     }
 
     #[test]

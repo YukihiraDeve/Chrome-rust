@@ -37,32 +37,49 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
     );
     // Un clic dans le panneau ne ferme pas l'Omnibox.
     p.hit(panel, UiAction::NoOp);
+    if panel.width < 24.0 || panel.height < 24.0 {
+        return;
+    }
 
     // Ligne de saisie.
-    p.magnifier(panel.x + 18.0, panel.y + (INPUT_H - 15.0) / 2.0, pal.accent_bright);
-    let tx = panel.x + 46.0;
-    let badge_w = 86.0;
-    let text_w = (panel.width - 46.0 - badge_w - 24.0).max(0.0);
+    let input_h = INPUT_H.min(panel.height);
+    let text_offset = if panel.width >= 90.0 {
+        p.magnifier(panel.x + 18.0, panel.y + (input_h - 15.0) / 2.0, pal.accent_bright);
+        46.0
+    } else {
+        8.0
+    };
+    let tx = panel.x + text_offset;
+    let badge_w = if panel.width >= 280.0 { 86.0 } else { 0.0 };
+    let text_w = (panel.width - text_offset - badge_w - 24.0_f32.min(panel.width / 4.0)).max(0.0);
     if ui.omnibox_all_selected && !ui.omnibox_input.is_empty() {
-        let sw = ui.omnibox_cursor_x_px.clamp(8.0, text_w);
-        p.quad(r(tx, panel.y + (INPUT_H - 24.0) / 2.0, sw, 24.0), pal.accent.with_alpha(0.28), 4.0);
+        let sw = ui.omnibox_cursor_x_px.clamp(8.0_f32.min(text_w), text_w);
+        p.quad(r(tx, panel.y + (input_h - 24.0) / 2.0, sw, 24.0), pal.accent.with_alpha(0.28), 4.0);
     }
     if ui.omnibox_input.is_empty() {
-        p.label(r(tx, panel.y, text_w, INPUT_H), "Rechercher sur Google ou saisir une URL", 15.0, pal.text_muted);
+        p.label(r(tx, panel.y, text_w, input_h), "Rechercher sur Google ou saisir une URL", 15.0, pal.text_muted);
     } else {
-        p.label(r(tx, panel.y, text_w, INPUT_H), &ui.omnibox_input, 15.0, pal.text_primary);
+        p.label(r(tx, panel.y, text_w, input_h), &ui.omnibox_input, 15.0, pal.text_primary);
     }
     let cx = tx + ui.omnibox_cursor_x_px.clamp(0.0, text_w);
-    p.quad(r(cx, panel.y + (INPUT_H - 20.0) / 2.0, 2.0, 20.0), pal.accent_bright, 1.0);
-    p.badge(r(panel.x + panel.width - badge_w - 14.0, panel.y + (INPUT_H - 24.0) / 2.0, badge_w, 24.0), "google.com", 11.0);
-    p.separator_h(panel.x, panel.y + INPUT_H, panel.width);
+    p.quad(r(cx, panel.y + (input_h - 20.0) / 2.0, 2.0, 20.0), pal.accent_bright, 1.0);
+    if badge_w > 0.0 {
+        p.badge(r(panel.x + panel.width - badge_w - 14.0, panel.y + (input_h - 24.0) / 2.0, badge_w, 24.0), "google.com", 11.0);
+    }
 
     // Suggestions.
-    let mut y = panel.y + INPUT_H + 1.0;
-    let shown = ui.omnibox_suggestions.len().min(MAX_SUGGESTIONS);
+    let show_footer = panel.width >= 360.0 && panel.height >= panel_height(ui);
+    let footer_h = if show_footer { FOOTER_H } else { 0.0 };
+    let list_space = (panel.height - input_h - footer_h - 13.0).max(0.0);
+    let shown = ui.omnibox_suggestions.len().min(MAX_SUGGESTIONS).min((list_space / ROW_H) as usize);
+    let footer_y = panel.y + panel.height - footer_h;
+    if shown > 0 || show_footer {
+        p.separator_h(panel.x, panel.y + input_h, panel.width);
+    }
     if shown > 0 {
-        y += 6.0;
-        for (i, s) in ui.omnibox_suggestions.iter().take(MAX_SUGGESTIONS).enumerate() {
+        let mut y = panel.y + input_h + 7.0;
+        let first = ui.omnibox_selected.saturating_sub(shown - 1).min(ui.omnibox_suggestions.len().min(MAX_SUGGESTIONS) - shown);
+        for (i, s) in ui.omnibox_suggestions.iter().enumerate().skip(first).take(shown) {
             let row = r(panel.x + 6.0, y, panel.width - 12.0, ROW_H);
             let selected = i == ui.omnibox_selected;
             if selected {
@@ -71,16 +88,21 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
                 p.quad(row, pal.overlay_selected.with_alpha(0.6), 8.0);
             }
             let icon_color = if selected { pal.accent_bright } else { pal.text_muted };
-            p.centered(r(row.x + 8.0, row.y, 28.0, row.height), icon_for(s.kind), 13.0, icon_color, FontWeight::SemiBold);
-            let has_sec = s.secondary.is_some();
-            let pw = if has_sec { row.width * 0.58 } else { row.width - 60.0 };
+            let text_offset = if row.width >= 80.0 {
+                p.centered(r(row.x + 8.0, row.y, 28.0, row.height), icon_for(s.kind), 13.0, icon_color, FontWeight::SemiBold);
+                44.0
+            } else {
+                6.0
+            };
+            let secondary = s.secondary.as_ref().filter(|_| row.width >= 280.0);
+            let pw = if secondary.is_some() { row.width * 0.58 } else { row.width - 8.0 };
             p.label(
-                r(row.x + 44.0, row.y, pw - 44.0, row.height),
-                &truncate(&s.primary, ((pw - 44.0) / 7.5).max(4.0) as usize),
+                r(row.x + text_offset, row.y, pw - text_offset, row.height),
+                &truncate(&s.primary, ((pw - text_offset) / 7.5).max(1.0) as usize),
                 14.0,
                 pal.text_primary,
             );
-            if let Some(sec) = &s.secondary {
+            if let Some(sec) = secondary {
                 let sw = row.width - pw - 16.0;
                 p.text_ex(
                     r(row.x + pw, row.y, sw, row.height),
@@ -94,12 +116,16 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
             p.hit(row, UiAction::SelectSuggestion(i));
             y += ROW_H;
         }
-        y += 6.0;
-        p.separator_h(panel.x, y - 1.0, panel.width);
+        if show_footer {
+            p.separator_h(panel.x, footer_y - 1.0, panel.width);
+        }
     }
 
     // Pied de page : raccourcis clavier.
-    let fy = panel.y + panel.height - FOOTER_H;
+    if !show_footer {
+        return;
+    }
+    let fy = footer_y;
     let mut x = panel.x + 16.0;
     for (key, label, kw) in [("↵", "Rechercher", 24.0), ("↑↓", "Naviguer", 30.0), ("Tab", "Compléter", 34.0)] {
         p.badge(r(x, fy + 8.0, kw, 20.0), key, 10.5);
@@ -107,13 +133,15 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
         p.label(r(x, fy, 80.0, FOOTER_H), label, 11.5, pal.text_muted);
         x += 80.0;
     }
-    let engine = format!("Moteur par défaut : {}", input.browser.settings.search_engine_name);
-    p.text_ex(
-        r(panel.x + panel.width - 216.0, fy, 200.0, FOOTER_H),
-        &engine,
-        11.5,
-        pal.text_muted,
-        FontWeight::Regular,
-        TextAlign::Right,
-    );
+    if panel.width >= 590.0 {
+        let engine = format!("Moteur par défaut : {}", input.browser.settings.search_engine_name);
+        p.text_ex(
+            r(panel.x + panel.width - 216.0, fy, 200.0, FOOTER_H),
+            &engine,
+            11.5,
+            pal.text_muted,
+            FontWeight::Regular,
+            TextAlign::Right,
+        );
+    }
 }

@@ -1,8 +1,9 @@
 //! Services spécifiques à l'OS : mesure mémoire, pression mémoire, thème système,
-//! chrome de fenêtre et fenêtre overlay.
+//! chrome de fenêtre, fenêtre overlay et glisser-déposer d’URL.
 
 use imagine_core::ResolvedTheme;
 
+mod drag;
 mod memory;
 mod os_vault;
 mod window;
@@ -12,12 +13,16 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
+pub use drag::{poll_url_drag_result, start_url_drag, UrlDragOutcome};
 pub use memory::{detect_memory_pressure, sample_memory, MemorySnapshot};
 pub use os_vault::{
     extract_host, os_vault_list_all, os_vault_lookup, os_vault_name, os_vault_save,
     parse_security_output, pick_file_dialog,
 };
-pub use window::{attach_overlay_window, configure_main_window, detach_overlay_window, focus_chrome};
+pub use window::{
+    attach_overlay_window, configure_main_window, detach_overlay_window, focus_chrome,
+    resize_direction,
+};
 
 /// Thème système courant.
 pub fn detect_system_theme() -> ResolvedTheme {
