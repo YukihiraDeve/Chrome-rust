@@ -11,6 +11,14 @@ pub enum IpcMessage {
     Nav { can_back: bool, can_forward: bool },
     Credentials { origin: String, username: String, password: String },
     Shortcut { key: String, meta: bool, ctrl: bool, shift: bool, alt: bool },
+    ContextMenu {
+        x: f32,
+        y: f32,
+        link_url: Option<String>,
+        selection_text: Option<String>,
+        image_url: Option<String>,
+        is_editable: bool,
+    },
 }
 
 pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
@@ -57,6 +65,30 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
                 alt: f("alt"),
             })
         }
+        "contextmenu" => {
+            let text = |k: &str| {
+                v.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            let coord = |k: &str| {
+                let n = v.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+                if n.is_finite() {
+                    n as f32
+                } else {
+                    0.0
+                }
+            };
+            Some(IpcMessage::ContextMenu {
+                x: coord("x"),
+                y: coord("y"),
+                link_url: text("link"),
+                selection_text: text("selection"),
+                image_url: text("image"),
+                is_editable: flag("editable").unwrap_or(false),
+            })
+        }
         _ => None,
     }
 }
@@ -98,6 +130,22 @@ impl IpcMessage {
                 ctrl,
                 shift,
                 alt,
+            },
+            IpcMessage::ContextMenu {
+                x,
+                y,
+                link_url,
+                selection_text,
+                image_url,
+                is_editable,
+            } => EngineEvent::ContextMenuRequested {
+                tab,
+                x,
+                y,
+                link_url,
+                selection_text,
+                image_url,
+                is_editable,
             },
         }
     }
@@ -172,6 +220,31 @@ mod tests {
             .unwrap()
             .into_event(TabId(2));
         assert!(matches!(e, EngineEvent::ShortcutPressed { tab: TabId(2), .. }));
+    }
+
+    #[test]
+    fn parses_context_menu() {
+        let m = parse_ipc_message(
+            r#"{"type":"contextmenu","x":10.5,"y":20,"link":"https://a.com","selection":"hi","image":null,"editable":true}"#,
+        );
+        assert_eq!(
+            m,
+            Some(IpcMessage::ContextMenu {
+                x: 10.5,
+                y: 20.0,
+                link_url: Some("https://a.com".into()),
+                selection_text: Some("hi".into()),
+                image_url: None,
+                is_editable: true
+            })
+        );
+        let e = m.unwrap().into_event(TabId(4));
+        assert!(matches!(
+            e,
+            EngineEvent::ContextMenuRequested { tab: TabId(4), is_editable: true, .. }
+        ));
+        let min = parse_ipc_message(r#"{"type":"contextmenu"}"#).unwrap();
+        assert!(matches!(min, IpcMessage::ContextMenu { is_editable: false, link_url: None, .. }));
     }
 
     #[test]

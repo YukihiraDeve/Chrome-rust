@@ -10,7 +10,7 @@ pub mod state;
 pub mod theme;
 
 pub use layout::{build_frame, FrameOutput, PageData, RenderInput};
-pub use state::{HitBox, PendingPassword, PlatformChrome, UiAction, UiState};
+pub use state::{ContextMenuItem, ContextMenuState, HitBox, PendingPassword, PlatformChrome, UiAction, UiState};
 pub use theme::ThemePalette;
 
 #[cfg(test)]

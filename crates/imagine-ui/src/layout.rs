@@ -7,7 +7,7 @@ use imagine_platform::{format_bytes, MemorySnapshot};
 use imagine_search::HistoryEntry;
 
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
-use crate::state::{HitBox, PlatformChrome, UiAction, UiState};
+use crate::state::{ContextMenuState, HitBox, PlatformChrome, UiAction, UiState};
 use crate::theme::ThemePalette;
 use crate::{omnibox, pages};
 
@@ -32,6 +32,10 @@ pub struct PageData<'a> {
     pub bookmarks: &'a [Bookmark],
     pub passwords: &'a [PasswordMeta],
     pub downloads: &'a [DownloadItem],
+    pub detected_browsers: &'a [imagine_core::DetectedBrowser],
+    pub last_import_report: Option<&'a imagine_core::ImportReport>,
+    pub imported_cookies_count: usize,
+    pub os_vault_name: &'a str,
 }
 
 pub struct RenderInput<'a> {
@@ -147,8 +151,15 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         if input.inline_overlay {
             // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
             let modal = true;
-            let backdrop = if input.ui.omnibox_open { UiAction::CloseOmnibox } else { UiAction::ToggleMenu };
-            if input.ui.omnibox_open {
+            let ctx = input.ui.context_menu.is_some();
+            let backdrop = if ctx {
+                UiAction::CloseContextMenu
+            } else if input.ui.omnibox_open {
+                UiAction::CloseOmnibox
+            } else {
+                UiAction::ToggleMenu
+            };
+            if input.ui.omnibox_open && !ctx {
                 // Scrim subtil dans la couche overlay (sous le panneau, au-dessus de la page).
                 let alpha = if input.theme == ResolvedTheme::Dark { 0.30 } else { 0.08 };
                 let mut scrim = Painter::new(Color::TRANSPARENT, pal, None);
@@ -186,7 +197,11 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, w: 
     let pad: f32 = if input.overlay_opaque { 0.0 } else { 28.0 };
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
-    let panel = if input.ui.omnibox_open {
+    let panel = if let Some(menu) = &input.ui.context_menu {
+        let panel = context_menu_rect(menu, w, h);
+        draw_context_menu(&mut op, menu, panel);
+        panel
+    } else if input.ui.omnibox_open {
         let panel = match anchor {
             Anchor::Horizontal(bar) => {
                 let height = omnibox::panel_height(input.ui);
@@ -282,9 +297,62 @@ fn draw_toast(p: &mut Painter, msg: &str, w: f32, h: f32) {
     p.append_as_overlay(t);
 }
 
-const MENU_W: f32 = 240.0;
-const MENU_ITEM_H: f32 = 32.0;
-const MENU_ITEMS: usize = 10;
+const MENU_W: f32 = 248.0;
+const MENU_ITEM_H: f32 = 30.0;
+const MENU_ITEMS: usize = 11;
+
+const CTX_W: f32 = 244.0;
+const CTX_PAD_Y: f32 = 6.0;
+const CTX_ITEM_H: f32 = 30.0;
+const CTX_SEP_H: f32 = 7.0;
+const CTX_MARGIN: f32 = 8.0;
+
+/// Taille du menu contextuel (largeur fixe, hauteur selon les lignes et séparateurs).
+fn context_menu_size(menu: &ContextMenuState) -> (f32, f32) {
+    let seps = menu.items.iter().enumerate().filter(|(i, it)| *i > 0 && it.separator_before).count();
+    (CTX_W, 2.0 * CTX_PAD_Y + menu.items.len() as f32 * CTX_ITEM_H + seps as f32 * CTX_SEP_H)
+}
+
+/// Rectangle du menu contextuel, replacé pour ne jamais sortir de la fenêtre `w × h`.
+pub(crate) fn context_menu_rect(menu: &ContextMenuState, w: f32, h: f32) -> Rect {
+    let (mw, mh) = context_menu_size(menu);
+    let max_x = (w - mw - CTX_MARGIN).max(CTX_MARGIN);
+    let max_y = (h - mh - CTX_MARGIN).max(CTX_MARGIN);
+    r(menu.x.clamp(CTX_MARGIN, max_x), menu.y.clamp(CTX_MARGIN, max_y), mw, mh)
+}
+
+fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
+    let pal = p.pal;
+    p.push_quad(
+        Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
+            .with_border(pal.border_strong, 1.0)
+            .with_shadow(pal.shadow, 24.0, 8.0),
+    );
+    p.hit(panel, UiAction::NoOp);
+    let mut y = panel.y + CTX_PAD_Y;
+    for (i, item) in menu.items.iter().enumerate() {
+        if i > 0 && item.separator_before {
+            p.separator_h(panel.x + 12.0, y + (CTX_SEP_H / 2.0).floor(), panel.width - 24.0);
+            y += CTX_SEP_H;
+        }
+        let row = r(panel.x + 6.0, y, panel.width - 12.0, CTX_ITEM_H);
+        let enabled = !item.disabled;
+        if enabled && p.is_hovered(&item.action) {
+            p.quad(row, pal.overlay_selected, 7.0);
+        }
+        let color = if enabled { pal.text_primary } else { pal.text_muted };
+        let sc_w = item.shortcut.as_ref().map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
+        let label_w = (row.width - 20.0 - sc_w).max(0.0);
+        p.label(r(row.x + 10.0, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), 13.0, color);
+        if let Some(sc) = &item.shortcut {
+            p.text_ex(r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height), sc, 12.0, pal.text_muted, FontWeight::Regular, imagine_gpu::TextAlign::Right);
+        }
+        if enabled {
+            p.hit(row, item.action.clone());
+        }
+        y += CTX_ITEM_H;
+    }
+}
 
 fn menu_rect(vertical: bool, w: f32, h: f32) -> Rect {
     let mh = MENU_ITEMS as f32 * MENU_ITEM_H + 12.0;
@@ -315,6 +383,7 @@ fn draw_menu(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
         ("Historique", UiAction::OpenInternalPage(InternalPage::History)),
         ("Favoris", UiAction::OpenInternalPage(InternalPage::Bookmarks)),
         ("Mots de passe", UiAction::OpenInternalPage(InternalPage::Passwords)),
+        ("Importer (Chrome / Safari / Arc)", UiAction::OpenInternalPage(InternalPage::Import)),
         ("Téléchargements", UiAction::OpenInternalPage(InternalPage::Downloads)),
         ("Moniteur Mémoire", UiAction::OpenInternalPage(InternalPage::Memory)),
         ("Réglages", UiAction::OpenInternalPage(InternalPage::Settings)),
@@ -485,6 +554,16 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
         let star = r(bar.x + bar.width - 32.0, bar.y + 3.0, 26.0, 24.0);
         let (glyph, c) = if input.data.active_bookmarked { ("★", pal.accent_bright) } else { ("☆", pal.text_muted) };
         p.icon_button(star, glyph, c, UiAction::ToggleBookmark);
+        if input.data.matching_passwords.is_empty() && input.browser.settings.sync_os_keychain {
+            let key = r(star.x - 4.0 - 34.0, bar.y + 4.0, 34.0, 22.0);
+            let action = UiAction::LookupOsKeychain;
+            if p.is_hovered(&action) {
+                p.quad(key, pal.surface_hover, 11.0);
+            }
+            p.push_quad(Quad::rounded(key.x, key.y, key.width, key.height, Color::TRANSPARENT, 11.0).with_border(pal.border_strong, 1.0));
+            p.centered(key, "Clé", 11.0, pal.text_muted, FontWeight::Medium);
+            p.hit(key, action);
+        }
         if let Some(m) = input.data.matching_passwords.first() {
             let fill = r(star.x - 4.0 - 62.0, bar.y + 4.0, 62.0, 22.0);
             let action = UiAction::AutofillPassword(m.id);

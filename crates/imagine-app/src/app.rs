@@ -3,7 +3,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use imagine_core::{Bookmark, DownloadItem, DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, PasswordMeta};
+use imagine_core::{
+    Bookmark, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport, InternalPage, Lifecycle, MemoryPressure,
+    PasswordMeta,
+};
 use imagine_engine::{EngineEvent, Rect};
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface};
@@ -13,7 +16,7 @@ use imagine_platform::{
 };
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, Storage};
-use imagine_ui::{build_frame, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
+use imagine_ui::{build_frame, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -21,6 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
+use crate::ctxmenu;
 use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
 use crate::tabs::{restore_browser, session_from_browser, TabManager, TabSideEffect};
 use crate::Args;
@@ -88,6 +92,11 @@ struct Rt {
     bookmarks_cache: Vec<Bookmark>,
     passwords_cache: Vec<PasswordMeta>,
     downloads: Vec<DownloadItem>,
+    /// Navigateurs détectés : analysés uniquement à l'ouverture de `imagine://import`.
+    detected_browsers: Vec<DetectedBrowser>,
+    detected_scanned: bool,
+    last_import_report: Option<ImportReport>,
+    imported_cookies_count: usize,
     next_download_id: u64,
     toast_until: Option<Instant>,
 }
@@ -206,6 +215,7 @@ impl Rt {
         let hub = WebViewHub::new(web_dir).with_downloads_dir(imagine_platform::downloads_dir());
         let (tx, rx) = crossbeam_channel::unbounded::<EngineEvent>();
         let now_i = Instant::now();
+        let imported_cookies_count = storage.count_imported_cookies();
         Ok(Self {
             tabs: TabManager::new(hub, tx, rx),
             overlay: None,
@@ -237,6 +247,10 @@ impl Rt {
             bookmarks_cache: Vec::new(),
             passwords_cache: Vec::new(),
             downloads: Vec::new(),
+            detected_browsers: Vec::new(),
+            detected_scanned: false,
+            last_import_report: None,
+            imported_cookies_count,
             next_download_id: 1,
             toast_until: None,
         })
@@ -265,7 +279,17 @@ impl Rt {
         if page != Some(InternalPage::Passwords) {
             self.passwords_cache = Vec::new();
         }
+        if page != Some(InternalPage::Import) {
+            self.detected_browsers = Vec::new();
+            self.detected_scanned = false;
+        }
         match page {
+            Some(InternalPage::Import) => {
+                if !self.detected_scanned {
+                    self.detected_browsers = imagine_storage::detect_installed_browsers();
+                    self.detected_scanned = true;
+                }
+            }
             Some(InternalPage::History) => {
                 self.history_cache = if self.ui.history_search.trim().is_empty() {
                     self.storage.recent_history(100)
@@ -316,6 +340,22 @@ impl Rt {
                         self.run_shortcut(cmd);
                     }
                 }
+                TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable } => {
+                    let content = self.last_frame.as_ref().map(|f| f.content_rect);
+                    let (cx, cy) = content.map_or((0.0, 0.0), |c| (c.x, c.y));
+                    let items = ctxmenu::web_menu(
+                        &self.browser,
+                        self.active_bookmarked,
+                        link_url.as_deref(),
+                        selection_text.as_deref(),
+                        image_url.as_deref(),
+                        is_editable,
+                    );
+                    imagine_platform::focus_chrome(&self.window);
+                    self.ui.open_context_menu(ContextMenuState { x: cx + x, y: cy + y, items });
+                    self.dirty = true;
+                }
+                TabSideEffect::PageLoadFinished { tab, url } => self.inject_imported_cookies(tab, &url),
                 TabSideEffect::CredentialsSubmitted { origin, username, password } => {
                     let known = self
                         .storage
@@ -564,9 +604,10 @@ impl Rt {
                     let (x, y) = self.cursor;
                     !(x >= o.rect.x && x < o.rect.x + o.rect.width && y >= o.rect.y && y < o.rect.y + o.rect.height)
                 });
-                if outside_overlay && (self.ui.omnibox_open || self.ui.menu_open) {
+                if outside_overlay && (self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()) {
                     self.ui.close_omnibox();
                     self.ui.menu_open = false;
+                    self.ui.close_context_menu();
                     self.dirty = true;
                 } else {
                     let hit = self.last_frame.as_ref().and_then(|f| f.hit_test_main(self.cursor.0, self.cursor.1));
@@ -574,6 +615,9 @@ impl Rt {
                         self.dispatch(a);
                     }
                 }
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.on_right_click();
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -603,6 +647,29 @@ impl Rt {
         }
         if self.dirty {
             self.window.request_redraw();
+        }
+    }
+
+    /// Clic droit sur la fenêtre principale : menu contextuel selon la zone survolée.
+    fn on_right_click(&mut self) {
+        imagine_platform::focus_chrome(&self.window);
+        let (x, y) = self.cursor;
+        let hit = self.last_frame.as_ref().and_then(|f| f.hit_test_main(x, y));
+        if hit == Some(UiAction::CloseContextMenu) {
+            // Menu déjà ouvert : le fond (mode inline) ne fait que le refermer.
+            self.ui.close_context_menu();
+            self.dirty = true;
+            return;
+        }
+        let items = match hit {
+            Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => ctxmenu::tab_menu(&self.browser, id),
+            Some(UiAction::OpenOmnibox) => ctxmenu::omnibox_menu(&self.browser),
+            Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.browser, &url),
+            _ => ctxmenu::page_menu(&self.browser),
+        };
+        if !items.is_empty() {
+            self.ui.open_context_menu(ContextMenuState { x, y, items });
+            self.dirty = true;
         }
     }
 
@@ -773,7 +840,9 @@ impl Rt {
                 None => return,
             },
             ShortcutCmd::Escape => {
-                if self.ui.add_password_open {
+                if self.ui.context_menu.is_some() {
+                    self.ui.close_context_menu();
+                } else if self.ui.add_password_open {
                     self.ui.close_add_password();
                 } else if self.ui.add_shortcut_open {
                     self.ui.close_add_shortcut();
@@ -1022,8 +1091,13 @@ impl Rt {
                 | UiAction::FocusHistorySearch
                 | UiAction::OpenAddPassword
                 | UiAction::OpenAddShortcut
+                | UiAction::PasteIntoOmnibox
         ) {
             imagine_platform::focus_chrome(&self.window);
+        }
+        // Toute action choisie dans un menu contextuel (hors fond du panneau) le referme.
+        if self.ui.context_menu.is_some() && action != UiAction::NoOp {
+            self.ui.close_context_menu();
         }
         if !matches!(action, UiAction::FocusHistorySearch) {
             self.ui.history_search_focused = false;
@@ -1192,7 +1266,12 @@ impl Rt {
             UiAction::SavePendingPassword => {
                 if let Some(p) = self.ui.pending_password.take() {
                     match self.storage.save_password(&p.origin, &p.username, &p.password, now) {
-                        Ok(_) => self.show_toast("Mot de passe enregistré"),
+                        Ok(_) => {
+                            if self.browser.settings.sync_os_keychain {
+                                let _ = imagine_platform::os_vault_save(&p.origin, &p.username, &p.password);
+                            }
+                            self.show_toast("Mot de passe enregistré");
+                        }
                         Err(e) => {
                             tracing::warn!("enregistrement du mot de passe : {e}");
                             self.show_toast("Échec de l'enregistrement");
@@ -1232,6 +1311,9 @@ impl Rt {
                 let secret = std::mem::take(&mut self.ui.add_password_secret);
                 match self.storage.save_password(&origin, &user, &secret, now) {
                     Ok(_) => {
+                        if self.browser.settings.sync_os_keychain {
+                            let _ = imagine_platform::os_vault_save(&origin, &user, &secret);
+                        }
                         self.ui.close_add_password();
                         self.show_toast("Mot de passe enregistré");
                     }
@@ -1263,6 +1345,72 @@ impl Rt {
                     self.tabs.with_active(&self.browser, |r| r.set_zoom(1.0));
                 }
             }
+            UiAction::DuplicateTab(id) => {
+                if self.browser.duplicate_tab(id, now).is_some() {
+                    self.ui.reader_scroll_y = 0.0;
+                    self.ui.page_scroll_y = 0.0;
+                }
+            }
+            UiAction::CloseOtherTabs(id) => {
+                let closed = self.browser.close_other_tabs(id, now);
+                for c in closed {
+                    self.tabs.drop_tab(c);
+                }
+                self.ui.reader_scroll_y = 0.0;
+                self.ui.page_scroll_y = 0.0;
+            }
+            UiAction::OpenUrlInNewTab(url) => {
+                self.browser.open_url_in_new_tab(&url, now);
+                self.ui.page_scroll_y = 0.0;
+            }
+            UiAction::SearchGoogleInNewTab(q) => {
+                self.browser.open_url_in_new_tab(&ctxmenu::google_search_url(&q), now);
+                self.ui.page_scroll_y = 0.0;
+            }
+            UiAction::CopyText(s) => {
+                let ok = imagine_platform::write_clipboard_text(&s);
+                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+            }
+            UiAction::PasteIntoOmnibox => {
+                let text = imagine_platform::read_clipboard_text().unwrap_or_default().replace(['\r', '\n'], " ");
+                self.ui.open_omnibox(&text);
+                self.ui.omnibox_all_selected = false;
+                self.omnibox_refresh();
+            }
+            UiAction::PasteAndGo => {
+                let text = imagine_platform::read_clipboard_text().unwrap_or_default();
+                let text = text.trim().replace(['\r', '\n'], " ");
+                if text.is_empty() {
+                    self.show_toast("Presse-papiers vide");
+                } else {
+                    self.navigate_active(&text);
+                }
+            }
+            UiAction::PasteIntoPage => match imagine_platform::read_clipboard_text().filter(|t| !t.is_empty()) {
+                Some(text) => {
+                    self.tabs.with_active(&self.browser, |r| r.paste_text(&text));
+                }
+                None => self.show_toast("Presse-papiers vide"),
+            },
+            UiAction::CloseContextMenu => self.ui.close_context_menu(),
+            UiAction::ImportBrowserProfile(idx) => match self.detected_browsers.get(idx).cloned() {
+                Some(b) => {
+                    let rep = imagine_storage::import_browser_profile(&self.storage, &b, now);
+                    self.finish_import(rep);
+                }
+                None => self.show_toast("Navigateur introuvable"),
+            },
+            UiAction::ImportPasswordsCsv => self.import_passwords_csv(now),
+            UiAction::ImportCookiesFile => self.import_cookies_file(),
+            UiAction::ToggleOsKeychainSync => {
+                let s = &mut self.browser.settings;
+                s.sync_os_keychain = !s.sync_os_keychain;
+                let (on, name) = (s.sync_os_keychain, imagine_platform::os_vault_name());
+                self.save_settings_if_real();
+                self.show_toast(format!("Synchronisation {name} : {}", if on { "activée" } else { "désactivée" }));
+            }
+            UiAction::LookupOsKeychain => self.lookup_os_keychain(now),
+            UiAction::ImportFromOsKeychain => self.import_from_os_keychain(now),
         }
         self.dirty = true;
     }
@@ -1291,6 +1439,139 @@ impl Rt {
         let (Some(user), Some(secret)) = (user, self.storage.reveal_password(id).ok().flatten()) else { return };
         if self.tabs.with_active(&self.browser, |r| r.autofill_credentials(&user, &secret)) {
             self.show_toast("Identifiants remplis");
+        }
+    }
+
+    // ---------- Import & Trousseau ----------
+
+    /// Mémorise le rapport, rafraîchit les compteurs et affiche un toast récapitulatif.
+    fn finish_import(&mut self, rep: ImportReport) {
+        self.imported_cookies_count = self.storage.count_imported_cookies();
+        self.show_toast(format!(
+            "Import {} : {} historiques, {} favoris, {} mots de passe",
+            rep.source_label, rep.history_imported, rep.bookmarks_imported, rep.passwords_imported
+        ));
+        self.last_import_report = Some(rep);
+    }
+
+    fn read_picked_file(&mut self, title: &str, exts: &[&str]) -> Option<String> {
+        let path = imagine_platform::pick_file_dialog(title, exts)?;
+        match std::fs::read_to_string(&path) {
+            Ok(txt) => Some(txt),
+            Err(e) => {
+                tracing::warn!("lecture du fichier d'import : {e}");
+                self.show_toast("Lecture du fichier impossible");
+                None
+            }
+        }
+    }
+
+    fn import_passwords_csv(&mut self, now: u64) {
+        let Some(txt) = self.read_picked_file("Importer des mots de passe (CSV)", &["csv"]) else { return };
+        match imagine_storage::import_passwords_csv(&self.storage, &txt, now) {
+            Ok(n) => {
+                self.last_import_report = Some(ImportReport {
+                    source_label: "CSV".to_string(),
+                    history_imported: 0,
+                    bookmarks_imported: 0,
+                    passwords_imported: n,
+                    cookies_imported: 0,
+                    warnings: Vec::new(),
+                });
+                self.show_toast(format!("{n} mot(s) de passe importé(s)"));
+            }
+            Err(e) => {
+                tracing::warn!("import CSV : {e}");
+                self.show_toast("CSV invalide : import impossible");
+            }
+        }
+    }
+
+    fn import_cookies_file(&mut self) {
+        let Some(txt) = self.read_picked_file("Importer des cookies", &["txt", "json"]) else { return };
+        match imagine_storage::import_cookies_content(&self.storage, &txt) {
+            Ok(n) => {
+                self.imported_cookies_count = self.storage.count_imported_cookies();
+                self.last_import_report = Some(ImportReport {
+                    source_label: "Cookies".to_string(),
+                    history_imported: 0,
+                    bookmarks_imported: 0,
+                    passwords_imported: 0,
+                    cookies_imported: n,
+                    warnings: Vec::new(),
+                });
+                self.show_toast(format!("{n} cookie(s) importé(s)"));
+            }
+            Err(e) => {
+                tracing::warn!("import cookies : {e}");
+                self.show_toast("Fichier de cookies invalide");
+            }
+        }
+    }
+
+    /// Cherche les identifiants du site actif dans le coffre du système, les copie dans le coffre local et remplit la page.
+    fn lookup_os_keychain(&mut self, now: u64) {
+        let name = imagine_platform::os_vault_name();
+        let url = self.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
+        let origin = origin_of(&url);
+        if origin.is_empty() {
+            self.show_toast("Ouvrez d'abord un site web");
+            return;
+        }
+        match imagine_platform::os_vault_lookup(&url) {
+            Ok(found) if !found.is_empty() => {
+                let (user, secret) = found[0].clone();
+                if let Err(e) = self.storage.save_password(&origin, &user, &secret, now) {
+                    tracing::warn!("copie dans le coffre local : {e}");
+                }
+                self.tabs.with_active(&self.browser, |r| r.autofill_credentials(&user, &secret));
+                self.show_toast(format!("Rempli depuis {name}"));
+            }
+            Ok(_) => self.show_toast(format!("Aucun identifiant trouvé dans {name}")),
+            Err(e) => {
+                tracing::warn!("{name} : {e}");
+                self.show_toast(format!("{name} indisponible"));
+            }
+        }
+    }
+
+    fn import_from_os_keychain(&mut self, now: u64) {
+        let name = imagine_platform::os_vault_name();
+        match imagine_platform::os_vault_list_all() {
+            Ok(list) if list.is_empty() => {
+                self.show_toast("Utilisez « Clé » sur un site ou l'import CSV Apple Passwords");
+            }
+            Ok(list) => {
+                let n = list
+                    .iter()
+                    .filter(|(origin, user, pass)| self.storage.save_password(origin, user, pass, now).is_ok())
+                    .count();
+                self.last_import_report = Some(ImportReport {
+                    source_label: name.to_string(),
+                    history_imported: 0,
+                    bookmarks_imported: 0,
+                    passwords_imported: n,
+                    cookies_imported: 0,
+                    warnings: Vec::new(),
+                });
+                self.show_toast(format!("{n} mot(s) de passe importé(s) depuis {name}"));
+            }
+            Err(e) => {
+                tracing::warn!("{name} : {e}");
+                self.show_toast(format!("{name} indisponible"));
+            }
+        }
+    }
+
+    /// Injecte dans la WebView `tab` les cookies importés applicables à l'hôte de `url`.
+    fn inject_imported_cookies(&mut self, tab: imagine_core::TabId, url: &str) {
+        if self.imported_cookies_count == 0 || origin_of(url).is_empty() {
+            return;
+        }
+        let host = imagine_platform::extract_host(url);
+        let cookies = self.storage.cookies_for_host(&host).unwrap_or_default();
+        if !cookies.is_empty() {
+            self.tabs.with_tab(tab, |r| r.inject_cookies(&cookies));
         }
     }
 
@@ -1324,6 +1605,10 @@ impl Rt {
                 bookmarks: &self.bookmarks_cache,
                 passwords: &self.passwords_cache,
                 downloads: &self.downloads,
+                detected_browsers: &self.detected_browsers,
+                last_import_report: self.last_import_report.as_ref(),
+                imported_cookies_count: self.imported_cookies_count,
+                os_vault_name: imagine_platform::os_vault_name(),
             },
         };
         build_frame(&input)
@@ -1345,7 +1630,7 @@ impl Rt {
 
         // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
         // l'omnibox et le menu utilisent l'overlay.
-        let wants_overlay = self.ui.omnibox_open || self.ui.menu_open;
+        let wants_overlay = self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some();
         let active_is_webview = self.tabs.active_is_webview(&self.browser);
         let use_window = wants_overlay && active_is_webview && !self.overlay_failed;
         let mut inline = wants_overlay && !use_window;

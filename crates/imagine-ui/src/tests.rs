@@ -530,7 +530,7 @@ fn opaque_overlay_has_no_margin() {
 }
 
 #[test]
-fn menu_has_ten_items() {
+fn menu_has_eleven_items() {
     let b = browser(LayoutMode::Horizontal);
     let ui = UiState { menu_open: true, ..UiState::default() };
     let f = frame_data(&b, &ui, false, PageData::default());
@@ -543,8 +543,9 @@ fn menu_has_ten_items() {
     ] {
         assert!(f.overlay_hit_boxes.iter().any(|h| h.action == a), "{a:?}");
     }
-    // NoOp (fond) + 10 lignes.
-    assert_eq!(f.overlay_hit_boxes.len(), 11);
+    assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::OpenInternalPage(imagine_core::InternalPage::Import)));
+    // NoOp (fond) + 11 lignes.
+    assert_eq!(f.overlay_hit_boxes.len(), 12);
 }
 
 #[test]
@@ -608,4 +609,149 @@ fn omnibox_select_all_replace_cut_and_word_delete() {
     assert_eq!(ui.find_query, "foo ");
     ui.find_clear();
     assert!(ui.find_query.is_empty());
+}
+
+fn ctx_item(label: &str, action: UiAction, disabled: bool, sep: bool) -> crate::ContextMenuItem {
+    crate::ContextMenuItem { label: label.into(), shortcut: Some("⌘X".into()), action, disabled, separator_before: sep }
+}
+
+fn ctx_menu(x: f32, y: f32) -> crate::ContextMenuState {
+    crate::ContextMenuState {
+        x,
+        y,
+        items: vec![
+            ctx_item("Un", UiAction::NewTab, false, false),
+            ctx_item("Deux", UiAction::Reload, true, false),
+            ctx_item("Trois", UiAction::CopyText("x".into()), false, true),
+        ],
+    }
+}
+
+#[test]
+fn context_menu_renders_and_triggers_only_enabled_items() {
+    let b = browser(LayoutMode::Horizontal);
+    let ui = UiState { context_menu: Some(ctx_menu(100.0, 100.0)), ..UiState::default() };
+    // Inline : fond cliquable sans scrim sombre.
+    let f = frame_data(&b, &ui, true, PageData::default());
+    assert!(has(&f, &UiAction::CloseContextMenu) && has(&f, &UiAction::NewTab));
+    assert!(has(&f, &UiAction::CopyText("x".into())));
+    assert!(f.main_list.overlay_quads.iter().all(|q| q.width < 1280.0 || q.height < 800.0));
+    // Fenêtre overlay : panneau = 12 + 3×30 + 1 séparateur de 7.
+    let f = frame_data(&b, &ui, false, PageData::default());
+    let panel = f.overlay_panel_rect.unwrap();
+    assert_eq!((panel.x, panel.y, panel.width, panel.height), (100.0, 100.0, 244.0, 109.0));
+    assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::NewTab));
+    assert!(f.overlay_hit_boxes.iter().all(|h| h.action != UiAction::Reload), "item désactivé non cliquable");
+    assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::NoOp));
+    // Priorité sur l'omnibox.
+    let mut ui2 = ui.clone();
+    ui2.omnibox_open = true;
+    let f = frame_data(&b, &ui2, false, PageData::default());
+    assert_eq!(f.overlay_panel_rect.unwrap().width, 244.0);
+}
+
+#[test]
+fn context_menu_is_clamped_inside_window() {
+    let b = browser(LayoutMode::Horizontal);
+    for (x, y) in [(1275.0, 795.0), (-50.0, -50.0), (1280.0, 0.0), (0.0, 800.0)] {
+        let ui = UiState { context_menu: Some(ctx_menu(x, y)), ..UiState::default() };
+        let f = frame_data(&b, &ui, false, PageData::default());
+        let p = f.overlay_panel_rect.unwrap();
+        assert!(p.x >= 8.0 && p.y >= 8.0, "{x},{y}");
+        assert!(p.x + p.width <= 1280.0 - 8.0 + 0.01 && p.y + p.height <= 800.0 - 8.0 + 0.01, "{x},{y}");
+    }
+    let mut ui = UiState { omnibox_open: true, ..UiState::default() };
+    ui.open_context_menu(ctx_menu(5.0, 5.0));
+    assert!(!ui.omnibox_open && !ui.menu_open && ui.context_menu.is_some());
+    ui.close_context_menu();
+    assert!(ui.context_menu.is_none());
+}
+
+#[test]
+fn import_page_renders_cards_and_report() {
+    use imagine_core::{BrowserSource, DetectedBrowser, ImportReport};
+    let det = [
+        DetectedBrowser {
+            source: BrowserSource::Chrome,
+            profile_name: "Default".into(),
+            has_history: true,
+            has_bookmarks: true,
+            history_path: None,
+            bookmarks_path: None,
+            note: None,
+        },
+        DetectedBrowser {
+            source: BrowserSource::Safari,
+            profile_name: String::new(),
+            has_history: false,
+            has_bookmarks: false,
+            history_path: None,
+            bookmarks_path: None,
+            note: Some("Accès complet au disque requis".into()),
+        },
+    ];
+    let rep = ImportReport {
+        source_label: "Google Chrome".into(),
+        history_imported: 12,
+        bookmarks_imported: 3,
+        passwords_imported: 0,
+        cookies_imported: 0,
+        warnings: vec!["Safari ignoré".into()],
+    };
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("imagine://import", 2);
+    let ui = UiState::default();
+    let data = PageData {
+        detected_browsers: &det,
+        last_import_report: Some(&rep),
+        imported_cookies_count: 7,
+        os_vault_name: "Trousseau macOS",
+        ..PageData::default()
+    };
+    let f = frame_data(&b, &ui, true, data);
+    assert_drawn(&f);
+    for a in [
+        UiAction::ImportBrowserProfile(0),
+        UiAction::ImportBrowserProfile(1),
+        UiAction::ImportPasswordsCsv,
+        UiAction::ImportCookiesFile,
+        UiAction::ImportFromOsKeychain,
+    ] {
+        assert!(has(&f, &a), "{a:?}");
+    }
+    let texts: Vec<&str> = f.main_list.texts.iter().map(|t| t.text.as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("Importer dans Imagine")));
+    assert!(texts.iter().any(|t| t.contains("Import Google Chrome : 12 historiques, 3 favoris")));
+    assert!(texts.iter().any(|t| t.contains("Historique · Favoris")));
+    assert!(texts.iter().any(|t| t.contains("Accès complet")));
+    assert!(texts.iter().any(|t| t.contains("7 cookies stockés chiffrés")));
+    assert!(texts.iter().any(|t| t.contains("Trousseau macOS")));
+    // État vide.
+    let f = frame_data(&b, &ui, true, PageData::default());
+    assert!(f.main_list.texts.iter().any(|t| t.text.contains("Aucun profil Chrome")));
+    assert!(!f.hit_boxes.iter().any(|h| matches!(h.action, UiAction::ImportBrowserProfile(_))));
+}
+
+#[test]
+fn passwords_page_keychain_actions_and_key_button() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("imagine://passwords", 2);
+    let data = PageData { os_vault_name: "Trousseau macOS", ..PageData::default() };
+    let f = frame_data(&b, &UiState::default(), true, data);
+    for a in [UiAction::ImportPasswordsCsv, UiAction::ToggleOsKeychainSync, UiAction::ImportFromOsKeychain, UiAction::OpenAddPassword] {
+        assert!(has(&f, &a), "{a:?}");
+    }
+    assert!(f.main_list.texts.iter().any(|t| t.text.contains("Sync Trousseau macOS : Activée")));
+    b.settings.sync_os_keychain = false;
+    let f = frame_data(&b, &UiState::default(), true, data);
+    assert!(f.main_list.texts.iter().any(|t| t.text.contains("Désactivée")));
+    // Bouton « Clé » dans la barre d'adresse.
+    let mut b = browser(LayoutMode::Horizontal);
+    b.open_url_in_new_tab("https://example.com/", 1);
+    let f = frame_data(&b, &UiState::default(), true, PageData::default());
+    let key = find(&f, &UiAction::LookupOsKeychain);
+    assert_eq!((key.width, key.height), (34.0, 22.0));
+    assert!(key.x + key.width <= find(&f, &UiAction::ToggleBookmark).x);
+    b.settings.sync_os_keychain = false;
+    assert!(!has(&frame_data(&b, &UiState::default(), true, PageData::default()), &UiAction::LookupOsKeychain));
 }

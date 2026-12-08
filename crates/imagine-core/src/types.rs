@@ -46,6 +46,7 @@ pub enum InternalPage {
     Bookmarks,
     Passwords,
     Downloads,
+    Import,
 }
 
 impl InternalPage {
@@ -58,6 +59,7 @@ impl InternalPage {
             InternalPage::Bookmarks => "imagine://bookmarks",
             InternalPage::Passwords => "imagine://passwords",
             InternalPage::Downloads => "imagine://downloads",
+            InternalPage::Import => "imagine://import",
         }
     }
 
@@ -71,9 +73,60 @@ impl InternalPage {
             "imagine://bookmarks" => Some(InternalPage::Bookmarks),
             "imagine://passwords" => Some(InternalPage::Passwords),
             "imagine://downloads" => Some(InternalPage::Downloads),
+            "imagine://import" => Some(InternalPage::Import),
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserSource {
+    Chrome,
+    Safari,
+    Arc,
+    Edge,
+}
+
+impl BrowserSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            BrowserSource::Chrome => "Google Chrome",
+            BrowserSource::Safari => "Safari",
+            BrowserSource::Arc => "Arc",
+            BrowserSource::Edge => "Microsoft Edge",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedBrowser {
+    pub source: BrowserSource,
+    pub profile_name: String,
+    pub has_history: bool,
+    pub has_bookmarks: bool,
+    pub history_path: Option<String>,
+    pub bookmarks_path: Option<String>,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub source_label: String,
+    pub history_imported: usize,
+    pub bookmarks_imported: usize,
+    pub passwords_imported: usize,
+    pub cookies_imported: usize,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedCookie {
+    pub domain: String,
+    pub path: String,
+    pub name: String,
+    pub value: String,
+    pub secure: bool,
+    pub expires_unix: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +238,7 @@ mod tests {
             InternalPage::Bookmarks,
             InternalPage::Passwords,
             InternalPage::Downloads,
+            InternalPage::Import,
         ] {
             assert_eq!(InternalPage::from_url(p.url()), Some(p));
         }

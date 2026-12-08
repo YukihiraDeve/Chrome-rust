@@ -104,6 +104,11 @@ else if(l==='h')h=c&&!m;
 else if(l==='m'||l==='p'||l==='s')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
 P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})}catch(x){}},true);
+window.addEventListener('contextmenu',function(e){try{if(e.shiftKey)return;e.preventDefault();var t=e.target,a=t&&t.closest?t.closest('a[href]'):null,lk=a&&a.href?a.href:null,
+sl=window.getSelection?window.getSelection().toString().trim().slice(0,500):'',
+im=t&&t.tagName==='IMG'&&t.src?t.src:null,
+ed=!!(t&&(t.isContentEditable||t.tagName==='INPUT'||t.tagName==='TEXTAREA'));
+P({type:'contextmenu',x:e.clientX||0,y:e.clientY||0,link:lk,selection:sl||null,image:im,editable:ed})}catch(x){}},true);
 })();"#;
 
 const ADBLOCK_SCRIPT: &str = r#"(function(){
@@ -200,6 +205,7 @@ mod tests {
         assert!(!on.contains("__DOMAINS__"));
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
-        assert!(on.len() < 5120, "script trop gros : {}", on.len());
+        assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
+        assert!(on.len() < 6144, "script trop gros : {}", on.len());
     }
 }

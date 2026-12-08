@@ -28,7 +28,7 @@ impl LiveTab {
 }
 
 /// Effet de bord applicatif produit par un événement moteur, drainé par `app.rs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TabSideEffect {
     CredentialsSubmitted { origin: String, username: String, password: String },
     DownloadStarted { tab: TabId, url: String, path: String },
@@ -37,6 +37,17 @@ pub enum TabSideEffect {
     ActiveUrlChanged,
     /// Raccourci clavier capté dans une WebView.
     Shortcut { key: String, meta: bool, ctrl: bool, shift: bool, alt: bool },
+    /// Clic droit dans la WebView active (coordonnées relatives à la WebView).
+    ContextMenu {
+        x: f32,
+        y: f32,
+        link_url: Option<String>,
+        selection_text: Option<String>,
+        image_url: Option<String>,
+        is_editable: bool,
+    },
+    /// Chargement terminé : permet d'injecter les cookies importés du domaine.
+    PageLoadFinished { tab: TabId, url: String },
 }
 
 pub struct TabManager {
@@ -71,6 +82,18 @@ impl TabManager {
     /// `true` si l'onglet actif est (ou va être) rendu par une WebView.
     pub fn active_is_webview(&self, b: &BrowserState) -> bool {
         b.active_tab_meta().is_some_and(|t| t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated)
+    }
+
+    /// Applique `f` au renderer vivant de l'onglet `id` ; `false` s'il n'y en a pas.
+    pub fn with_tab<F>(&mut self, id: TabId, f: F) -> bool
+    where
+        F: FnOnce(&mut dyn TabRenderer) -> imagine_engine::EngineResult<()>,
+    {
+        let Some(tab) = self.live.get_mut(&id) else { return false };
+        if let Err(e) = f(tab.renderer_mut()) {
+            tracing::warn!("action moteur échouée : {e}");
+        }
+        true
     }
 
     /// Applique `f` au renderer vivant de l'onglet actif ; `false` s'il n'y en a pas.
@@ -198,7 +221,8 @@ impl TabManager {
             | EngineEvent::CredentialsSubmitted { tab, .. }
             | EngineEvent::DownloadStarted { tab, .. }
             | EngineEvent::DownloadCompleted { tab, .. }
-            | EngineEvent::ShortcutPressed { tab, .. } => *tab,
+            | EngineEvent::ShortcutPressed { tab, .. }
+            | EngineEvent::ContextMenuRequested { tab, .. } => *tab,
         };
         // Événements tardifs d'un renderer déjà détruit : ignorés.
         if !self.live.contains_key(&tab_id) {
@@ -238,6 +262,7 @@ impl TabManager {
                     if let Some(LiveTab::WebView(w)) = self.live.get_mut(&tab_id) {
                         let _ = w.on_load_finished();
                     }
+                    self.pending_effects.push(TabSideEffect::PageLoadFinished { tab: tab_id, url: t.url.clone() });
                 }
             }
             EngineEvent::NavigationState { can_go_back, can_go_forward, .. } => {
@@ -264,6 +289,9 @@ impl TabManager {
             }
             EngineEvent::ShortcutPressed { key, meta, ctrl, shift, alt, .. } => {
                 self.pending_effects.push(TabSideEffect::Shortcut { key, meta, ctrl, shift, alt });
+            }
+            EngineEvent::ContextMenuRequested { x, y, link_url, selection_text, image_url, is_editable, .. } => {
+                self.pending_effects.push(TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable });
             }
             EngineEvent::NewWindowRequested { .. } | EngineEvent::Crashed { .. } => return false,
         }
@@ -449,6 +477,32 @@ mod tests {
         assert_eq!(m.pending_effects.len(), 2);
         assert!(matches!(m.pending_effects[0], TabSideEffect::DownloadStarted { .. }));
         assert!(matches!(m.pending_effects[1], TabSideEffect::DownloadCompleted { success: true, .. }));
+    }
+
+    #[test]
+    fn context_menu_and_load_finished_emit_effects() {
+        let mut b = BrowserState::new_with_defaults(0);
+        let id = b.active_tab.unwrap();
+        let mut m = manager_with_reader(id);
+        let st = Storage::open_in_memory().unwrap();
+        let ev = EngineEvent::ContextMenuRequested {
+            tab: id,
+            x: 10.0,
+            y: 20.0,
+            link_url: Some("https://l.com".into()),
+            selection_text: None,
+            image_url: None,
+            is_editable: true,
+        };
+        assert!(m.handle_event(&mut b, &st, ev, 1));
+        assert!(matches!(
+            &m.pending_effects[0],
+            TabSideEffect::ContextMenu { x, y, link_url: Some(l), is_editable: true, .. } if *x == 10.0 && *y == 20.0 && l == "https://l.com"
+        ));
+        m.pending_effects.clear();
+        let url = b.tab(id).unwrap().url.clone();
+        assert!(m.handle_event(&mut b, &st, EngineEvent::LoadStateChanged { tab: id, loading: false }, 2));
+        assert_eq!(m.pending_effects, vec![TabSideEffect::PageLoadFinished { tab: id, url }]);
     }
 
     #[test]

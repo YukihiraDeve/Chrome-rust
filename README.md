@@ -6,7 +6,7 @@ Navigateur web desktop écrit en Rust pour **macOS ARM64 (Apple Silicon)** et **
 
 | Couche | Implémentation | Empreinte |
 |---|---|---|
-| **Coque UI & pages internes** (`imagine://newtab`, `imagine://history`, `imagine://bookmarks`, `imagine://passwords`, `imagine://downloads`, `imagine://memory`, `imagine://settings`) | Rendu GPU natif : `winit 0.30` + `wgpu 30` (Metal / DX12, `PowerPreference::LowPower`) + shaders WGSL SDF (2 passes anti-superposition) + `glyphon 0.12` (HiDPI) | **0 WebView** (~16 Mo total au démarrage) |
+| **Coque UI & pages internes** (`imagine://newtab`, `imagine://history`, `imagine://bookmarks`, `imagine://passwords`, `imagine://downloads`, `imagine://import`, `imagine://memory`, `imagine://settings`) | Rendu GPU natif : `winit 0.30` + `wgpu 30` (Metal / DX12, `PowerPreference::LowPower`) + shaders WGSL SDF (2 passes anti-superposition) + `glyphon 0.12` (HiDPI) + menu clic droit natif/web | **0 WebView** (~16 Mo total au démarrage) |
 | **Web complet (Option C)** | `wry 0.58` (`WKWebView` macOS / `WebView2` Windows) derrière `imagine-engine::TabRenderer`, environnement partagé unique, IPC audio/formulaires/scroll, bloqueur de traqueurs léger | Piloté par le gouverneur RAM |
 | **Mode Lecture (Option B)** | Moteur Rust pur (`html5ever` + extraction d'article + rendu GPU natif) | 0 WebView, 0 JS (< 1 Mo par onglet) |
 | **Recherche & stockage** | Suggestions Google en temps réel (`ureq`, thread worker debouncé) + historique SQLite FTS5 (`rusqlite` bundled, cache borné à 2 Mo) | Minimal |

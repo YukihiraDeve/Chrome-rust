@@ -55,6 +55,16 @@ pub enum EngineEvent {
         shift: bool,
         alt: bool,
     },
+    /// Menu contextuel demandé (clic droit) dans la WebView.
+    ContextMenuRequested {
+        tab: TabId,
+        x: f32,
+        y: f32,
+        link_url: Option<String>,
+        selection_text: Option<String>,
+        image_url: Option<String>,
+        is_editable: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +134,12 @@ pub trait TabRenderer {
     }
     fn autofill_credentials(&mut self, _username: &str, _password: &str) -> EngineResult<()> {
         Err(EngineError::Unsupported("autofill_credentials"))
+    }
+    fn paste_text(&mut self, _text: &str) -> EngineResult<()> {
+        Err(EngineError::Unsupported("paste_text"))
+    }
+    fn inject_cookies(&mut self, _cookies: &[imagine_core::ImportedCookie]) -> EngineResult<()> {
+        Ok(())
     }
 }
 

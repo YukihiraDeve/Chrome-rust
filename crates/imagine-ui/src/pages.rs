@@ -20,6 +20,7 @@ pub fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Re
             Some(InternalPage::Bookmarks) => draw_bookmarks(p, input, rc),
             Some(InternalPage::Passwords) => draw_passwords(p, input, rc),
             Some(InternalPage::Downloads) => draw_downloads(p, input, rc),
+            Some(InternalPage::Import) => draw_import(p, input, rc),
             _ => draw_newtab(p, input, rc),
         },
         EngineKind::Reader => draw_reader(p, input, rc),
@@ -494,8 +495,24 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     p.hit(add, UiAction::OpenAddPassword);
     p.pill_badge(r(add.x - 12.0 - 208.0, col.y + 6.0, 208.0, 22.0), "Chiffrés · ChaCha20-Poly1305", 11.0);
 
+    // Barre d'actions : import CSV, synchronisation et import du coffre du système.
+    let vault = input.data.os_vault_name;
+    let sync_on = input.browser.settings.sync_os_keychain;
+    let sync_label = format!("Sync {vault} : {}", if sync_on { "Activée" } else { "Désactivée" });
+    let import_label = format!("Importer {vault}");
+    let mut bx = col.x;
+    for (label, action) in [
+        ("Importer CSV".to_string(), UiAction::ImportPasswordsCsv),
+        (sync_label, UiAction::ToggleOsKeychainSync),
+        (import_label, UiAction::ImportFromOsKeychain),
+    ] {
+        let bw = (approx_text_width(&label, 12.0) + 28.0).min((col.x + col.width - bx).max(60.0));
+        small_button(p, r(bx, col.y + 40.0, bw, 28.0), &truncate(&label, (bw / 6.5) as usize), action);
+        bx += bw + 8.0;
+    }
+
     let items = input.data.passwords;
-    let top = col.y + 52.0;
+    let top = col.y + 84.0;
     if items.is_empty() {
         empty_message(p, col, top, "Aucun mot de passe enregistré");
     }
@@ -531,6 +548,126 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         let form = r(rc.x + (rc.width - fw) / 2.0, rc.y + ((rc.height - fh) / 2.0).max(8.0), fw, fh);
         draw_add_password_form(&mut modal, input, form);
         p.append_as_overlay(modal);
+    }
+}
+
+// ───────────────────────────── Import ─────────────────────────────
+
+/// `true` si `rect` est entièrement dans la zone de contenu (les éléments partiellement
+/// défilés ne sont pas dessinés pour ne jamais recouvrir la chrome).
+fn fits(rc: Rect, rect: Rect) -> bool {
+    rect.y >= rc.y - 0.5 && rect.y + rect.height <= rc.y + rc.height
+}
+
+fn accent_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
+    let pal = p.pal;
+    let fill = if p.is_hovered(&action) { pal.accent_bright } else { pal.accent };
+    p.quad(rc, fill, 8.0);
+    p.centered(rc, label, 12.5, pal.on_accent, FontWeight::SemiBold);
+    p.hit(rc, action);
+}
+
+fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    let pal = p.pal;
+    let col = column(rc, 780.0);
+    let mut y = col.y - input.ui.page_scroll_y;
+
+    let head = r(col.x, y, col.width, 34.0);
+    if fits(rc, head) {
+        p.text_ex(head, "Importer dans Imagine", 22.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
+        p.label(r(col.x, y + 34.0, col.width, 20.0), "Chrome · Safari · Arc · Edge · Mots de passe CSV · Cookies", 12.5, pal.text_muted);
+    }
+    y += 70.0;
+
+    if let Some(rep) = input.data.last_import_report {
+        let warn_h = if rep.warnings.is_empty() { 0.0 } else { 20.0 };
+        let banner = r(col.x, y, col.width, 46.0 + warn_h);
+        if fits(rc, banner) {
+            p.bordered(banner, pal.surface, 12.0, pal.accent_bright);
+            let msg = format!(
+                "Import {} : {} historiques, {} favoris, {} mots de passe, {} cookies",
+                rep.source_label, rep.history_imported, rep.bookmarks_imported, rep.passwords_imported, rep.cookies_imported
+            );
+            let tw = banner.width - 32.0;
+            p.text_ex(r(banner.x + 16.0, banner.y + 4.0, tw, 36.0), &truncate(&msg, (tw / 7.0) as usize), 13.0, pal.text_primary, FontWeight::Medium, TextAlign::Left);
+            if !rep.warnings.is_empty() {
+                let w = truncate(&rep.warnings.join(" · "), (tw / 6.5) as usize);
+                p.label(r(banner.x + 16.0, banner.y + 38.0, tw, 20.0), &w, 11.5, pal.text_muted);
+            }
+        }
+        y += banner.height + 18.0;
+    }
+
+    // Section 1 : navigateurs détectés.
+    let title = r(col.x, y, col.width, 24.0);
+    if fits(rc, title) {
+        p.text_ex(title, "Navigateurs détectés", 14.0, pal.text_primary, FontWeight::SemiBold, TextAlign::Left);
+    }
+    y += 32.0;
+    let detected = input.data.detected_browsers;
+    if detected.is_empty() {
+        let card = r(col.x, y, col.width, 56.0);
+        if fits(rc, card) {
+            p.bordered(card, pal.surface, 12.0, pal.border);
+            p.centered(card, "Aucun profil Chrome / Arc / Safari détecté automatiquement", 13.0, pal.text_muted, FontWeight::Medium);
+        }
+        y += 56.0 + 12.0;
+    }
+    for (i, b) in detected.iter().enumerate() {
+        let card = r(col.x, y, col.width, 60.0);
+        y += 68.0;
+        if !fits(rc, card) {
+            continue;
+        }
+        p.bordered(card, pal.surface, 12.0, pal.border);
+        let name = if b.profile_name.is_empty() { b.source.label().to_string() } else { format!("{} · {}", b.source.label(), b.profile_name) };
+        let status = match &b.note {
+            Some(n) => n.clone(),
+            None => {
+                let parts: Vec<&str> = [(b.has_history, "Historique"), (b.has_bookmarks, "Favoris")]
+                    .into_iter()
+                    .filter_map(|(on, l)| on.then_some(l))
+                    .collect();
+                if parts.is_empty() { "Rien à importer".to_string() } else { parts.join(" · ") }
+            }
+        };
+        let tw = card.width - 32.0 - 110.0;
+        p.label(r(card.x + 16.0, card.y + 8.0, tw, 22.0), &truncate(&name, (tw / 7.5) as usize), 13.5, pal.text_primary);
+        p.label(r(card.x + 16.0, card.y + 31.0, tw, 20.0), &truncate(&status, (tw / 6.5) as usize), 11.5, pal.text_muted);
+        accent_button(p, r(card.x + card.width - 16.0 - 90.0, card.y + 15.0, 90.0, 30.0), "Importer", UiAction::ImportBrowserProfile(i));
+    }
+
+    // Section 2 : fichiers et coffre du système.
+    y += 6.0;
+    let title = r(col.x, y, col.width, 24.0);
+    if fits(rc, title) {
+        p.text_ex(title, "Fichiers & Trousseau système", 14.0, pal.text_primary, FontWeight::SemiBold, TextAlign::Left);
+    }
+    y += 32.0;
+    let vault = input.data.os_vault_name;
+    let cookies_desc = format!("cookies.txt / .json · {} cookies stockés chiffrés", input.data.imported_cookies_count);
+    let cards: [(String, String, &str, UiAction); 3] = [
+        (
+            "Mots de passe (.csv)".to_string(),
+            "Chrome, Safari, Arc, Edge, 1Password, Bitwarden".to_string(),
+            "Choisir un CSV…",
+            UiAction::ImportPasswordsCsv,
+        ),
+        ("Cookies".to_string(), cookies_desc, "Choisir un fichier…", UiAction::ImportCookiesFile),
+        (vault.to_string(), "Identifiants enregistrés dans le coffre du système".to_string(), "Importer", UiAction::ImportFromOsKeychain),
+    ];
+    for (title, desc, button, action) in cards {
+        let card = r(col.x, y, col.width, 60.0);
+        y += 68.0;
+        if !fits(rc, card) {
+            continue;
+        }
+        p.bordered(card, pal.surface, 12.0, pal.border);
+        let tw = card.width - 32.0 - 160.0;
+        p.label(r(card.x + 16.0, card.y + 8.0, tw, 22.0), &truncate(&title, (tw / 7.5) as usize), 13.5, pal.text_primary);
+        p.label(r(card.x + 16.0, card.y + 31.0, tw, 20.0), &truncate(&desc, (tw / 6.5) as usize), 11.5, pal.text_muted);
+        let bw = if button == "Importer" { 90.0 } else { 140.0 };
+        accent_button(p, r(card.x + card.width - 16.0 - bw, card.y + 15.0, bw, 30.0), button, action);
     }
 }
 

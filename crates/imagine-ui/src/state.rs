@@ -77,6 +77,40 @@ pub enum UiAction {
     ResetZoom,
     /// Hiberne tous les onglets inactifs non protégés (bouton « Libérer RAM »).
     HibernateAllBackground,
+    DuplicateTab(TabId),
+    CloseOtherTabs(TabId),
+    OpenUrlInNewTab(String),
+    SearchGoogleInNewTab(String),
+    CopyText(String),
+    PasteIntoOmnibox,
+    PasteAndGo,
+    PasteIntoPage,
+    CloseContextMenu,
+    /// Importe le profil du navigateur détecté à l'index donné.
+    ImportBrowserProfile(usize),
+    ImportPasswordsCsv,
+    ImportCookiesFile,
+    ToggleOsKeychainSync,
+    LookupOsKeychain,
+    ImportFromOsKeychain,
+}
+
+/// Ligne d'un menu contextuel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub label: String,
+    pub shortcut: Option<String>,
+    pub action: UiAction,
+    pub disabled: bool,
+    pub separator_before: bool,
+}
+
+/// Menu contextuel (clic droit) ancré en coordonnées fenêtre.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<ContextMenuItem>,
 }
 
 /// Identifiants détectés lors d'une soumission de formulaire, en attente de confirmation.
@@ -128,6 +162,7 @@ pub struct UiState {
     pub add_password_field: u8,
     pub pending_password: Option<PendingPassword>,
     pub toast: Option<String>,
+    pub context_menu: Option<ContextMenuState>,
 }
 
 fn byte_index(s: &str, char_idx: usize) -> usize {
@@ -168,12 +203,24 @@ impl UiState {
     pub fn open_omnibox(&mut self, initial: &str) {
         self.omnibox_open = true;
         self.menu_open = false;
+        self.context_menu = None;
         self.omnibox_input = clean(initial);
         self.omnibox_cursor = self.char_count();
         self.omnibox_all_selected = !self.omnibox_input.is_empty();
         self.omnibox_suggestions.clear();
         self.omnibox_selected = 0;
         self.omnibox_cursor_x_px = 0.0;
+    }
+
+    /// Ouvre un menu contextuel (ferme l'Omnibox et le menu `•••`).
+    pub fn open_context_menu(&mut self, menu: ContextMenuState) {
+        self.close_omnibox();
+        self.menu_open = false;
+        self.context_menu = Some(menu);
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.context_menu = None;
     }
 
     pub fn close_omnibox(&mut self) {

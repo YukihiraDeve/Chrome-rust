@@ -16,6 +16,12 @@ pub struct AppSettings {
     pub google_suggestions_enabled: bool,
     pub adblock_enabled: bool,
     pub search_engine_name: String,
+    #[serde(default = "default_true")]
+    pub sync_os_keychain: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -27,6 +33,7 @@ impl Default for AppSettings {
             google_suggestions_enabled: true,
             adblock_enabled: true,
             search_engine_name: "Google".to_string(),
+            sync_os_keychain: true,
         }
     }
 }
@@ -131,6 +138,52 @@ impl BrowserState {
             self.activate_tab(next, now_ms);
         }
         true
+    }
+
+    /// Duplique l'onglet `id` juste à côté et l'active.
+    pub fn duplicate_tab(&mut self, id: TabId, now_ms: u64) -> Option<TabId> {
+        let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let src = self.tabs[pos].clone();
+        let new_id = self.alloc_id();
+        let mut copy = src;
+        copy.id = new_id;
+        copy.protection = TabProtection::default();
+        copy.lifecycle = Lifecycle::Live;
+        copy.scroll_y = 0.0;
+        copy.can_go_back = false;
+        copy.can_go_forward = false;
+        copy.is_loading = copy.engine != EngineKind::Native;
+        copy.last_active_ms = now_ms;
+        copy.created_at_ms = now_ms;
+        copy.approx_ram_bytes = 0;
+        copy.snapshot_path = None;
+        self.tabs.insert(pos + 1, copy);
+        self.active_tab = Some(new_id);
+        Some(new_id)
+    }
+
+    /// Ferme tous les onglets non épinglés sauf `keep_id` ; renvoie les ids fermés.
+    pub fn close_other_tabs(&mut self, keep_id: TabId, now_ms: u64) -> Vec<TabId> {
+        if self.tab(keep_id).is_none() {
+            return Vec::new();
+        }
+        let mut closed_ids = Vec::new();
+        let mut kept = Vec::new();
+        for t in std::mem::take(&mut self.tabs) {
+            if t.id == keep_id || t.protection.pinned {
+                kept.push(t);
+            } else {
+                closed_ids.push(t.id);
+                if InternalPage::from_url(&t.url) != Some(InternalPage::NewTab) && !t.url.is_empty() {
+                    self.closed_tabs.push((t.url, t.title));
+                }
+            }
+        }
+        self.tabs = kept;
+        let excess = self.closed_tabs.len().saturating_sub(20);
+        self.closed_tabs.drain(..excess);
+        self.activate_tab(keep_id, now_ms);
+        closed_ids
     }
 
     /// Rouvre le dernier onglet fermé et restaure son titre.
@@ -337,6 +390,7 @@ fn internal_title(p: InternalPage) -> &'static str {
         InternalPage::Bookmarks => "Favoris",
         InternalPage::Passwords => "Mots de passe",
         InternalPage::Downloads => "Téléchargements",
+        InternalPage::Import => "Importer",
     }
 }
 
@@ -357,6 +411,44 @@ mod tests {
         b.active_tab = None;
         assert_eq!(b.set_active_zoom(1.5), None);
         assert_eq!(b.adjust_active_zoom(0.1), None);
+    }
+
+    #[test]
+    fn import_page_title_and_url() {
+        assert_eq!(internal_title(InternalPage::Import), "Importer");
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("imagine://import", 1);
+        assert_eq!(s.tab(id).unwrap().title, "Importer");
+        assert!(AppSettings::default().sync_os_keychain);
+    }
+
+    #[test]
+    fn duplicate_tab_inserts_next_and_activates() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("https://a.com", 1);
+        let _b = s.open_url_in_new_tab("https://b.com", 2);
+        let d = s.duplicate_tab(a, 3).unwrap();
+        assert_ne!(d, a);
+        assert_eq!(s.tabs[2].id, d);
+        assert_eq!(s.tab(d).unwrap().url, s.tab(a).unwrap().url);
+        assert_eq!(s.active_tab, Some(d));
+        assert!(s.duplicate_tab(TabId(999), 4).is_none());
+    }
+
+    #[test]
+    fn close_other_tabs_keeps_pinned_and_target() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("https://a.com", 1);
+        let b = s.open_url_in_new_tab("https://b.com", 2);
+        let c = s.open_url_in_new_tab("https://c.com", 3);
+        s.tab_mut(c).unwrap().protection.pinned = true;
+        let closed = s.close_other_tabs(a, 4);
+        assert!(closed.contains(&b) && closed.contains(&TabId(1)));
+        assert!(!closed.contains(&a) && !closed.contains(&c));
+        assert_eq!(s.tabs.len(), 2);
+        assert_eq!(s.active_tab, Some(a));
+        assert_eq!(s.closed_tabs.len(), 1);
+        assert!(s.close_other_tabs(TabId(999), 5).is_empty());
     }
 
     #[test]

@@ -97,6 +97,58 @@ if(un&&U)set(un,U);set(pw,P)}})();"
     )
 }
 
+/// Script d'insertion de texte dans l'élément actif (texte échappé en JSON).
+pub fn build_paste_script(text: &str) -> String {
+    let t = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{var t={t},e=document.activeElement;if(!e)return;\
+if(e.tagName==='INPUT'||e.tagName==='TEXTAREA'){{\
+var p=e.tagName==='INPUT'?HTMLInputElement.prototype:HTMLTextAreaElement.prototype;\
+var S=Object.getOwnPropertyDescriptor(p,'value').set;\
+try{{e.setRangeText(t,e.selectionStart,e.selectionEnd,'end')}}catch(x){{S.call(e,(e.value||'')+t)}}\
+S.call(e,e.value);\
+e.dispatchEvent(new Event('input',{{bubbles:true}}))}}\
+else if(e.isContentEditable){{document.execCommand('insertText',false,t)}}}})();"
+    )
+}
+
+/// Script d'application des cookies importés via `document.cookie` (domaine courant).
+pub fn build_inject_cookies_script(cookies: &[imagine_core::ImportedCookie]) -> String {
+    fn clean(s: &str) -> String {
+        s.chars()
+            .filter(|c| !matches!(c, ';' | '\r' | '\n'))
+            .collect()
+    }
+    let mut out = String::new();
+    for c in cookies {
+        let name = clean(&c.name);
+        if name.trim().is_empty() {
+            continue;
+        }
+        let path = clean(&c.path);
+        let path = if path.is_empty() { "/".to_string() } else { path };
+        let mut s = format!("{}={}; path={}", name, clean(&c.value), path);
+        if c.expires_unix > 0 {
+            s.push_str(&format!("; max-age={}", c.expires_unix.saturating_sub(now_unix()).max(0)));
+        }
+        if c.secure {
+            s.push_str("; Secure");
+        }
+        let lit = serde_json::to_string(&s).unwrap_or_else(|_| "\"\"".into());
+        out.push_str(&format!("try{{document.cookie={lit}}}catch(e){{}}\n"));
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("(function(){{\n{out}}})();")
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
 impl WebViewHub {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
@@ -395,6 +447,21 @@ impl TabRenderer for WebViewTabRenderer {
     fn autofill_credentials(&mut self, username: &str, password: &str) -> EngineResult<()> {
         self.eval(&build_autofill_script(username, password))
     }
+
+    fn paste_text(&mut self, text: &str) -> EngineResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.eval(&build_paste_script(text))
+    }
+
+    fn inject_cookies(&mut self, cookies: &[imagine_core::ImportedCookie]) -> EngineResult<()> {
+        let js = build_inject_cookies_script(cookies);
+        if js.is_empty() {
+            return Ok(());
+        }
+        self.eval(&js)
+    }
 }
 
 #[cfg(test)]
@@ -434,6 +501,41 @@ mod tests {
         assert!(js.contains("getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')"));
         assert!(js.contains("'input'") && js.contains("'change'"));
         assert!(!js.contains("a\"b\n<"));
+    }
+
+    #[test]
+    fn paste_script_escapes() {
+        let js = build_paste_script("a\"b\n</script>';alert(1)");
+        assert!(js.contains(r#"t="a\"b\n</script>';alert(1)""#));
+        assert!(js.contains("setRangeText") && js.contains("execCommand('insertText'"));
+        assert!(js.contains("new Event('input',{bubbles:true})"));
+    }
+
+    #[test]
+    fn inject_cookies_script_is_safe() {
+        assert_eq!(build_inject_cookies_script(&[]), "");
+        let c = imagine_core::ImportedCookie {
+            domain: "a.com".into(),
+            path: "/x".into(),
+            name: "n;evil".into(),
+            value: "v\r\nSet-Cookie: z;q".into(),
+            secure: true,
+            expires_unix: 0,
+        };
+        let js = build_inject_cookies_script(&[c]);
+        assert!(js.contains("document.cookie="));
+        assert!(js.contains("nevil=vSet-Cookie: zq; path=/x; Secure"));
+        assert!(!js.contains("n;evil"));
+        let plain = imagine_core::ImportedCookie {
+            domain: String::new(),
+            path: String::new(),
+            name: "a".into(),
+            value: "b".into(),
+            secure: false,
+            expires_unix: 0,
+        };
+        let js = build_inject_cookies_script(&[plain]);
+        assert!(js.contains("a=b; path=/\"") && !js.contains("Secure"));
     }
 
     #[test]

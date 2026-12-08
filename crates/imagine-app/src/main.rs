@@ -1,6 +1,7 @@
 //! Imagine : navigateur léger (assemblage GPU + WebView + Reader + Omnibox).
 
 mod app;
+mod ctxmenu;
 mod shortcuts;
 mod tabs;
 

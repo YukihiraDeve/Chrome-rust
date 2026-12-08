@@ -4,13 +4,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use imagine_core::{
-    default_shortcuts, extract_origin, AppSettings, Bookmark, EngineKind, PasswordMeta, Shortcut,
+    default_shortcuts, extract_origin, AppSettings, Bookmark, EngineKind, ImportedCookie,
+    PasswordMeta, Shortcut,
 };
 use rusqlite::{params, Connection};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod import;
 pub mod vault;
+pub use import::{
+    detect_installed_browsers, import_browser_profile, import_chromium_bookmarks,
+    import_chromium_history, import_cookies_content, import_passwords_csv, import_safari_history,
+};
 pub use vault::VaultKey;
 
 #[derive(Debug, thiserror::Error)]
@@ -96,6 +102,18 @@ CREATE TABLE IF NOT EXISTS passwords (
     UNIQUE(origin, username)
 );
 CREATE INDEX IF NOT EXISTS idx_passwords_origin ON passwords(origin);
+CREATE TABLE IF NOT EXISTS imported_cookies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain TEXT NOT NULL,
+    path TEXT NOT NULL,
+    name TEXT NOT NULL,
+    nonce BLOB NOT NULL,
+    ciphertext BLOB NOT NULL,
+    secure INTEGER NOT NULL,
+    expires_unix INTEGER NOT NULL,
+    UNIQUE(domain, path, name)
+);
+CREATE INDEX IF NOT EXISTS idx_cookies_domain ON imported_cookies(domain);
 ";
 
 /// Hôtes parasites (pubs, télémétrie, sous-frames techniques) : exact ou sous-domaine.
@@ -517,6 +535,111 @@ impl Storage {
             .conn
             .execute("DELETE FROM passwords WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    // ---------- Cookies importés (chiffrés) ----------
+
+    pub fn save_imported_cookie(&self, c: &ImportedCookie) -> StorageResult<()> {
+        if c.domain.trim().is_empty() || c.name.is_empty() {
+            return Err(StorageError::Invalid("cookie sans domaine ou nom".into()));
+        }
+        let (nonce, ct) = self.vault.encrypt(&c.domain, &c.name, &c.value)?;
+        self.conn.execute(
+            "INSERT INTO imported_cookies(domain, path, name, nonce, ciphertext, secure, expires_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(domain, path, name) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                secure = excluded.secure,
+                expires_unix = excluded.expires_unix",
+            params![c.domain, c.path, c.name, nonce, ct, c.secure, c.expires_unix],
+        )?;
+        Ok(())
+    }
+
+    /// Cookies applicables à `host` : domaine exact, `.host` ou domaine parent (`.parent`).
+    pub fn cookies_for_host(&self, host: &str) -> StorageResult<Vec<ImportedCookie>> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = Vec::new();
+        let mut suffix = host.as_str();
+        loop {
+            candidates.push(suffix.to_string());
+            candidates.push(format!(".{suffix}"));
+            match suffix.split_once('.') {
+                Some((_, rest)) if rest.contains('.') => suffix = rest,
+                _ => break,
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT domain, path, name, nonce, ciphertext, secure, expires_unix
+             FROM imported_cookies WHERE lower(domain) = ?1 ORDER BY id",
+        )?;
+        let mut out = Vec::new();
+        for cand in &candidates {
+            let rows = stmt.query_map(params![cand], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, bool>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?;
+            for row in rows {
+                let (domain, path, name, nonce, ct, secure, expires_unix) = row?;
+                let value = self.vault.decrypt(&domain, &name, &nonce, &ct)?;
+                out.push(ImportedCookie {
+                    domain,
+                    path,
+                    name,
+                    value,
+                    secure,
+                    expires_unix,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn count_imported_cookies(&self) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM imported_cookies", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_or(0, |n| n.max(0) as usize)
+    }
+
+    /// Insère une entrée d'historique importée en conservant compteur et date d'origine.
+    pub(crate) fn import_history_row(
+        &self,
+        url: &str,
+        title: &str,
+        visit_count: u32,
+        last_visited_ms: u64,
+    ) -> StorageResult<bool> {
+        let url = url.trim();
+        if !is_recordable_url(url) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO history(url, title, visit_count, last_visited_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(url) DO UPDATE SET
+                visit_count = MAX(visit_count, excluded.visit_count),
+                last_visited_ms = MAX(last_visited_ms, excluded.last_visited_ms),
+                title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE title END",
+            params![
+                url,
+                title.trim(),
+                visit_count.max(1) as i64,
+                last_visited_ms as i64
+            ],
+        )?;
+        Ok(true)
     }
 
     // ---------- Fichiers JSON ----------
