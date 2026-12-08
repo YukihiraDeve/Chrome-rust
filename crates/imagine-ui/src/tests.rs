@@ -36,6 +36,7 @@ fn frame(
         width: 1280.0,
         height: 800.0,
         inline_overlay: inline,
+        overlay_opaque: false,
         data: PageData::default(),
     })
 }
@@ -393,6 +394,7 @@ fn frame_data(b: &BrowserState, ui: &UiState, inline: bool, data: PageData<'_>) 
         width: 1280.0,
         height: 800.0,
         inline_overlay: inline,
+        overlay_opaque: false,
         data,
     })
 }
@@ -476,30 +478,55 @@ fn bookmark_star_zoom_and_autofill_button() {
 }
 
 #[test]
-fn find_bar_and_pending_password_overlays_are_non_modal() {
+fn find_bar_and_pending_password_are_docked_in_chrome() {
     let b = browser(LayoutMode::Horizontal);
+    let base = frame_data(&b, &UiState::default(), false, PageData::default()).content_rect;
     let mut ui = UiState::default();
     ui.open_find();
-    let f = frame_data(&b, &ui, true, PageData::default());
-    for a in [UiAction::FindPrev, UiAction::FindNext, UiAction::CloseFindInPage] {
-        assert!(has(&f, &a), "{a:?}");
+    for inline in [true, false] {
+        let f = frame_data(&b, &ui, inline, PageData::default());
+        for a in [UiAction::FindPrev, UiAction::FindNext, UiAction::CloseFindInPage] {
+            assert!(has(&f, &a), "{a:?}");
+        }
+        assert!(f.overlay_list.is_none() && f.overlay_rect.is_none());
+        assert_eq!(f.content_rect.y, base.y + 38.0);
+        assert_eq!(f.content_rect.height, base.height - 38.0);
     }
-    assert!(!f.main_list.overlay_quads.is_empty());
-    // Pas de backdrop plein écran.
-    assert!(!f.hit_boxes.iter().any(|h| h.rect.width >= 1280.0 && h.rect.height >= 800.0 && h.action == UiAction::ToggleMenu));
-    // Mode fenêtre overlay séparé.
-    let f = frame_data(&b, &ui, false, PageData::default());
-    assert!(f.overlay_rect.is_some());
-    assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::FindNext));
 
     let ui = UiState {
         pending_password: Some(crate::PendingPassword { origin: "https://a.com".into(), username: "me".into(), password: "x".into() }),
         ..UiState::default()
     };
-    let f = frame_data(&b, &ui, true, PageData::default());
+    let f = frame_data(&b, &ui, false, PageData::default());
     assert!(has(&f, &UiAction::SavePendingPassword) && has(&f, &UiAction::DismissPendingPassword));
-    assert!(f.main_list.overlay_texts.iter().any(|t| t.text.contains("me · a.com")));
-    assert!(!f.hit_boxes.iter().any(|h| h.rect.width >= 1280.0 && h.rect.height >= 800.0));
+    assert!(f.overlay_list.is_none());
+    assert!(f.main_list.texts.iter().any(|t| t.text.contains("me · a.com")));
+    assert_eq!(f.content_rect.y, base.y + 42.0);
+    assert_eq!(f.content_rect.height, base.height - 42.0);
+}
+
+#[test]
+fn opaque_overlay_has_no_margin() {
+    let b = browser(LayoutMode::Horizontal);
+    let ui = UiState { menu_open: true, ..UiState::default() };
+    let f = frame_data(&b, &ui, false, PageData::default());
+    let (rect, panel) = (f.overlay_rect.unwrap(), f.overlay_panel_rect.unwrap());
+    assert!(rect.width > panel.width);
+    let f = build_frame(&RenderInput {
+        browser: &b,
+        ui: &ui,
+        theme: ResolvedTheme::Light,
+        platform: PlatformChrome::Windows,
+        memory: mem(),
+        reader_doc: None,
+        width: 1280.0,
+        height: 800.0,
+        inline_overlay: false,
+        overlay_opaque: true,
+        data: PageData::default(),
+    });
+    let (rect, panel) = (f.overlay_rect.unwrap(), f.overlay_panel_rect.unwrap());
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (panel.x, panel.y, panel.width, panel.height));
 }
 
 #[test]

@@ -57,6 +57,8 @@ struct RusageInfoV4 {
 
 extern "C" {
     fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
+    fn responsibility_get_pid_responsible_for_pid(pid: c_int) -> c_int;
     fn proc_listchildpids(ppid: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
 }
 
@@ -101,14 +103,46 @@ fn collect_descendants(pid: i32, out: &mut Vec<i32>, depth: u32) {
     }
 }
 
+/// Tous les PIDs du système (vide en cas d'échec).
+fn all_pids() -> Vec<i32> {
+    // SAFETY: buffer nul → renvoie le nombre d'octets nécessaires.
+    let need = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if need <= 0 {
+        return Vec::new();
+    }
+    // Marge : des processus peuvent apparaître entre les deux appels.
+    let cap = need as usize / std::mem::size_of::<i32>() + 64;
+    let mut buf = vec![0i32; cap];
+    let bytes = (cap * std::mem::size_of::<i32>()) as c_int;
+    // SAFETY: le buffer est valide pour `bytes` octets.
+    let n = unsafe { proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf.retain(|p| *p > 0);
+    buf
+}
+
 pub fn sample() -> (u64, u64, usize, &'static str) {
     let me = std::process::id() as i32;
     let app = footprint(me).unwrap_or(0);
     let mut kids = Vec::new();
     collect_descendants(me, &mut kids, 0);
+    let mut set: std::collections::HashSet<i32> = kids.into_iter().collect();
+    // Processus XPC WebKit (WebContent, Networking, GPU) dont nous sommes responsables.
+    for pid in all_pids() {
+        if pid != me
+            && !set.contains(&pid)
+            // SAFETY: appel libSystem sans pré-condition sur le pointeur.
+            && unsafe { responsibility_get_pid_responsible_for_pid(pid) } == me
+        {
+            set.insert(pid);
+        }
+    }
+    set.remove(&me);
     let mut total = 0u64;
     let mut count = 0usize;
-    for pid in kids {
+    for pid in set {
         if let Some(f) = footprint(pid) {
             total = total.saturating_add(f);
             count += 1;
@@ -241,5 +275,15 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(count >= 1, "enfant non détecté");
+    }
+
+    #[test]
+    fn all_pids_lists_self() {
+        let pids = super::all_pids();
+        assert!(pids.contains(&(std::process::id() as i32)));
+        // Ne doit jamais planter, quel que soit le PID.
+        for p in pids.into_iter().take(50) {
+            let _ = unsafe { super::responsibility_get_pid_responsible_for_pid(p) };
+        }
     }
 }

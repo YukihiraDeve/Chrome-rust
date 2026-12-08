@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use imagine_core::{Bookmark, DownloadItem, DownloadStatus, EngineKind, InternalPage, MemoryPressure, PasswordMeta};
+use imagine_core::{Bookmark, DownloadItem, DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, PasswordMeta};
 use imagine_engine::{EngineEvent, Rect};
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface};
@@ -21,7 +21,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId};
 
-use crate::shortcuts::{map_edit, map_shortcut, map_webview_shortcut, EditCmd, ShortcutCmd};
+use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
 use crate::tabs::{restore_browser, session_from_browser, TabManager, TabSideEffect};
 use crate::Args;
 
@@ -73,6 +73,9 @@ struct Rt {
     dirty: bool,
     load_started_at: Option<Instant>,
     overlay_failed: bool,
+    /// La surface overlay n'est pas transparente (ex. DX12 sans DirectComposition) : fenêtre
+    /// opaque cadrée exactement sur le panneau.
+    overlay_opaque: bool,
     quit: bool,
     smoke: bool,
     last_memory: Instant,
@@ -222,6 +225,7 @@ impl Rt {
             dirty: true,
             load_started_at: None,
             overlay_failed: false,
+            overlay_opaque: false,
             quit: false,
             smoke,
             last_memory: now_i,
@@ -480,6 +484,26 @@ impl Rt {
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + tick));
     }
 
+    /// « Libérer RAM » : hiberne tous les onglets WebView inactifs non protégés, puis réduit la mémoire GPU.
+    fn hibernate_all_background(&mut self) {
+        let ids: Vec<_> = self
+            .browser
+            .tabs
+            .iter()
+            .filter(|t| {
+                Some(t.id) != self.browser.active_tab
+                    && t.engine == EngineKind::WebView
+                    && !t.protection.is_protected()
+                    && matches!(t.lifecycle, Lifecycle::Live | Lifecycle::Throttled)
+            })
+            .map(|t| t.id)
+            .collect();
+        let n = ids.into_iter().filter(|&id| self.tabs.hibernate(&mut self.browser, id)).count();
+        self.trim_gpu();
+        self.memory = sample_memory();
+        self.show_toast(format!("{n} onglet(s) mis en veille"));
+    }
+
     fn trim_gpu(&mut self) {
         match self.overlay.as_mut() {
             Some(o) => self.gpu.trim_memory(&mut [&mut self.surface, &mut o.surface]),
@@ -635,8 +659,24 @@ impl Rt {
             || self.ui.add_password_open
             || self.ui.find_open
             || self.ui.history_search_focused;
+        let edit_cmd = map_edit_event(event, self.modifiers);
+        if editing {
+            // Copier / coller / couper / tout sélectionner passent AVANT les raccourcis globaux.
+            if let Some(e @ (EditCmd::Copy | EditCmd::Paste | EditCmd::Cut | EditCmd::SelectAll)) = edit_cmd.clone() {
+                self.apply_edit(e);
+                return;
+            }
+        } else if edit_cmd == Some(EditCmd::Copy) {
+            // Hors édition : Cmd/Ctrl+C copie l'URL de l'onglet actif.
+            let url = self.browser.active_tab_meta().map(|t| t.url.clone()).filter(|u| !u.is_empty());
+            if let Some(url) = url {
+                let ok = imagine_platform::write_clipboard_text(&url);
+                self.show_toast(if ok { "URL copiée" } else { "Copie indisponible" });
+            }
+            return;
+        }
         let mut translated = None;
-        if let Some(cmd) = map_shortcut(&event.logical_key, self.modifiers) {
+        if let Some(cmd) = map_shortcut_event(event, self.modifiers) {
             if editing && matches!(cmd, ShortcutCmd::Back | ShortcutCmd::Forward) {
                 // Cmd+←/→ : début / fin de ligne dans l'éditeur (standard macOS).
                 if matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
@@ -647,8 +687,11 @@ impl Rt {
                 return;
             }
         }
-        let text = event.text.as_deref();
-        let Some(edit) = translated.or_else(|| map_edit(&event.logical_key, text, self.modifiers)) else { return };
+        let Some(edit) = translated.or(edit_cmd) else { return };
+        self.apply_edit(edit);
+    }
+
+    fn apply_edit(&mut self, edit: EditCmd) {
         if self.ui.add_password_open {
             self.on_add_password_edit(edit);
         } else if self.ui.add_shortcut_open {
@@ -711,6 +754,7 @@ impl Rt {
             }
             ShortcutCmd::OpenSettings => UiAction::OpenInternalPage(InternalPage::Settings),
             ShortcutCmd::OpenPasswords => UiAction::OpenInternalPage(InternalPage::Passwords),
+            ShortcutCmd::HibernateAllBackground => UiAction::HibernateAllBackground,
             ShortcutCmd::Quit => {
                 self.quit = true;
                 return;
@@ -820,6 +864,11 @@ impl Rt {
                 return;
             }
             EditCmd::Complete => self.ui.add_shortcut_focus_url = !self.ui.add_shortcut_focus_url,
+            EditCmd::Copy => {
+                let t = if self.ui.add_shortcut_focus_url { self.ui.add_shortcut_url.clone() } else { self.ui.add_shortcut_title.clone() };
+                let ok = imagine_platform::write_clipboard_text(&t);
+                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+            }
             EditCmd::Backspace => self.ui.add_shortcut_backspace(),
             EditCmd::Insert(s) => self.ui.add_shortcut_insert(&s),
             EditCmd::Paste => {
@@ -839,6 +888,15 @@ impl Rt {
                 return;
             }
             EditCmd::Complete | EditCmd::Down => self.ui.add_password_next_field(),
+            EditCmd::Copy => {
+                let t = match self.ui.add_password_field {
+                    0 => self.ui.add_password_origin.clone(),
+                    1 => self.ui.add_password_user.clone(),
+                    _ => self.ui.add_password_secret.clone(),
+                };
+                let ok = imagine_platform::write_clipboard_text(&t);
+                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+            }
             EditCmd::Backspace => self.ui.add_password_backspace(),
             EditCmd::Insert(s) => self.ui.add_password_insert(&s),
             EditCmd::Paste => {
@@ -872,6 +930,10 @@ impl Rt {
                 self.ui.find_insert(&s);
                 self.find_query_changed();
             }
+            EditCmd::Copy => {
+                let ok = imagine_platform::write_clipboard_text(&self.ui.find_query);
+                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+            }
             EditCmd::Cut => {
                 let ok = imagine_platform::write_clipboard_text(&self.ui.find_query);
                 self.ui.find_clear();
@@ -897,6 +959,10 @@ impl Rt {
         match edit {
             EditCmd::Submit | EditCmd::ShiftSubmit => self.ui.history_search_focused = false,
             EditCmd::Backspace => self.ui.history_search_backspace(),
+            EditCmd::Copy => {
+                let ok = imagine_platform::write_clipboard_text(&self.ui.history_search);
+                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+            }
             EditCmd::Insert(s) => self.ui.history_search_insert(&s),
             EditCmd::Paste => {
                 if let Some(t) = imagine_platform::read_clipboard_text() {
@@ -1075,6 +1141,7 @@ impl Rt {
             UiAction::HibernateTab(id) => {
                 self.tabs.hibernate(&mut self.browser, id);
             }
+            UiAction::HibernateAllBackground => self.hibernate_all_background(),
             UiAction::TogglePinTab(id) => {
                 self.browser.toggle_pin(id);
             }
@@ -1249,6 +1316,7 @@ impl Rt {
             width: w,
             height: h,
             inline_overlay: inline,
+            overlay_opaque: self.overlay_opaque,
             data: imagine_ui::PageData {
                 active_bookmarked: self.active_bookmarked,
                 matching_passwords: &self.matching_passwords,
@@ -1275,18 +1343,28 @@ impl Rt {
             self.ui.omnibox_cursor_x_px = self.gpu.measure_text_width(&before, 15.0, FontWeight::Regular);
         }
 
-        let wants_overlay = self.ui.omnibox_open || self.ui.menu_open || self.ui.find_open || self.ui.pending_password.is_some();
-        let modal_overlay = self.ui.omnibox_open || self.ui.menu_open || self.ui.find_open;
+        // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
+        // l'omnibox et le menu utilisent l'overlay.
+        let wants_overlay = self.ui.omnibox_open || self.ui.menu_open;
         let active_is_webview = self.tabs.active_is_webview(&self.browser);
         let use_window = wants_overlay && active_is_webview && !self.overlay_failed;
         let mut inline = wants_overlay && !use_window;
         let mut out = self.build(inline, w, h);
 
         if use_window {
-            let ok = match out.overlay_rect {
-                Some(rect) => self.ensure_overlay(el, rect, scale),
-                None => false,
+            let was_opaque = self.overlay_opaque;
+            let mut ok = match (out.overlay_rect, out.overlay_panel_rect) {
+                (Some(rect), Some(panel)) => self.ensure_overlay(el, rect, panel, scale),
+                _ => false,
             };
+            if ok && self.overlay_opaque != was_opaque {
+                // Surface non transparente détectée : recadre la fenêtre exactement sur le panneau.
+                out = self.build(inline, w, h);
+                ok = match (out.overlay_rect, out.overlay_panel_rect) {
+                    (Some(rect), Some(panel)) => self.ensure_overlay(el, rect, panel, scale),
+                    _ => false,
+                };
+            }
             if !ok {
                 // Repli garanti : rendu inline, WebView masquée le temps de l'overlay.
                 tracing::warn!("overlay transparent indisponible, repli en rendu inline");
@@ -1299,9 +1377,8 @@ impl Rt {
             self.destroy_overlay();
         }
 
-        // Repli inline : seule une surcouche modale/interactive masque la WebView ; une simple
-        // notification de mot de passe ne la masque pas.
-        let hide = modal_overlay && active_is_webview && inline;
+        // Repli inline (échec de création de la fenêtre overlay) : la WebView native couvrirait l'overlay.
+        let hide = wants_overlay && active_is_webview && inline;
         self.tabs.sync_active(&mut self.browser, &self.window, out.content_rect, hide);
 
         let main_res = self.gpu.render(&mut self.surface, &out.main_list, scale as f32);
@@ -1314,7 +1391,8 @@ impl Rt {
         main_res.map_err(|e| e.to_string())
     }
 
-    fn ensure_overlay(&mut self, el: &ActiveEventLoop, rect: Rect, scale: f64) -> bool {
+    fn ensure_overlay(&mut self, el: &ActiveEventLoop, rect: Rect, _panel_rect: Rect, scale: f64) -> bool {
+        // `rect` == `_panel_rect` quand la fenêtre est opaque (aucune marge d'ombre).
         let Ok(ip) = self.window.inner_position() else { return false };
         let pos = PhysicalPosition::new(
             ip.x + (f64::from(rect.x) * scale).round() as i32,
@@ -1355,10 +1433,14 @@ impl Rt {
                 self.window.focus_window();
                 true
             }
-            Ok(_) => {
-                tracing::warn!("surface overlay non transparente");
-                detach_overlay_window(&self.window, &win);
-                false
+            Ok(surface) => {
+                // Pas de transparence (ex. DX12 sans DirectComposition) : on garde la fenêtre, opaque,
+                // cadrée sur le panneau ; `redraw` reconstruit la frame sans marge d'ombre.
+                tracing::info!("surface overlay opaque : fenêtre cadrée sur le panneau");
+                self.overlay_opaque = true;
+                self.overlay = Some(OverlayWin { surface, window: win, rect, pos });
+                self.window.focus_window();
+                true
             }
             Err(e) => {
                 tracing::warn!("surface overlay : {e}");

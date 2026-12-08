@@ -1,6 +1,7 @@
 //! Mapping pur des touches vers des commandes (testable sans fenêtre).
 
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::event::KeyEvent;
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
 /// Modificateur « primaire » : Cmd sur macOS, Ctrl ailleurs.
 pub fn primary_modifier() -> ModifiersState {
@@ -41,7 +42,86 @@ pub enum ShortcutCmd {
     FindPrev,
     OpenSettings,
     OpenPasswords,
+    /// Hiberne tous les onglets inactifs non protégés (`Cmd/Ctrl + Shift + K`).
+    HibernateAllBackground,
     Quit,
+}
+
+/// Décode un code de contrôle ASCII (`\u{01}`..=`\u{1A}`, envoyé par certains systèmes quand Ctrl est
+/// enfoncé) vers la lettre minuscule correspondante.
+pub fn ascii_ctrl_to_char(s: &str) -> Option<char> {
+    let mut it = s.chars();
+    let c = it.next()?;
+    if it.next().is_some() {
+        return None;
+    }
+    let b = u8::try_from(u32::from(c)).ok()?;
+    (0x01..=0x1A).contains(&b).then(|| char::from(b - 1 + b'a'))
+}
+
+fn letter_of_code(code: KeyCode) -> Option<char> {
+    Some(match code {
+        KeyCode::KeyA => 'a',
+        KeyCode::KeyB => 'b',
+        KeyCode::KeyC => 'c',
+        KeyCode::KeyD => 'd',
+        KeyCode::KeyE => 'e',
+        KeyCode::KeyF => 'f',
+        KeyCode::KeyG => 'g',
+        KeyCode::KeyH => 'h',
+        KeyCode::KeyI => 'i',
+        KeyCode::KeyJ => 'j',
+        KeyCode::KeyK => 'k',
+        KeyCode::KeyL => 'l',
+        KeyCode::KeyM => 'm',
+        KeyCode::KeyN => 'n',
+        KeyCode::KeyO => 'o',
+        KeyCode::KeyP => 'p',
+        KeyCode::KeyQ => 'q',
+        KeyCode::KeyR => 'r',
+        KeyCode::KeyS => 's',
+        KeyCode::KeyT => 't',
+        KeyCode::KeyU => 'u',
+        KeyCode::KeyV => 'v',
+        KeyCode::KeyW => 'w',
+        KeyCode::KeyX => 'x',
+        KeyCode::KeyY => 'y',
+        KeyCode::KeyZ => 'z',
+        _ => return None,
+    })
+}
+
+/// Clé logique normalisée : quand Ctrl/Cmd est pressé, décode les codes de contrôle ASCII et se
+/// rabat sur la touche physique si la clé logique n'est pas une lettre/chiffre latin.
+pub fn normalize_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState) -> Key {
+    if !(mods.control_key() || mods.super_key()) {
+        return logical.clone();
+    }
+    if let Key::Character(s) = logical {
+        if let Some(c) = ascii_ctrl_to_char(s) {
+            return Key::Character(c.to_string().into());
+        }
+        if s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c.is_ascii_punctuation()) {
+            return logical.clone();
+        }
+    }
+    if matches!(logical, Key::Character(_) | Key::Unidentified(_) | Key::Dead(_)) {
+        if let PhysicalKey::Code(code) = physical {
+            if let Some(c) = letter_of_code(code) {
+                return Key::Character(c.to_string().into());
+            }
+        }
+    }
+    logical.clone()
+}
+
+pub fn map_shortcut_event(event: &KeyEvent, mods: ModifiersState) -> Option<ShortcutCmd> {
+    map_shortcut(&normalize_key(&event.logical_key, event.physical_key, mods), mods)
+}
+
+pub fn map_edit_event(event: &KeyEvent, mods: ModifiersState) -> Option<EditCmd> {
+    let key = normalize_key(&event.logical_key, event.physical_key, mods);
+    map_edit(&key, event.text.as_deref(), mods)
 }
 
 pub fn map_shortcut(key: &Key, mods: ModifiersState) -> Option<ShortcutCmd> {
@@ -104,6 +184,7 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
     let c = s.to_lowercase();
     match (c.as_str(), shift) {
         ("l" | "k", false) => Some(ShortcutCmd::OpenOmnibox),
+        ("k", true) => Some(ShortcutCmd::HibernateAllBackground),
         ("t", false) => Some(ShortcutCmd::NewTab),
         ("t", true) => Some(ShortcutCmd::ReopenClosedTab),
         ("g", false) => Some(ShortcutCmd::FindNext),
@@ -216,19 +297,19 @@ pub fn map_edit(key: &Key, text: Option<&str>, mods: ModifiersState) -> Option<E
             return cmd;
         }
     }
-    if mods.contains(primary_modifier()) && !mods.shift_key() {
+    if (mods.control_key() || mods.super_key()) && !mods.alt_key() && !mods.shift_key() {
         if let Key::Character(c) = key {
-            if c.eq_ignore_ascii_case("v") {
-                return Some(EditCmd::Paste);
-            }
-            if c.eq_ignore_ascii_case("c") {
-                return Some(EditCmd::Copy);
-            }
-            if c.eq_ignore_ascii_case("a") {
-                return Some(EditCmd::SelectAll);
-            }
-            if c.eq_ignore_ascii_case("x") {
-                return Some(EditCmd::Cut);
+            let ch = ascii_ctrl_to_char(c).or_else(|| {
+                let mut it = c.chars();
+                let first = it.next()?;
+                it.next().is_none().then(|| first.to_ascii_lowercase())
+            });
+            match ch {
+                Some('v') => return Some(EditCmd::Paste),
+                Some('c') => return Some(EditCmd::Copy),
+                Some('a') => return Some(EditCmd::SelectAll),
+                Some('x') => return Some(EditCmd::Cut),
+                _ => {}
             }
         }
     }
@@ -388,5 +469,44 @@ mod tests {
         let m = if cfg!(target_os = "macos") { ModifiersState::ALT } else { ModifiersState::CONTROL };
         assert_eq!(map_edit(&Key::Named(NamedKey::Backspace), None, m), Some(EditCmd::DeleteWordBackward));
         assert_eq!(map_edit(&Key::Named(NamedKey::Backspace), None, ModifiersState::empty()), Some(EditCmd::Backspace));
+    }
+
+    #[test]
+    fn ascii_control_codes_and_ctrl_on_mac() {
+        assert_eq!(ascii_ctrl_to_char("\u{1}"), Some('a'));
+        assert_eq!(ascii_ctrl_to_char("\u{3}"), Some('c'));
+        assert_eq!(ascii_ctrl_to_char("\u{6}"), Some('f'));
+        assert_eq!(ascii_ctrl_to_char("\u{16}"), Some('v'));
+        assert_eq!(ascii_ctrl_to_char("\u{18}"), Some('x'));
+        assert_eq!(ascii_ctrl_to_char("a"), None);
+        assert_eq!(ascii_ctrl_to_char("\u{1b}"), None);
+        for m in [CTRL, CMD] {
+            assert_eq!(map_edit(&ch("\u{3}"), Some("\u{3}"), m), Some(EditCmd::Copy));
+            assert_eq!(map_edit(&ch("\u{16}"), Some("\u{16}"), m), Some(EditCmd::Paste));
+            assert_eq!(map_edit(&ch("\u{18}"), None, m), Some(EditCmd::Cut));
+            assert_eq!(map_edit(&ch("\u{1}"), None, m), Some(EditCmd::SelectAll));
+            assert_eq!(map_edit(&ch("c"), Some("c"), m), Some(EditCmd::Copy));
+            assert_eq!(map_edit(&ch("V"), Some("V"), m), Some(EditCmd::Paste));
+        }
+        // AltGr (Ctrl+Alt) reste du texte, pas une commande.
+        assert_eq!(map_edit(&ch("c"), Some("c"), CTRL | ModifiersState::ALT), None);
+        // Ctrl+F décodé (Windows) et via Ctrl avec primary = SUPER (macOS).
+        let k = normalize_key(&ch("\u{6}"), PhysicalKey::Code(KeyCode::KeyF), CTRL);
+        assert_eq!(map_shortcut_for(&k, CTRL, CMD), Some(ShortcutCmd::FindInPage));
+        assert_eq!(map_shortcut_for(&k, CTRL, CTRL), Some(ShortcutCmd::FindInPage));
+        // Touche physique quand la clé logique n'est pas latine.
+        let k = normalize_key(&ch("с"), PhysicalKey::Code(KeyCode::KeyC), CTRL);
+        assert_eq!(map_edit(&k, None, CTRL), Some(EditCmd::Copy));
+        // Sans Ctrl/Cmd, aucune normalisation.
+        assert_eq!(normalize_key(&ch("\u{3}"), PhysicalKey::Code(KeyCode::KeyC), ModifiersState::empty()), ch("\u{3}"));
+    }
+
+    #[test]
+    fn hibernate_all_shortcut() {
+        assert_eq!(map_shortcut_for(&ch("K"), CMD | ModifiersState::SHIFT, CMD), Some(ShortcutCmd::HibernateAllBackground));
+        assert_eq!(map_shortcut_for(&ch("K"), CTRL | ModifiersState::SHIFT, CTRL), Some(ShortcutCmd::HibernateAllBackground));
+        let k = normalize_key(&ch("\u{b}"), PhysicalKey::Code(KeyCode::KeyK), CTRL | ModifiersState::SHIFT);
+        assert_eq!(map_shortcut_for(&k, CTRL | ModifiersState::SHIFT, CTRL), Some(ShortcutCmd::HibernateAllBackground));
+        assert_eq!(map_shortcut_for(&ch("k"), CMD, CMD), Some(ShortcutCmd::OpenOmnibox));
     }
 }

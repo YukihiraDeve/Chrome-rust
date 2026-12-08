@@ -172,6 +172,12 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let col = column(rc, 960.0);
     p.text_ex(r(col.x, col.y, col.width, 34.0), "Moniteur Mémoire — Imagine", 22.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
+    let free = r(col.x + col.width - 130.0, col.y + 2.0, 130.0, 30.0);
+    let free_action = UiAction::HibernateAllBackground;
+    let free_fill = if p.is_hovered(&free_action) { pal.accent_bright } else { pal.accent };
+    p.quad(free, free_fill, 15.0);
+    p.centered(free, "Libérer RAM", 12.5, pal.on_accent, FontWeight::SemiBold);
+    p.hit(free, free_action);
     let m = &input.memory;
     p.label(r(col.x, col.y + 34.0, col.width, 22.0), &format!("Mesure : {}", m.metric_name), 12.5, pal.text_muted);
 

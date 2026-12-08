@@ -75,6 +75,8 @@ pub enum UiAction {
     FindNext,
     FindPrev,
     ResetZoom,
+    /// Hiberne tous les onglets inactifs non protégés (bouton « Libérer RAM »).
+    HibernateAllBackground,
 }
 
 /// Identifiants détectés lors d'une soumission de formulaire, en attente de confirmation.

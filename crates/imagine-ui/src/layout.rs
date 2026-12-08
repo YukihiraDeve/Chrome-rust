@@ -44,6 +44,8 @@ pub struct RenderInput<'a> {
     pub width: f32,
     pub height: f32,
     pub inline_overlay: bool,
+    /// La fenêtre overlay est opaque (pas de surface transparente) : pas de marge d'ombre.
+    pub overlay_opaque: bool,
     pub data: PageData<'a>,
 }
 
@@ -52,6 +54,8 @@ pub struct FrameOutput {
     pub main_list: DrawList,
     pub overlay_list: Option<DrawList>,
     pub overlay_rect: Option<Rect>,
+    /// Rectangle exact du panneau overlay (sans marge d'ombre), en coordonnées fenêtre.
+    pub overlay_panel_rect: Option<Rect>,
     pub content_rect: Rect,
     pub hit_boxes: Vec<HitBox>,
     pub overlay_hit_boxes: Vec<HitBox>,
@@ -103,7 +107,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
     let vertical = input.browser.settings.layout == LayoutMode::Vertical;
 
-    let (content_rect, anchor) = if vertical {
+    let (mut cr, anchor) = if vertical {
         let cr = r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0, h - 16.0);
         draw_sidebar(&mut p, input, h);
         (cr, Anchor::Vertical)
@@ -113,23 +117,36 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         (r(0.0, TAB_BAR_H + TOOLBAR_H, w, h - TAB_BAR_H - TOOLBAR_H), Anchor::Horizontal(bar))
     };
 
+    // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
+    if input.ui.find_open {
+        draw_find_bar(&mut p, input, r(cr.x, cr.y, cr.width, FIND_BAR_H));
+        cr.y += FIND_BAR_H;
+        cr.height = (cr.height - FIND_BAR_H).max(0.0);
+    }
+    if let Some(pending) = &input.ui.pending_password {
+        draw_pending_password(&mut p, pending, r(cr.x, cr.y, cr.width, PASSWORD_BAR_H));
+        cr.y += PASSWORD_BAR_H;
+        cr.height = (cr.height - PASSWORD_BAR_H).max(0.0);
+    }
+    let content_rect = cr;
+
     draw_content(&mut p, input, content_rect, vertical);
 
     let mut out = FrameOutput {
         main_list: DrawList::default(),
         overlay_list: None,
         overlay_rect: None,
+        overlay_panel_rect: None,
         content_rect,
         hit_boxes: Vec::new(),
         overlay_hit_boxes: Vec::new(),
     };
 
     let overlay = build_overlay(input, pal, anchor, w, h);
-    if let Some((rect, mut op)) = overlay {
+    if let Some((rect, panel, mut op)) = overlay {
         if input.inline_overlay {
-            // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu uniquement ;
-            // la recherche dans la page et la bannière sont non modales).
-            let modal = input.ui.omnibox_open || input.ui.menu_open;
+            // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
+            let modal = true;
             let backdrop = if input.ui.omnibox_open { UiAction::CloseOmnibox } else { UiAction::ToggleMenu };
             if input.ui.omnibox_open {
                 // Scrim subtil dans la couche overlay (sous le panneau, au-dessus de la page).
@@ -145,6 +162,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         } else {
             op.translate(-rect.x, -rect.y);
             out.overlay_rect = Some(rect);
+            out.overlay_panel_rect = Some(panel);
             out.overlay_hit_boxes = op.hits;
             out.overlay_list = Some(op.list);
         }
@@ -162,10 +180,12 @@ enum Anchor {
     Vertical,
 }
 
-/// Construit l'overlay en coordonnées fenêtre ; renvoie son `Rect` englobant (ombre incluse).
-fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, w: f32, h: f32) -> Option<(Rect, Painter)> {
-    const PAD: f32 = 28.0;
-    let mut op = Painter::new(imagine_gpu::Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
+/// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
+/// (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
+fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, w: f32, h: f32) -> Option<(Rect, Rect, Painter)> {
+    let pad: f32 = if input.overlay_opaque { 0.0 } else { 28.0 };
+    let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
+    let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let panel = if input.ui.omnibox_open {
         let panel = match anchor {
             Anchor::Horizontal(bar) => {
@@ -184,79 +204,67 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, w: 
         let panel = menu_rect(matches!(anchor, Anchor::Vertical), w, h);
         draw_menu(&mut op, input, panel);
         panel
-    } else if input.ui.find_open {
-        let panel = r(w - 346.0, top_y(&anchor) + 10.0, 330.0, 42.0);
-        draw_find_bar(&mut op, input, panel);
-        panel
-    } else if let Some(pending) = &input.ui.pending_password {
-        let panel = r(w - 360.0, top_y(&anchor) + 10.0, 344.0, 112.0);
-        draw_pending_password(&mut op, pending, panel);
-        panel
     } else {
         return None;
     };
-    let x0 = (panel.x - PAD).max(0.0);
-    let y0 = (panel.y - PAD).max(0.0);
-    let x1 = (panel.x + panel.width + PAD).min(w);
-    let y1 = (panel.y + panel.height + PAD).min(h);
-    Some((r(x0, y0, x1 - x0, y1 - y0), op))
+    let x0 = (panel.x - pad).max(0.0);
+    let y0 = (panel.y - pad).max(0.0);
+    let x1 = (panel.x + panel.width + pad).min(w);
+    let y1 = (panel.y + panel.height + pad).min(h);
+    Some((r(x0, y0, x1 - x0, y1 - y0), panel, op))
 }
 
-fn top_y(anchor: &Anchor) -> f32 {
-    match anchor {
-        Anchor::Horizontal(_) => TAB_BAR_H + TOOLBAR_H,
-        Anchor::Vertical => 8.0,
-    }
-}
+const FIND_BAR_H: f32 = 38.0;
+const PASSWORD_BAR_H: f32 = 42.0;
 
+/// Bandeau de recherche dans la page, docké sous la chrome (`panel` = `FIND_BAR_H` de haut).
 fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     let pal = p.pal;
-    p.push_quad(
-        Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 11.0)
-            .with_border(pal.border_strong, 1.0)
-            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.6), 18.0, 6.0),
-    );
+    p.quad(panel, pal.toolbar_bg, 0.0);
+    p.separator_h(panel.x, panel.y + panel.height - 1.0, panel.width);
     p.hit(panel, UiAction::NoOp);
+    p.magnifier(panel.x + 14.0, panel.y + (panel.height - 15.0) / 2.0, pal.text_muted);
     let q = &input.ui.find_query;
-    let field = r(panel.x + 10.0, panel.y + 7.0, panel.width - 20.0 - 3.0 * 28.0, 28.0);
+    let field = r(panel.x + 38.0, panel.y + 5.0, (panel.width - 38.0 - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0), 28.0);
+    p.bordered(field, pal.surface_alt, 8.0, pal.border);
     let (text, color) = if q.is_empty() {
         ("Rechercher dans la page…".to_string(), pal.text_muted)
     } else {
         (format!("{q}|"), pal.text_primary)
     };
-    p.label(r(field.x + 4.0, field.y, field.width - 8.0, field.height), &truncate(&text, (field.width / 7.5) as usize), 13.0, color);
-    let bx = field.x + field.width;
-    p.icon_button(r(bx, panel.y + 7.0, 28.0, 28.0), "▲", pal.text_secondary, UiAction::FindPrev);
-    p.icon_button(r(bx + 28.0, panel.y + 7.0, 28.0, 28.0), "▼", pal.text_secondary, UiAction::FindNext);
-    p.icon_button(r(bx + 56.0, panel.y + 7.0, 28.0, 28.0), "✕", pal.text_secondary, UiAction::CloseFindInPage);
+    p.label(r(field.x + 8.0, field.y, field.width - 16.0, field.height), &truncate(&text, (field.width / 7.5) as usize), 13.0, color);
+    let bx = field.x + field.width + 6.0;
+    let by = panel.y + 5.0;
+    p.icon_button(r(bx, by, 28.0, 28.0), "▲", pal.text_secondary, UiAction::FindPrev);
+    p.icon_button(r(bx + 28.0, by, 28.0, 28.0), "▼", pal.text_secondary, UiAction::FindNext);
+    p.icon_button(r(bx + 56.0, by, 28.0, 28.0), "✕", pal.text_secondary, UiAction::CloseFindInPage);
 }
 
+/// Bannière « Enregistrer le mot de passe ? » dockée sous la chrome.
 fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPassword, panel: Rect) {
     let pal = p.pal;
-    p.push_quad(
-        Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 14.0)
-            .with_border(pal.border_strong, 1.0)
-            .with_shadow(pal.shadow, 28.0, 10.0),
-    );
+    p.quad(panel, pal.surface, 0.0);
+    p.separator_h(panel.x, panel.y + panel.height - 1.0, panel.width);
     p.hit(panel, UiAction::NoOp);
+    let bh = 28.0;
+    let by = panel.y + (panel.height - bh) / 2.0;
+    let ok = r(panel.x + panel.width - 12.0 - 100.0, by, 100.0, bh);
+    let later = r(ok.x - 8.0 - 84.0, by, 84.0, bh);
+    let msg = format!("Enregistrer le mot de passe pour {} · {} ?", pending.username, short_host(&pending.origin));
+    let tw = (later.x - panel.x - 28.0).max(0.0);
     p.text_ex(
-        r(panel.x + 18.0, panel.y + 12.0, panel.width - 36.0, 24.0),
-        "Enregistrer le mot de passe ?",
-        14.0,
+        r(panel.x + 16.0, panel.y, tw, panel.height),
+        &truncate(&msg, (tw / 7.0) as usize),
+        13.0,
         pal.text_primary,
-        FontWeight::SemiBold,
+        FontWeight::Medium,
         imagine_gpu::TextAlign::Left,
     );
-    let sub = format!("{} · {}", pending.username, short_host(&pending.origin));
-    p.label(r(panel.x + 18.0, panel.y + 36.0, panel.width - 36.0, 22.0), &truncate(&sub, 44), 12.5, pal.text_muted);
-    let by = panel.y + panel.height - 18.0 - 34.0;
-    let ok = r(panel.x + panel.width - 18.0 - 110.0, by, 110.0, 34.0);
-    let later = r(ok.x - 8.0 - 90.0, by, 90.0, 34.0);
     p.bordered(later, pal.surface_alt, 8.0, pal.border);
-    p.centered(later, "Plus tard", 13.0, pal.text_secondary, FontWeight::Medium);
+    p.centered(later, "Plus tard", 12.5, pal.text_secondary, FontWeight::Medium);
     p.hit(later, UiAction::DismissPendingPassword);
-    p.quad(ok, pal.accent, 8.0);
-    p.centered(ok, "Enregistrer", 13.0, pal.on_accent, FontWeight::SemiBold);
+    p.quad(ok, Color::from_hex(0xC84B11), 8.0);
+    p.centered(ok, "Enregistrer", 12.5, Color::from_hex(0xFFFFFF), FontWeight::SemiBold);
     p.hit(ok, UiAction::SavePendingPassword);
 }
 

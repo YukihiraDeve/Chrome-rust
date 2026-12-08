@@ -14,10 +14,10 @@ pub struct MemoryPolicy {
 impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
-            max_live_webviews: 4,
-            throttle_after_ms: 30_000,
-            hibernate_after_ms: 600_000,
-            min_protect_after_active_ms: 120_000,
+            max_live_webviews: 2,
+            throttle_after_ms: 15_000,
+            hibernate_after_ms: 180_000,
+            min_protect_after_active_ms: 30_000,
             hibernate_on_os_pressure: true,
         }
     }
@@ -130,7 +130,7 @@ mod tests {
     #[test]
     fn defaults() {
         let p = MemoryPolicy::default();
-        assert_eq!((p.max_live_webviews, p.throttle_after_ms, p.hibernate_after_ms, p.min_protect_after_active_ms), (4, 30_000, 600_000, 120_000));
+        assert_eq!((p.max_live_webviews, p.throttle_after_ms, p.hibernate_after_ms, p.min_protect_after_active_ms), (2, 15_000, 180_000, 30_000));
         assert!(p.hibernate_on_os_pressure);
     }
 
@@ -142,13 +142,13 @@ mod tests {
 
     #[test]
     fn throttle_after_threshold() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 200_000)];
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 100_000)];
         assert_eq!(run(&tabs, Some(1), MemoryPressure::Normal), vec![MemoryAction::Throttle(TabId(2))]);
     }
 
     #[test]
     fn grace_period_blocks_throttle() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 60_000)];
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 10_000)];
         assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
     }
 
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn throttled_not_rethrottled() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Throttled, NOW - 200_000)];
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Throttled, NOW - 100_000)];
         assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
     }
 
@@ -176,11 +176,11 @@ mod tests {
     #[test]
     fn lru_cap() {
         let tabs: Vec<_> = (1..=7).map(|i| tab(i, Lifecycle::Live, NOW - 125_000 + i * 1000)).collect();
-        // actif = 7 ; 7 vivantes, plafond 4 → 3 plus anciennes hibernées (aucune idle ≥ throttle ? si : 120s+ → throttle aussi)
+        // actif = 7 ; 7 vivantes, plafond 2 → 5 plus anciennes hibernées, la 6e est throttlée (idle ≥ 15 s)
         let a = run(&tabs, Some(7), MemoryPressure::Normal);
         let hib: Vec<_> = a.iter().filter_map(|x| if let MemoryAction::Hibernate(t) = x { Some(t.0) } else { None }).collect();
-        assert_eq!(hib, vec![1, 2, 3]);
-        assert!(a.contains(&MemoryAction::Throttle(TabId(4))));
+        assert_eq!(hib, vec![1, 2, 3, 4, 5]);
+        assert!(a.contains(&MemoryAction::Throttle(TabId(6))));
         assert!(!a.contains(&MemoryAction::Throttle(TabId(1))));
     }
 
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn pressure_flag_disabled() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 200_000)];
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 100_000)];
         let p = MemoryPolicy { hibernate_on_os_pressure: false, ..Default::default() };
         let a = evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Critical, &p);
         assert_eq!(a, vec![MemoryAction::Throttle(TabId(2))]);
