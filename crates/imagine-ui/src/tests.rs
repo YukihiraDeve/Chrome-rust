@@ -1,11 +1,13 @@
 use imagine_core::{BrowserState, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId};
 use imagine_engine::{ReaderBlock, ReaderDocument};
+use imagine_gpu::TextAlign;
 use imagine_platform::MemorySnapshot;
 use imagine_search::{Suggestion, SuggestionKind};
 
 use crate::draw::contains;
 use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput};
 use crate::state::{PlatformChrome, UiAction, UiState};
+use crate::theme::ThemePalette;
 
 fn mem() -> MemorySnapshot {
     MemorySnapshot {
@@ -301,6 +303,29 @@ fn internal_pages_render() {
 }
 
 #[test]
+fn memory_page_eco_toggle_shows_current_mode() {
+    let mut b = browser(LayoutMode::Vertical);
+    b.navigate_active("imagine://memory", 2);
+    let ui = UiState::default();
+    let pal = ThemePalette::for_theme(ResolvedTheme::Dark);
+    for (limit, label, fill, border, color) in [
+        (2, "Mode Éco : OFF", pal.surface_alt, 1.0, pal.text_secondary),
+        (1, "Mode Éco : ON", pal.accent, 0.0, pal.on_accent),
+    ] {
+        b.settings.memory_policy.max_live_webviews = limit;
+        let f = frame(&b, &ui, ResolvedTheme::Dark, PlatformChrome::MacOs, true, None);
+        let eco = find(&f, &UiAction::ToggleEcoMode);
+        let free = find(&f, &UiAction::HibernateAllBackground);
+        let (x, y) = center(&eco);
+        assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleEcoMode));
+        assert_eq!(eco.y, free.y);
+        assert!(eco.x + eco.width < free.x);
+        assert!(f.main_list.texts.iter().any(|t| t.text == label && t.x == eco.x && t.color == color));
+        assert!(f.main_list.quads.iter().any(|q| q.x == eco.x && q.y == eco.y && q.fill == fill && q.border_width == border));
+    }
+}
+
+#[test]
 fn reader_mode_renders() {
     let mut b = browser(LayoutMode::Horizontal);
     b.open_url_in_new_tab("example.com", 1);
@@ -511,6 +536,27 @@ fn find_bar_and_pending_password_are_docked_in_chrome() {
 }
 
 #[test]
+fn find_bar_renders_the_match_count_before_the_controls() {
+    let b = browser(LayoutMode::Horizontal);
+    let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+    let mut ui = UiState { find_open: true, find_query: "page".into(), ..UiState::default() };
+    for (results, label, color) in [((2, 14), "2 / 14", pal.text_secondary), ((0, 0), "0 / 0", pal.accent_bright)] {
+        ui.find_results = Some(results);
+        let f = frame_data(&b, &ui, false, PageData::default());
+        let counter = f.main_list.texts.iter().find(|t| t.text == label).unwrap();
+        let field = find(&f, &UiAction::OpenFindInPage);
+        let prev = find(&f, &UiAction::FindPrev);
+        assert_eq!(counter.color, color);
+        assert_eq!(counter.align, TextAlign::Right);
+        assert!(counter.x >= field.x + field.width && counter.x + counter.max_width <= prev.x);
+    }
+
+    ui.find_query.clear();
+    let f = frame_data(&b, &ui, false, PageData::default());
+    assert!(!f.main_list.texts.iter().any(|t| t.text == "0 / 0"));
+}
+
+#[test]
 fn opaque_overlay_has_no_margin() {
     let b = browser(LayoutMode::Horizontal);
     let ui = UiState { menu_open: true, ..UiState::default() };
@@ -561,8 +607,15 @@ fn find_history_and_add_password_editing() {
     ui.find_insert("é");
     ui.find_backspace();
     assert_eq!(ui.find_query, "héllo");
+    ui.find_results = Some((2, 14));
+    ui.open_find();
+    assert_eq!(ui.find_results, Some((2, 14)));
     ui.close_find();
-    assert!(!ui.find_open && ui.find_query.is_empty());
+    assert!(!ui.find_open && ui.find_query.is_empty() && ui.find_results.is_none());
+    ui.find_results = Some((2, 14));
+    ui.open_find();
+    assert_eq!(ui.find_results, None);
+    ui.close_find();
 
     ui.history_search_insert("日本");
     ui.history_search_insert("x");
@@ -612,8 +665,9 @@ fn omnibox_select_all_replace_cut_and_word_delete() {
     ui.find_insert("foo bar");
     ui.find_delete_word_backward();
     assert_eq!(ui.find_query, "foo ");
+    ui.find_results = Some((0, 0));
     ui.find_clear();
-    assert!(ui.find_query.is_empty());
+    assert!(ui.find_query.is_empty() && ui.find_results.is_none());
 }
 
 fn ctx_item(label: &str, action: UiAction, disabled: bool, sep: bool) -> crate::ContextMenuItem {

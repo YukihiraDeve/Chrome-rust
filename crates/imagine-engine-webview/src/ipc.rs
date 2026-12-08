@@ -5,12 +5,35 @@ use imagine_engine::EngineEvent;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcMessage {
-    Audio { playing: bool },
-    FormDirty { dirty: bool },
-    Scroll { y: f64 },
-    Nav { can_back: bool, can_forward: bool },
-    Credentials { origin: String, username: String, password: String },
-    Shortcut { key: String, meta: bool, ctrl: bool, shift: bool, alt: bool },
+    Audio {
+        playing: bool,
+    },
+    FormDirty {
+        dirty: bool,
+    },
+    FindResults {
+        current: usize,
+        total: usize,
+    },
+    Scroll {
+        y: f64,
+    },
+    Nav {
+        can_back: bool,
+        can_forward: bool,
+    },
+    Credentials {
+        origin: String,
+        username: String,
+        password: String,
+    },
+    Shortcut {
+        key: String,
+        meta: bool,
+        ctrl: bool,
+        shift: bool,
+        alt: bool,
+    },
     ContextMenu {
         x: f32,
         y: f32,
@@ -31,6 +54,13 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
         "form_dirty" => Some(IpcMessage::FormDirty {
             dirty: flag("dirty")?,
         }),
+        "find_results" => {
+            let count = |k: &str| usize::try_from(v.get(k)?.as_u64()?).ok();
+            let current = count("current")?;
+            let total = count("total")?;
+            (current <= total && (current == 0) == (total == 0))
+                .then_some(IpcMessage::FindResults { current, total })
+        }
         "scroll" => {
             let y = v.get("y")?.as_f64()?;
             y.is_finite()
@@ -41,7 +71,11 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
             can_forward: flag("canForward")?,
         }),
         "credentials" => {
-            let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str).map(str::to_owned);
+            let text = |k: &str| {
+                v.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            };
             let origin = text("origin")?;
             let username = text("username")?;
             let password = text("password")?;
@@ -98,6 +132,11 @@ impl IpcMessage {
         match self {
             IpcMessage::Audio { playing } => EngineEvent::AudioPlaying { tab, playing },
             IpcMessage::FormDirty { dirty } => EngineEvent::FormDirty { tab, dirty },
+            IpcMessage::FindResults { current, total } => EngineEvent::FindResults {
+                tab,
+                current,
+                total,
+            },
             IpcMessage::Scroll { y } => EngineEvent::ScrollChanged { tab, scroll_y: y },
             IpcMessage::Nav {
                 can_back,
@@ -179,8 +218,45 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_converts_find_results() {
+        let message = parse_ipc_message(r#"{"type":"find_results","current":2,"total":3}"#);
+        assert_eq!(
+            message,
+            Some(IpcMessage::FindResults {
+                current: 2,
+                total: 3
+            })
+        );
+        assert_eq!(
+            message.unwrap().into_event(TabId(7)),
+            EngineEvent::FindResults {
+                tab: TabId(7),
+                current: 2,
+                total: 3
+            }
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"type":"find_results","current":0,"total":0}"#),
+            Some(IpcMessage::FindResults {
+                current: 0,
+                total: 0
+            })
+        );
+        for invalid in [
+            r#"{"type":"find_results","current":1}"#,
+            r#"{"type":"find_results","current":-1,"total":1}"#,
+            r#"{"type":"find_results","current":2,"total":1}"#,
+            r#"{"type":"find_results","current":0,"total":1}"#,
+            r#"{"type":"find_results","current":1,"total":1.5}"#,
+        ] {
+            assert_eq!(parse_ipc_message(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn parses_credentials() {
-        let ok = r#"{"type":"credentials","origin":"https://a.com","username":"bob","password":"pw"}"#;
+        let ok =
+            r#"{"type":"credentials","origin":"https://a.com","username":"bob","password":"pw"}"#;
         assert_eq!(
             parse_ipc_message(ok),
             Some(IpcMessage::Credentials {
@@ -219,7 +295,10 @@ mod tests {
         let e = parse_ipc_message(r#"{"type":"shortcut","key":"F5"}"#)
             .unwrap()
             .into_event(TabId(2));
-        assert!(matches!(e, EngineEvent::ShortcutPressed { tab: TabId(2), .. }));
+        assert!(matches!(
+            e,
+            EngineEvent::ShortcutPressed { tab: TabId(2), .. }
+        ));
     }
 
     #[test]
@@ -241,10 +320,21 @@ mod tests {
         let e = m.unwrap().into_event(TabId(4));
         assert!(matches!(
             e,
-            EngineEvent::ContextMenuRequested { tab: TabId(4), is_editable: true, .. }
+            EngineEvent::ContextMenuRequested {
+                tab: TabId(4),
+                is_editable: true,
+                ..
+            }
         ));
         let min = parse_ipc_message(r#"{"type":"contextmenu"}"#).unwrap();
-        assert!(matches!(min, IpcMessage::ContextMenu { is_editable: false, link_url: None, .. }));
+        assert!(matches!(
+            min,
+            IpcMessage::ContextMenu {
+                is_editable: false,
+                link_url: None,
+                ..
+            }
+        ));
     }
 
     #[test]

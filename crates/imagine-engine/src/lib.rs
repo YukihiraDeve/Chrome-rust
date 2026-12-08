@@ -41,6 +41,7 @@ pub enum EngineEvent {
     AudioPlaying { tab: TabId, playing: bool },
     FormDirty { tab: TabId, dirty: bool },
     ScrollChanged { tab: TabId, scroll_y: f64 },
+    FindResults { tab: TabId, current: usize, total: usize },
     NewWindowRequested { tab: TabId, url: String },
     Crashed { tab: TabId, reason: String },
     CredentialsSubmitted { tab: TabId, origin: String, username: String, password: String },

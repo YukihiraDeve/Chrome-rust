@@ -35,6 +35,7 @@ pub enum TabSideEffect {
     DownloadCompleted { tab: TabId, url: String, path: String, success: bool },
     /// L'URL de l'onglet actif a changé (favori / identifiants à rafraîchir).
     ActiveUrlChanged,
+    FindResults { current: usize, total: usize },
     /// Raccourci clavier capté dans une WebView.
     Shortcut { key: String, meta: bool, ctrl: bool, shift: bool, alt: bool },
     /// Clic droit dans la WebView active (coordonnées relatives à la WebView).
@@ -110,9 +111,12 @@ impl TabManager {
     }
 
     /// Répercute une navigation de l'onglet actif sur son renderer vivant.
-    pub fn apply_navigation(&mut self, b: &BrowserState) {
-        let Some(meta) = b.active_tab_meta() else { return };
-        let (id, engine, url) = (meta.id, meta.engine, meta.url.clone());
+    pub fn apply_navigation(&mut self, b: &mut BrowserState) {
+        let Some(id) = b.active_tab else { return };
+        let Some(meta) = b.tabs.iter_mut().find(|t| t.id == id) else { return };
+        meta.protection.form_dirty = false;
+        meta.protection.audio_playing = false;
+        let (engine, url) = (meta.engine, meta.url.clone());
         match (self.live.get_mut(&id), engine) {
             (Some(LiveTab::WebView(w)), EngineKind::WebView) => {
                 if let Err(e) = w.navigate(NavRequest { url }) {
@@ -205,8 +209,11 @@ impl TabManager {
     /// Intègre un événement moteur ; `true` si l'interface doit être redessinée.
     pub fn handle_event(&mut self, b: &mut BrowserState, storage: &Storage, ev: EngineEvent, now: u64) -> bool {
         if let EngineEvent::NewWindowRequested { url, .. } = &ev {
-            b.open_url_in_new_tab(url, now);
-            return true;
+            if url.starts_with("http://") || url.starts_with("https://") {
+                b.open_url_in_new_tab(url, now);
+                return true;
+            }
+            return false;
         }
         let tab_id = match &ev {
             EngineEvent::UrlChanged { tab, .. }
@@ -216,6 +223,7 @@ impl TabManager {
             | EngineEvent::AudioPlaying { tab, .. }
             | EngineEvent::FormDirty { tab, .. }
             | EngineEvent::ScrollChanged { tab, .. }
+            | EngineEvent::FindResults { tab, .. }
             | EngineEvent::Crashed { tab, .. }
             | EngineEvent::NewWindowRequested { tab, .. }
             | EngineEvent::CredentialsSubmitted { tab, .. }
@@ -240,6 +248,11 @@ impl TabManager {
             EngineEvent::UrlChanged { url, .. } => {
                 if t.url == url {
                     return false;
+                }
+                // Un changement de fragment seul reste dans le même document.
+                if t.url.split('#').next() != url.split('#').next() {
+                    t.protection.form_dirty = false;
+                    t.protection.audio_playing = false;
                 }
                 if is_active {
                     self.pending_effects.push(TabSideEffect::ActiveUrlChanged);
@@ -274,6 +287,12 @@ impl TabManager {
             EngineEvent::ScrollChanged { scroll_y, .. } => {
                 t.scroll_y = scroll_y;
                 return false;
+            }
+            EngineEvent::FindResults { current, total, .. } => {
+                if !is_active {
+                    return false;
+                }
+                self.pending_effects.push(TabSideEffect::FindResults { current, total });
             }
             EngineEvent::CredentialsSubmitted { origin, username, password, .. } => {
                 self.pending_effects.push(TabSideEffect::CredentialsSubmitted { origin, username, password });
@@ -506,14 +525,80 @@ mod tests {
     }
 
     #[test]
-    fn active_url_change_emits_effect() {
+    fn active_url_change_clears_page_protection_and_emits_effect() {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.navigate_active("https://a.com/form", 0);
+        let id = b.active_tab.unwrap();
+        let protection = &mut b.tabs[0].protection;
+        protection.form_dirty = true;
+        protection.audio_playing = true;
+        protection.pinned = true;
+        let mut m = manager_with_reader(id);
+        let st = Storage::open_in_memory().unwrap();
+        let same_url = EngineEvent::UrlChanged { tab: id, url: "https://a.com/form".into() };
+        assert!(!m.handle_event(&mut b, &st, same_url, 1));
+        assert!(b.tab(id).unwrap().protection.form_dirty);
+        assert!(b.tab(id).unwrap().protection.audio_playing);
+        let anchor = EngineEvent::UrlChanged { tab: id, url: "https://a.com/form#section".into() };
+        assert!(m.handle_event(&mut b, &st, anchor, 2));
+        let protection = &b.tab(id).unwrap().protection;
+        assert!(protection.form_dirty && protection.audio_playing);
+        m.pending_effects.clear();
+        let ev = EngineEvent::UrlChanged { tab: id, url: "https://a.com/next".into() };
+        assert!(m.handle_event(&mut b, &st, ev, 3));
+        let protection = &b.tab(id).unwrap().protection;
+        assert!(!protection.form_dirty && !protection.audio_playing && protection.pinned);
+        assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveUrlChanged]);
+    }
+
+    #[test]
+    fn apply_navigation_resets_protection_before_a_renderer_is_available() {
+        let mut b = BrowserState::new_with_defaults(0);
+        let id = b.active_tab.unwrap();
+        let mut m = manager_with_reader(id);
+        m.drop_tab(id);
+        let url = b.tab(id).unwrap().url.clone();
+        let protection = &mut b.tabs[0].protection;
+        protection.form_dirty = true;
+        protection.audio_playing = true;
+        b.navigate_active(&url, 1);
+        m.apply_navigation(&mut b);
+        let protection = &b.tab(id).unwrap().protection;
+        assert!(!protection.form_dirty && !protection.audio_playing);
+    }
+
+    #[test]
+    fn find_results_are_forwarded_only_for_the_active_tab() {
         let mut b = BrowserState::new_with_defaults(0);
         let id = b.active_tab.unwrap();
         let mut m = manager_with_reader(id);
         let st = Storage::open_in_memory().unwrap();
-        let ev = EngineEvent::UrlChanged { tab: id, url: "https://b.com".into() };
-        assert!(m.handle_event(&mut b, &st, ev, 1));
-        assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveUrlChanged]);
+        let results = EngineEvent::FindResults { tab: id, current: 2, total: 14 };
+        assert!(m.handle_event(&mut b, &st, results.clone(), 1));
+        assert_eq!(m.pending_effects, vec![TabSideEffect::FindResults { current: 2, total: 14 }]);
+        m.pending_effects.clear();
+        b.open_new_tab(2);
+        assert!(!m.handle_event(&mut b, &st, results, 3));
+        assert!(m.pending_effects.is_empty());
+    }
+
+    #[test]
+    fn new_window_requests_only_open_http_urls() {
+        let mut b = BrowserState::new_with_defaults(0);
+        let id = b.active_tab.unwrap();
+        let mut m = manager_with_reader(id);
+        let st = Storage::open_in_memory().unwrap();
+        for url in ["", "about:blank", "file:///tmp/index.html"] {
+            let event = EngineEvent::NewWindowRequested { tab: id, url: url.into() };
+            assert!(!m.handle_event(&mut b, &st, event, 1));
+        }
+        assert_eq!(b.tabs.len(), 1);
+        for url in ["http://a.com/", "https://a.com/"] {
+            let event = EngineEvent::NewWindowRequested { tab: id, url: url.into() };
+            assert!(m.handle_event(&mut b, &st, event, 2));
+            assert_eq!(b.active_tab_meta().unwrap().url, url);
+        }
+        assert_eq!(b.tabs.len(), 3);
     }
 
     #[test]

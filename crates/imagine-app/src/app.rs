@@ -323,7 +323,16 @@ impl Rt {
     fn handle_effects(&mut self) {
         for fx in std::mem::take(&mut self.tabs.pending_effects) {
             match fx {
-                TabSideEffect::ActiveUrlChanged => self.refresh_page_data(),
+                TabSideEffect::ActiveUrlChanged => {
+                    self.ui.find_results = None;
+                    self.refresh_page_data();
+                }
+                TabSideEffect::FindResults { current, total } => {
+                    if self.ui.find_open && !self.ui.find_query.is_empty() {
+                        self.ui.find_results = Some((current, total));
+                        self.dirty = true;
+                    }
+                }
                 TabSideEffect::Shortcut { key, meta, ctrl, shift, alt } => {
                     if let Some(cmd) = map_webview_shortcut(&key, meta, ctrl, shift, alt) {
                         if matches!(
@@ -485,6 +494,9 @@ impl Rt {
             if m.pressure != MemoryPressure::Normal || minimized {
                 self.trim_gpu();
             }
+            if m.pressure != MemoryPressure::Normal {
+                imagine_engine_webview::purge_memory_caches();
+            }
             // La page mémoire affiche des chiffres vivants.
             changed |= self.browser.active_tab_meta().is_some_and(|t| InternalPage::from_url(&t.url) == Some(InternalPage::Memory));
         }
@@ -527,7 +539,7 @@ impl Rt {
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + tick));
     }
 
-    /// « Libérer RAM » : hiberne tous les onglets WebView inactifs non protégés, puis réduit la mémoire GPU.
+    /// « Libérer RAM » : hiberne les WebViews inactives non protégées et purge les caches mémoire.
     fn hibernate_all_background(&mut self) {
         let ids: Vec<_> = self
             .browser
@@ -543,6 +555,7 @@ impl Rt {
             .collect();
         let n = ids.into_iter().filter(|&id| self.tabs.hibernate(&mut self.browser, id)).count();
         self.trim_gpu();
+        imagine_engine_webview::purge_memory_caches();
         self.memory = sample_memory();
         self.show_toast(format!("{n} onglet(s) mis en veille"));
     }
@@ -982,6 +995,7 @@ impl Rt {
     }
 
     fn find_query_changed(&mut self) {
+        self.ui.find_results = None;
         if self.ui.find_query.is_empty() {
             self.tabs.with_active(&self.browser, |r| r.clear_find_in_page());
         } else {
@@ -1064,7 +1078,8 @@ impl Rt {
         if self.browser.navigate_active(raw, now_ms()).is_some() {
             self.ui.reader_scroll_y = 0.0;
             self.ui.page_scroll_y = 0.0;
-            self.tabs.apply_navigation(&self.browser);
+            self.ui.find_results = None;
+            self.tabs.apply_navigation(&mut self.browser);
             if self.browser.active_tab_meta().is_some_and(|t| t.engine != EngineKind::Native) {
                 self.ui.load_progress = 0.12;
                 self.load_started_at = Some(Instant::now());
@@ -1224,6 +1239,27 @@ impl Rt {
                 self.tabs.hibernate(&mut self.browser, id);
             }
             UiAction::HibernateAllBackground => self.hibernate_all_background(),
+            UiAction::ToggleEcoMode => {
+                let policy = &mut self.browser.settings.memory_policy;
+                let enable = policy.max_live_webviews > 1;
+                policy.throttle_after_ms = 0;
+                let toast = if enable {
+                    policy.max_live_webviews = 1;
+                    policy.min_protect_after_active_ms = 5_000;
+                    policy.hibernate_after_ms = 60_000;
+                    "Mode Éco activé (1 WebView max)"
+                } else {
+                    policy.max_live_webviews = 2;
+                    policy.min_protect_after_active_ms = 10_000;
+                    policy.hibernate_after_ms = 120_000;
+                    "Mode Standard (2 WebViews max)"
+                };
+                self.save_settings_if_real();
+                if enable {
+                    self.hibernate_all_background();
+                }
+                self.show_toast(toast);
+            }
             UiAction::TogglePinTab(id) => {
                 self.browser.toggle_pin(id);
             }

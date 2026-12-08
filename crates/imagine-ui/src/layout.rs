@@ -2,7 +2,7 @@
 
 use imagine_core::{Bookmark, BrowserState, DownloadItem, EngineKind, PasswordMeta, InternalPage, LayoutMode, Lifecycle, ResolvedTheme, TabMeta};
 use imagine_engine::{Rect, ReaderDocument};
-use imagine_gpu::{Color, DrawList, FontWeight, Quad};
+use imagine_gpu::{Color, DrawList, FontWeight, Quad, TextAlign};
 use imagine_platform::{format_bytes, MemorySnapshot};
 use imagine_search::HistoryEntry;
 
@@ -240,7 +240,15 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     p.hit(panel, UiAction::NoOp);
     p.magnifier(panel.x + 14.0, panel.y + (panel.height - 15.0) / 2.0, pal.text_muted);
     let q = &input.ui.find_query;
-    let field = r(panel.x + 38.0, panel.y + 5.0, (panel.width - 38.0 - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0), 28.0);
+    let counter = input.ui.find_results.filter(|_| !q.is_empty()).map(|(cur, total)| {
+        let label = format!("{cur} / {total}");
+        let width = (approx_text_width(&label, 12.0) + 12.0).max(62.0);
+        let color = if total == 0 { pal.accent_bright } else { pal.text_secondary };
+        (label, width, color)
+    });
+    let counter_width = counter.as_ref().map_or(0.0, |(_, width, _)| *width);
+    let field_width = (panel.width - 38.0 - counter_width - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0);
+    let field = r(panel.x + 38.0, panel.y + 5.0, field_width, 28.0);
     p.push_quad(
         Quad::rounded(field.x, field.y, field.width, field.height, pal.surface_alt, 8.0).with_border(pal.accent_bright, 1.5),
     );
@@ -255,7 +263,11 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     // Curseur de saisie : au début du champ vide, sinon à la fin du texte.
     let cx = if q.is_empty() { field.x + 6.0 } else { (field.x + 10.0 + approx_text_width(&shown, 13.0)).min(field.x + field.width - 6.0) };
     p.quad(r(cx, field.y + (field.height - 16.0) / 2.0, 2.0, 16.0), pal.accent_bright, 1.0);
-    let bx = field.x + field.width + 6.0;
+    if let Some((label, width, color)) = counter {
+        let rect = r(field.x + field.width + 4.0, field.y, width, field.height);
+        p.text_ex(rect, &label, 12.0, color, FontWeight::Regular, TextAlign::Right);
+    }
+    let bx = field.x + field.width + counter_width + 6.0;
     let by = panel.y + 5.0;
     p.icon_button(r(bx, by, 28.0, 28.0), "▲", pal.text_secondary, UiAction::FindPrev);
     p.icon_button(r(bx + 28.0, by, 28.0, 28.0), "▼", pal.text_secondary, UiAction::FindNext);

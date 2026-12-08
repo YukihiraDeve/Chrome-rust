@@ -1,7 +1,9 @@
 //! Moteur WebView hybride (Option C) basé sur `wry` en mode `build_as_child`.
 
 pub mod adblock;
+pub mod find;
 pub mod ipc;
+pub mod macos_ram;
 
 use std::path::{Path, PathBuf};
 
@@ -12,14 +14,47 @@ use imagine_engine::{
     TabRenderer, ThrottleOutcome,
 };
 use wry::dpi::{LogicalPosition, LogicalSize};
+#[cfg(target_os = "windows")]
+use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 pub use adblock::{build_init_script, is_blocked_tracker_url, is_subframe_or_noise_url};
+pub use find::{build_clear_find_script, build_find_script};
 pub use ipc::{parse_ipc_message, IpcMessage};
+pub use macos_ram::build_content_rule_list_json;
+
+/// Purge les caches mémoire WebView (sans toucher aux cookies ni aux sessions).
+pub fn purge_memory_caches() {
+    #[cfg(target_os = "macos")]
+    macos_ram::purge_memory_caches();
+}
 
 /// UA Safari moderne (macOS) pour la compatibilité OAuth Google/YouTube/Twitter.
 #[cfg(target_os = "macos")]
 const MACOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+#[cfg(target_os = "windows")]
+const WINDOWS_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --disable-background-networking";
+
+/// Conserve une fenêtre native pour les popups et les flux d'authentification.
+pub fn should_allow_popup(url: &str, has_explicit_size: bool) -> bool {
+    let url = url.trim();
+    if has_explicit_size || url.is_empty() || url.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    let url = url.to_ascii_lowercase();
+    [
+        "accounts.google.com",
+        "oauth",
+        "appleid.apple.com",
+        "login.microsoftonline.com",
+        "auth0.com",
+        "/signin",
+        "/authorize",
+    ]
+    .iter()
+    .any(|flow| url.contains(flow))
+}
 
 fn to_wry_rect(b: Rect) -> wry::Rect {
     wry::Rect {
@@ -126,10 +161,17 @@ pub fn build_inject_cookies_script(cookies: &[imagine_core::ImportedCookie]) -> 
             continue;
         }
         let path = clean(&c.path);
-        let path = if path.is_empty() { "/".to_string() } else { path };
+        let path = if path.is_empty() {
+            "/".to_string()
+        } else {
+            path
+        };
         let mut s = format!("{}={}; path={}", name, clean(&c.value), path);
         if c.expires_unix > 0 {
-            s.push_str(&format!("; max-age={}", c.expires_unix.saturating_sub(now_unix()).max(0)));
+            s.push_str(&format!(
+                "; max-age={}",
+                c.expires_unix.saturating_sub(now_unix()).max(0)
+            ));
         }
         if c.secure {
             s.push_str("; Secure");
@@ -185,11 +227,10 @@ impl WebViewHub {
         let downloads_dir = self.downloads_dir.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
-            .with_url(&url)
             .with_bounds(to_wry_rect(bounds))
             .with_autoplay(false)
             .with_devtools(cfg!(debug_assertions))
-            .with_initialization_script(build_init_script(adblock_enabled))
+            .with_initialization_script_for_main_only(build_init_script(false), false)
             .with_ipc_handler(move |req| {
                 if let Some(msg) = parse_ipc_message(req.body()) {
                     let _ = tx_ipc.send(msg.into_event(tab));
@@ -256,29 +297,56 @@ impl WebViewHub {
                     success,
                 });
             })
-            .with_new_window_req_handler(move |url, _features| {
-                let _ = tx_new.send(EngineEvent::NewWindowRequested { tab, url });
+            .with_new_window_req_handler(move |url, features| {
+                if should_allow_popup(&url, features.size.is_some()) {
+                    return NewWindowResponse::Allow;
+                }
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let _ = tx_new.send(EngineEvent::NewWindowRequested { tab, url });
+                }
                 NewWindowResponse::Deny
             });
 
-        #[cfg(target_os = "macos")]
-        {
-            builder = builder.with_user_agent(MACOS_UA);
+        if adblock_enabled {
+            builder = builder.with_initialization_script(adblock::build_adblock_script());
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = &mut builder;
+            builder = builder.with_url(&url);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder
+                .with_user_agent(MACOS_UA)
+                .with_background_throttling(wry::BackgroundThrottlingPolicy::Suspend);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            builder = builder.with_additional_browser_args(WINDOWS_BROWSER_ARGS);
         }
 
         let webview = builder.build_as_child(window).map_err(other)?;
-        Ok(WebViewTabRenderer {
+        #[cfg(target_os = "macos")]
+        let pending_navigation = if adblock_enabled {
+            macos_ram::attach_content_blocker(&webview)
+        } else {
+            macos_ram::PendingNavigation::default()
+        };
+        let renderer = WebViewTabRenderer {
             webview,
             bounds,
             visible: true,
             throttled: false,
             loading: true,
             pending_scroll: None,
-        })
+            #[cfg(target_os = "macos")]
+            pending_navigation,
+            #[cfg(target_os = "macos")]
+            reattach_view: None,
+        };
+        #[cfg(target_os = "macos")]
+        renderer.load_url(&url)?;
+        Ok(renderer)
     }
 }
 
@@ -310,6 +378,10 @@ pub struct WebViewTabRenderer {
     throttled: bool,
     loading: bool,
     pending_scroll: Option<f64>,
+    #[cfg(target_os = "macos")]
+    pending_navigation: macos_ram::PendingNavigation,
+    #[cfg(target_os = "macos")]
+    reattach_view: Option<macos_ram::ReattachView>,
 }
 
 impl WebViewTabRenderer {
@@ -329,6 +401,14 @@ impl WebViewTabRenderer {
     fn eval(&self, js: &str) -> EngineResult<()> {
         self.webview.evaluate_script(js).map_err(other)
     }
+
+    fn load_url(&self, url: &str) -> EngineResult<()> {
+        #[cfg(target_os = "macos")]
+        if self.pending_navigation.defer(url)? {
+            return Ok(());
+        }
+        self.webview.load_url(url).map_err(other)
+    }
 }
 
 impl TabRenderer for WebViewTabRenderer {
@@ -343,7 +423,7 @@ impl TabRenderer for WebViewTabRenderer {
     fn navigate(&mut self, req: NavRequest) -> EngineResult<()> {
         let url = normalize_url(&req.url)?;
         self.loading = true;
-        self.webview.load_url(&url).map_err(other)
+        self.load_url(&url)
     }
 
     fn go_back(&mut self) -> EngineResult<()> {
@@ -359,11 +439,20 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn stop(&mut self) -> EngineResult<()> {
+        #[cfg(target_os = "macos")]
+        if self.pending_navigation.cancel() {
+            self.loading = false;
+        }
         self.eval("window.stop();")
     }
 
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()> {
         if bounds == self.bounds {
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if self.reattach_view.is_some() {
+            self.bounds = bounds;
             return Ok(());
         }
         self.webview
@@ -374,6 +463,10 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn set_visible(&mut self, visible: bool) -> EngineResult<()> {
+        #[cfg(target_os = "macos")]
+        if visible && self.reattach_view.is_some() {
+            self.resume()?;
+        }
         if visible == self.visible {
             return Ok(());
         }
@@ -387,11 +480,16 @@ impl TabRenderer for WebViewTabRenderer {
         self.throttled = true;
         #[cfg(target_os = "windows")]
         {
-            Ok(ThrottleOutcome::Suspended)
+            let _ = self.webview.set_memory_usage_level(MemoryUsageLevel::Low);
+            Ok(ThrottleOutcome::LowMemory)
         }
         #[cfg(target_os = "macos")]
         {
-            Ok(ThrottleOutcome::Detached)
+            if self.reattach_view.is_none() {
+                macos_ram::pause_media(&self.webview);
+                self.reattach_view = macos_ram::detach_inactive_view(&self.webview);
+            }
+            Ok(ThrottleOutcome::Suspended)
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
@@ -401,6 +499,17 @@ impl TabRenderer for WebViewTabRenderer {
 
     fn resume(&mut self) -> EngineResult<()> {
         // La visibilité est gérée par `set_visible` selon l'onglet actif.
+        #[cfg(target_os = "windows")]
+        let _ = self
+            .webview
+            .set_memory_usage_level(MemoryUsageLevel::Normal);
+        #[cfg(target_os = "macos")]
+        if let Some(reattach) = self.reattach_view.take() {
+            reattach();
+            self.webview
+                .set_bounds(to_wry_rect(self.bounds))
+                .map_err(other)?;
+        }
         self.throttled = false;
         Ok(())
     }
@@ -430,18 +539,11 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn find_in_page(&mut self, query: &str, forward: bool) -> EngineResult<()> {
-        if query.is_empty() {
-            return self.clear_find_in_page();
-        }
-        let q = serde_json::to_string(query).map_err(other)?;
-        self.eval(&format!(
-            "try {{ if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }} catch (_) {{}} window.find({q}, false, {}, true, false, true, false);",
-            !forward
-        ))
+        self.eval(&build_find_script(query, forward))
     }
 
     fn clear_find_in_page(&mut self) -> EngineResult<()> {
-        self.eval("try { window.getSelection && window.getSelection().removeAllRanges(); } catch (_) {}")
+        self.eval(&build_clear_find_script())
     }
 
     fn autofill_credentials(&mut self, username: &str, password: &str) -> EngineResult<()> {
@@ -467,6 +569,33 @@ impl TabRenderer for WebViewTabRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_native_popups_for_authentication_or_an_explicit_size() {
+        for url in [
+            "",
+            " about:blank ",
+            "https://accounts.google.com/gsi/select",
+            "https://example.com/o/oauth2/start",
+            "https://example.com/OAuth/start",
+            "https://appleid.apple.com/auth",
+            "https://login.microsoftonline.com/common/",
+            "https://github.com/login/oauth/authorize",
+            "https://discord.com/oauth2/authorize",
+            "https://example.auth0.com/login",
+            "https://example.com/signin",
+            "https://example.com/authorize",
+        ] {
+            assert!(should_allow_popup(url, false), "{url}");
+        }
+        assert!(should_allow_popup("https://example.com/page", true));
+        assert!(!should_allow_popup("https://example.com/page", false));
+        assert!(!should_allow_popup(
+            "https://github.com/rust-lang/rust",
+            false
+        ));
+        assert!(!should_allow_popup("mailto:someone@example.com", false));
+    }
 
     #[test]
     fn normalizes_urls() {
@@ -546,7 +675,10 @@ mod tests {
         let p = unique_download_path(&dir, "../../etc/passwd");
         assert_eq!(p, dir.join("passwd"));
         assert_eq!(unique_download_path(&dir, ""), dir.join("download"));
-        assert_eq!(unique_download_path(&dir, "..\\..\\x.txt"), dir.join("x.txt"));
+        assert_eq!(
+            unique_download_path(&dir, "..\\..\\x.txt"),
+            dir.join("x.txt")
+        );
         std::fs::write(dir.join("a.txt"), b"1").unwrap();
         assert_eq!(unique_download_path(&dir, "a.txt"), dir.join("a (1).txt"));
         std::fs::write(dir.join("a (1).txt"), b"1").unwrap();

@@ -47,6 +47,7 @@ fn init_tracing() {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| eprintln!("Imagine : {info}")));
     init_tracing();
     let args = parse_args(std::env::args().skip(1));
     let event_loop = match EventLoop::new() {

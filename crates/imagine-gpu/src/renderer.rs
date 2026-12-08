@@ -138,6 +138,7 @@ impl GpuContext {
         .map_err(|_| GpuError::NoAdapter)?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("imagine device"),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| GpuError::RequestDevice(e.to_string()))?;
@@ -524,8 +525,10 @@ impl GpuContext {
         if self.scratch_instances.capacity() > MAX_RETAINED_INSTANCES as usize {
             self.scratch_instances = Vec::new();
         }
+        self.swash_cache = SwashCache::new();
         self.scratch_buffers.truncate(32);
         self.scratch_buffers.shrink_to_fit();
+        self.swash_cache = SwashCache::new();
     }
 
     /// Largeur du texte en pixels logiques (une ligne, sans retour automatique).

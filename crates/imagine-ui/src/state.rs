@@ -77,6 +77,7 @@ pub enum UiAction {
     ResetZoom,
     /// Hiberne tous les onglets inactifs non protégés (bouton « Libérer RAM »).
     HibernateAllBackground,
+    ToggleEcoMode,
     DuplicateTab(TabId),
     CloseOtherTabs(TabId),
     OpenUrlInNewTab(String),
@@ -150,6 +151,7 @@ pub struct UiState {
     pub load_progress: f32,
     pub find_open: bool,
     pub find_query: String,
+    pub find_results: Option<(usize, usize)>,
     pub history_search: String,
     pub history_search_focused: bool,
     pub page_scroll_y: f32,
@@ -395,7 +397,7 @@ impl UiState {
     pub fn open_find(&mut self) {
         // Déjà ouverte : on conserve la requête en cours ; sinon on repart de zéro.
         if !self.find_open {
-            self.find_query.clear();
+            self.find_clear();
         }
         self.find_open = true;
         self.menu_open = false;
@@ -405,7 +407,7 @@ impl UiState {
 
     pub fn close_find(&mut self) {
         self.find_open = false;
-        self.find_query.clear();
+        self.find_clear();
     }
 
     pub fn find_insert(&mut self, s: &str) {
@@ -418,6 +420,7 @@ impl UiState {
 
     pub fn find_clear(&mut self) {
         self.find_query.clear();
+        self.find_results = None;
     }
 
     pub fn find_delete_word_backward(&mut self) {

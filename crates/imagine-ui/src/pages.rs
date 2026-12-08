@@ -173,14 +173,25 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let col = column(rc, 960.0);
     p.text_ex(r(col.x, col.y, col.width, 34.0), "Moniteur Mémoire — Imagine", 22.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
-    let free = r(col.x + col.width - 130.0, col.y + 2.0, 130.0, 30.0);
+    let free = r(col.x + col.width - 130.0, col.y + 34.0, 130.0, 30.0);
+    let eco = r(free.x - 8.0 - 130.0, free.y, 130.0, free.height);
+    let eco_action = UiAction::ToggleEcoMode;
+    if input.browser.settings.memory_policy.max_live_webviews <= 1 {
+        p.quad(eco, pal.accent, 15.0);
+        p.centered(eco, "Mode Éco : ON", 12.5, pal.on_accent, FontWeight::SemiBold);
+    } else {
+        let fill = if p.is_hovered(&eco_action) { pal.surface_hover } else { pal.surface_alt };
+        p.bordered(eco, fill, 15.0, pal.border);
+        p.centered(eco, "Mode Éco : OFF", 12.5, pal.text_secondary, FontWeight::SemiBold);
+    }
+    p.hit(eco, eco_action);
     let free_action = UiAction::HibernateAllBackground;
     let free_fill = if p.is_hovered(&free_action) { pal.accent_bright } else { pal.accent };
     p.quad(free, free_fill, 15.0);
     p.centered(free, "Libérer RAM", 12.5, pal.on_accent, FontWeight::SemiBold);
     p.hit(free, free_action);
     let m = &input.memory;
-    p.label(r(col.x, col.y + 34.0, col.width, 22.0), &format!("Mesure : {}", m.metric_name), 12.5, pal.text_muted);
+    p.label(r(col.x, free.y, eco.x - col.x - 8.0, free.height), &format!("Mesure : {}", m.metric_name), 12.5, pal.text_muted);
 
     let pressure = match m.pressure {
         MemoryPressure::Normal => "Normale",

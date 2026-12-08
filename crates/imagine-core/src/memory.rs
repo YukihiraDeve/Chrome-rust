@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use crate::types::{EngineKind, Lifecycle, TabId, TabMeta};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemoryPolicy {
     pub max_live_webviews: usize,
     pub throttle_after_ms: u64,
@@ -15,9 +16,9 @@ impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
             max_live_webviews: 2,
-            throttle_after_ms: 15_000,
-            hibernate_after_ms: 180_000,
-            min_protect_after_active_ms: 30_000,
+            throttle_after_ms: 0,
+            hibernate_after_ms: 120_000,
+            min_protect_after_active_ms: 10_000,
             hibernate_on_os_pressure: true,
         }
     }
@@ -44,7 +45,7 @@ pub fn evaluate_memory_policy(
     policy: &MemoryPolicy,
 ) -> Vec<MemoryAction> {
     let critical = pressure == MemoryPressure::Critical;
-    let eligible = |t: &TabMeta| -> bool {
+    let eligible_for_hibernate = |t: &TabMeta| -> bool {
         if Some(t.id) == active_tab || t.engine == EngineKind::Native {
             return false;
         }
@@ -56,13 +57,26 @@ pub fn evaluate_memory_policy(
             !p.is_protected() && idle >= policy.min_protect_after_active_ms
         }
     };
+    let eligible_for_throttle = |t: &TabMeta| -> bool {
+        Some(t.id) != active_tab
+            && t.engine == EngineKind::WebView
+            && t.lifecycle == Lifecycle::Live
+            && !t.protection.audio_playing
+            && !t.protection.media_capture
+            && !t.protection.downloading
+            && now_ms.saturating_sub(t.last_active_ms) >= policy.throttle_after_ms
+    };
     let is_live = |t: &TabMeta| matches!(t.lifecycle, Lifecycle::Live | Lifecycle::Throttled);
 
     let mut hibernate: Vec<TabId> = Vec::new();
 
     // 1. Pression OS.
     if pressure != MemoryPressure::Normal && policy.hibernate_on_os_pressure {
-        hibernate.extend(tabs.iter().filter(|t| t.engine == EngineKind::WebView && is_live(t) && eligible(t)).map(|t| t.id));
+        hibernate.extend(
+            tabs.iter()
+                .filter(|t| t.engine == EngineKind::WebView && is_live(t) && eligible_for_hibernate(t))
+                .map(|t| t.id),
+        );
     }
 
     // 2. Plafond de WebViews vivantes (LRU).
@@ -72,7 +86,7 @@ pub fn evaluate_memory_policy(
     if remaining > policy.max_live_webviews {
         let mut cands: Vec<&TabMeta> = tabs
             .iter()
-            .filter(|t| t.engine == EngineKind::WebView && is_live(t) && eligible(t) && !hibernate.contains(&t.id))
+            .filter(|t| t.engine == EngineKind::WebView && is_live(t) && eligible_for_hibernate(t) && !hibernate.contains(&t.id))
             .collect();
         cands.sort_by_key(|t| (t.last_active_ms, t.id));
         let excess = remaining - policy.max_live_webviews;
@@ -82,13 +96,13 @@ pub fn evaluate_memory_policy(
     // 3. Seuils temporels.
     let mut throttle: Vec<TabId> = Vec::new();
     for t in tabs {
-        if t.engine != EngineKind::WebView || !is_live(t) || !eligible(t) || hibernate.contains(&t.id) {
+        if t.engine != EngineKind::WebView || !is_live(t) || hibernate.contains(&t.id) {
             continue;
         }
         let idle = now_ms.saturating_sub(t.last_active_ms);
-        if idle >= policy.hibernate_after_ms {
+        if idle >= policy.hibernate_after_ms && eligible_for_hibernate(t) {
             hibernate.push(t.id);
-        } else if t.lifecycle == Lifecycle::Live && idle >= policy.throttle_after_ms {
+        } else if eligible_for_throttle(t) {
             throttle.push(t.id);
         }
     }
@@ -130,33 +144,43 @@ mod tests {
     #[test]
     fn defaults() {
         let p = MemoryPolicy::default();
-        assert_eq!((p.max_live_webviews, p.throttle_after_ms, p.hibernate_after_ms, p.min_protect_after_active_ms), (2, 15_000, 180_000, 30_000));
+        assert_eq!((p.max_live_webviews, p.throttle_after_ms, p.hibernate_after_ms, p.min_protect_after_active_ms), (2, 0, 120_000, 10_000));
         assert!(p.hibernate_on_os_pressure);
     }
 
     #[test]
-    fn nothing_when_fresh() {
-        let tabs = [tab(1, Lifecycle::Live, NOW - 1000), tab(2, Lifecycle::Live, NOW - 5000)];
-        assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
-    }
-
-    #[test]
-    fn throttle_after_threshold() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 100_000)];
+    fn fresh_background_tab_is_throttled_immediately() {
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW)];
         assert_eq!(run(&tabs, Some(1), MemoryPressure::Normal), vec![MemoryAction::Throttle(TabId(2))]);
     }
 
     #[test]
-    fn grace_period_blocks_throttle() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 10_000)];
-        assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
+    fn throttle_after_threshold() {
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW - 999), tab(3, Lifecycle::Live, NOW - 1000)];
+        let p = MemoryPolicy { throttle_after_ms: 1000, ..Default::default() };
+        let a = evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Normal, &p);
+        assert_eq!(a, vec![MemoryAction::Throttle(TabId(3))]);
+    }
+
+    #[test]
+    fn grace_period_blocks_hibernation_when_over_cap() {
+        let tabs = [
+            tab(1, Lifecycle::Live, NOW),
+            tab(2, Lifecycle::Live, NOW - 1000),
+            tab(3, Lifecycle::Live, NOW - 10_000),
+        ];
+        assert_eq!(
+            run(&tabs, Some(1), MemoryPressure::Normal),
+            vec![MemoryAction::Throttle(TabId(2)), MemoryAction::Hibernate(TabId(3))],
+        );
     }
 
     #[test]
     fn hibernate_after_threshold() {
-        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Throttled, NOW - 700_000), tab(3, Lifecycle::Live, NOW - 700_000)];
-        let a = run(&tabs, Some(1), MemoryPressure::Normal);
-        assert_eq!(a, vec![MemoryAction::Hibernate(TabId(2)), MemoryAction::Hibernate(TabId(3))]);
+        let mut tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Throttled, NOW - 119_999)];
+        assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
+        tabs[1].last_active_ms -= 1;
+        assert_eq!(run(&tabs, Some(1), MemoryPressure::Normal), vec![MemoryAction::Hibernate(TabId(2))]);
     }
 
     #[test]
@@ -176,7 +200,7 @@ mod tests {
     #[test]
     fn lru_cap() {
         let tabs: Vec<_> = (1..=7).map(|i| tab(i, Lifecycle::Live, NOW - 125_000 + i * 1000)).collect();
-        // actif = 7 ; 7 vivantes, plafond 2 → 5 plus anciennes hibernées, la 6e est throttlée (idle ≥ 15 s)
+        // Actif = 7. Le plafond de 2 conserve l'onglet 6, inactif depuis moins de 2 min.
         let a = run(&tabs, Some(7), MemoryPressure::Normal);
         let hib: Vec<_> = a.iter().filter_map(|x| if let MemoryAction::Hibernate(t) = x { Some(t.0) } else { None }).collect();
         assert_eq!(hib, vec![1, 2, 3, 4, 5]);
@@ -198,9 +222,20 @@ mod tests {
     fn warning_hibernates_unprotected_only() {
         let mut pinned = tab(2, Lifecycle::Live, NOW - 200_000);
         pinned.protection.pinned = true;
-        let tabs = [tab(1, Lifecycle::Live, NOW), pinned, tab(3, Lifecycle::Live, NOW - 200_000), tab(4, Lifecycle::Live, NOW - 10_000)];
+        let mut dirty = tab(5, Lifecycle::Live, NOW - 200_000);
+        dirty.protection.form_dirty = true;
+        let tabs = [
+            tab(1, Lifecycle::Live, NOW),
+            pinned,
+            tab(3, Lifecycle::Live, NOW - 200_000),
+            tab(4, Lifecycle::Live, NOW - 1000),
+            dirty,
+        ];
         let a = run(&tabs, Some(1), MemoryPressure::Warning);
-        assert_eq!(a, vec![MemoryAction::Hibernate(TabId(3))]);
+        assert_eq!(
+            a,
+            vec![MemoryAction::Throttle(TabId(2)), MemoryAction::Throttle(TabId(4)), MemoryAction::Throttle(TabId(5)), MemoryAction::Hibernate(TabId(3))],
+        );
     }
 
     #[test]
