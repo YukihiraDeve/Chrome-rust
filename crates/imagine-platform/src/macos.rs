@@ -241,7 +241,8 @@ pub fn focus_chrome(window: &Window) {
     // et nous sommes sur le thread principal.
     let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
     if let Some(w) = view.window() {
-        w.makeFirstResponder(Some(view));
+        w.makeKeyAndOrderFront(None);
+        let _ = w.makeFirstResponder(Some(view));
     }
 }
 

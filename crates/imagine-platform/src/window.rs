@@ -36,5 +36,7 @@ pub fn detach_overlay_window(parent: &Window, overlay: &Window) {
 pub fn focus_chrome(window: &Window) {
     #[cfg(target_os = "macos")]
     crate::macos::focus_chrome(window);
+    #[cfg(target_os = "windows")]
+    crate::windows::focus_chrome(window);
     window.focus_window();
 }

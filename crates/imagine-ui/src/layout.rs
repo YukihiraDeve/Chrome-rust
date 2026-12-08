@@ -241,13 +241,20 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     p.magnifier(panel.x + 14.0, panel.y + (panel.height - 15.0) / 2.0, pal.text_muted);
     let q = &input.ui.find_query;
     let field = r(panel.x + 38.0, panel.y + 5.0, (panel.width - 38.0 - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0), 28.0);
-    p.bordered(field, pal.surface_alt, 8.0, pal.border);
+    p.push_quad(
+        Quad::rounded(field.x, field.y, field.width, field.height, pal.surface_alt, 8.0).with_border(pal.accent_bright, 1.5),
+    );
+    p.hit(field, UiAction::OpenFindInPage);
     let (text, color) = if q.is_empty() {
         ("Rechercher dans la page…".to_string(), pal.text_muted)
     } else {
-        (format!("{q}|"), pal.text_primary)
+        (q.clone(), pal.text_primary)
     };
-    p.label(r(field.x + 8.0, field.y, field.width - 16.0, field.height), &truncate(&text, (field.width / 7.5) as usize), 13.0, color);
+    let shown = truncate(&text, (field.width / 7.5) as usize);
+    p.label(r(field.x + 8.0, field.y, field.width - 16.0, field.height), &shown, 13.0, color);
+    // Curseur de saisie : au début du champ vide, sinon à la fin du texte.
+    let cx = if q.is_empty() { field.x + 6.0 } else { (field.x + 10.0 + approx_text_width(&shown, 13.0)).min(field.x + field.width - 6.0) };
+    p.quad(r(cx, field.y + (field.height - 16.0) / 2.0, 2.0, 16.0), pal.accent_bright, 1.0);
     let bx = field.x + field.width + 6.0;
     let by = panel.y + 5.0;
     p.icon_button(r(bx, by, 28.0, 28.0), "▲", pal.text_secondary, UiAction::FindPrev);

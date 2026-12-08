@@ -1,6 +1,8 @@
 //! Implémentation Windows (windows-sys).
 
 use imagine_core::MemoryPressure;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -171,5 +173,20 @@ pub fn write_clipboard_text(text: &str) -> bool {
         }
         CloseClipboard();
         ok
+    }
+}
+
+/// Redonne le focus clavier Win32 à la fenêtre parente (retire-le au HWND enfant WebView2).
+pub fn focus_chrome(window: &winit::window::Window) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: le HWND fourni par winit est valide tant que la fenêtre vit ; SetFocus est appelé
+    // depuis le thread qui possède la fenêtre (thread UI).
+    unsafe {
+        SetFocus(h.hwnd.get() as *mut std::ffi::c_void);
     }
 }

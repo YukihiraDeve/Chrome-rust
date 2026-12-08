@@ -75,6 +75,8 @@ struct Rt {
     last_overlay_pos: Option<PhysicalPosition<f64>>,
     last_frame: Option<FrameOutput>,
     dirty: bool,
+    /// Reprendre le focus clavier pour la chrome après la prochaine synchro de la WebView.
+    focus_chrome_pending: bool,
     load_started_at: Option<Instant>,
     overlay_failed: bool,
     /// La surface overlay n'est pas transparente (ex. DX12 sans DirectComposition) : fenêtre
@@ -233,6 +235,7 @@ impl Rt {
             last_overlay_pos: None,
             last_frame: None,
             dirty: true,
+            focus_chrome_pending: false,
             load_started_at: None,
             overlay_failed: false,
             overlay_opaque: false,
@@ -985,6 +988,9 @@ impl Rt {
             let q = self.ui.find_query.clone();
             self.tabs.with_active(&self.browser, |r| r.find_in_page(&q, true));
         }
+        // `window.find()` peut rendre le focus natif à la WebView.
+        imagine_platform::focus_chrome(&self.window);
+        self.focus_chrome_pending = true;
     }
 
     fn on_find_edit(&mut self, edit: EditCmd) {
@@ -1087,6 +1093,8 @@ impl Rt {
             action,
             UiAction::OpenOmnibox
                 | UiAction::OpenFindInPage
+                | UiAction::FindNext
+                | UiAction::FindPrev
                 | UiAction::NewTab
                 | UiAction::FocusHistorySearch
                 | UiAction::OpenAddPassword
@@ -1327,6 +1335,7 @@ impl Rt {
             UiAction::OpenFindInPage => {
                 if self.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::WebView) {
                     self.ui.open_find();
+                    self.focus_chrome_pending = true;
                 }
             }
             UiAction::CloseFindInPage => {
@@ -1338,7 +1347,9 @@ impl Rt {
                 let q = self.ui.find_query.clone();
                 if !q.is_empty() {
                     self.tabs.with_active(&self.browser, |r| r.find_in_page(&q, forward));
+                    imagine_platform::focus_chrome(&self.window);
                 }
+                self.focus_chrome_pending = true;
             }
             UiAction::ResetZoom => {
                 if self.browser.set_active_zoom(1.0).is_some() {
@@ -1665,6 +1676,13 @@ impl Rt {
         // Repli inline (échec de création de la fenêtre overlay) : la WebView native couvrirait l'overlay.
         let hide = wants_overlay && active_is_webview && inline;
         self.tabs.sync_active(&mut self.browser, &self.window, out.content_rect, hide);
+        // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
+        if self.focus_chrome_pending {
+            self.focus_chrome_pending = false;
+            if self.ui.find_open && !self.ui.omnibox_open && !self.ui.menu_open {
+                imagine_platform::focus_chrome(&self.window);
+            }
+        }
 
         let main_res = self.gpu.render(&mut self.surface, &out.main_list, scale as f32);
         if let (Some(o), Some(list)) = (self.overlay.as_mut(), out.overlay_list.as_ref()) {

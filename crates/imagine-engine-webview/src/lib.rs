@@ -435,7 +435,7 @@ impl TabRenderer for WebViewTabRenderer {
         }
         let q = serde_json::to_string(query).map_err(other)?;
         self.eval(&format!(
-            "window.find({q}, false, {}, true, false, true, false);",
+            "try {{ if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }} catch (_) {{}} window.find({q}, false, {}, true, false, true, false);",
             !forward
         ))
     }

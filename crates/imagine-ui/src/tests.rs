@@ -491,6 +491,11 @@ fn find_bar_and_pending_password_are_docked_in_chrome() {
         assert!(f.overlay_list.is_none() && f.overlay_rect.is_none());
         assert_eq!(f.content_rect.y, base.y + 38.0);
         assert_eq!(f.content_rect.height, base.height - 38.0);
+        // Cliquer dans le champ reprend le focus clavier.
+        let close = find(&f, &UiAction::FindPrev);
+        let field_x = close.x - 40.0;
+        let y = close.y + close.height / 2.0;
+        assert_eq!(f.hit_test_main(field_x, y), Some(UiAction::OpenFindInPage));
     }
 
     let ui = UiState {

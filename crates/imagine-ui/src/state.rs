@@ -393,9 +393,14 @@ impl UiState {
     }
 
     pub fn open_find(&mut self) {
+        // Déjà ouverte : on conserve la requête en cours ; sinon on repart de zéro.
+        if !self.find_open {
+            self.find_query.clear();
+        }
         self.find_open = true;
         self.menu_open = false;
-        self.find_query.clear();
+        self.omnibox_open = false;
+        self.context_menu = None;
     }
 
     pub fn close_find(&mut self) {
