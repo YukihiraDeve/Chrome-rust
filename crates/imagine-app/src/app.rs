@@ -71,6 +71,7 @@ struct Shared {
     settings: AppSettings,
     shortcuts: Vec<Shortcut>,
     preferences_changed: bool,
+    bookmarks_changed: bool,
     omnibox: OmniboxWorker,
     memory: MemorySnapshot,
     quit: bool,
@@ -155,19 +156,27 @@ impl<'a> WindowContext<'a> {
         self.win.browser.active_tab_meta().and_then(|t| InternalPage::from_url(&t.url))
     }
 
+    fn refresh_bookmark_data(&mut self) {
+        self.win.active_bookmarked = self.win.browser.active_tab_meta().is_some_and(|t| {
+            (t.url.starts_with("http://") || t.url.starts_with("https://")) && self.shared.storage.is_bookmarked(&t.url)
+        });
+        if matches!(self.active_page(), Some(InternalPage::Bookmarks | InternalPage::NewTab)) {
+            self.win.bookmarks_cache = self.shared.storage.list_bookmarks().unwrap_or_default();
+        } else {
+            self.win.bookmarks_cache.clear();
+        }
+    }
+
     /// Rafraîchit favori/identifiants de l'onglet actif et les listes de la page interne ouverte.
     /// Hors `imagine://passwords`, plus aucun secret n'est conservé en mémoire.
     fn refresh_page_data(&mut self) {
         let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
         let is_web = url.starts_with("http://") || url.starts_with("https://");
-        self.win.active_bookmarked = is_web && self.shared.storage.is_bookmarked(&url);
+        self.refresh_bookmark_data();
         self.win.matching_passwords = if is_web { self.shared.storage.find_passwords_for_origin(&url).unwrap_or_default() } else { Vec::new() };
         let page = self.active_page();
         if page != Some(InternalPage::History) {
             self.win.history_cache = Vec::new();
-        }
-        if page != Some(InternalPage::Bookmarks) {
-            self.win.bookmarks_cache = Vec::new();
         }
         if page != Some(InternalPage::Passwords) {
             self.win.passwords_cache = Vec::new();
@@ -191,7 +200,7 @@ impl<'a> WindowContext<'a> {
                 }
                 .unwrap_or_default();
             }
-            Some(InternalPage::Bookmarks) => self.win.bookmarks_cache = self.shared.storage.list_bookmarks().unwrap_or_default(),
+            Some(InternalPage::Bookmarks) => {}
             Some(InternalPage::Passwords) => self.win.passwords_cache = self.shared.storage.list_passwords().unwrap_or_default(),
             _ => {
                 self.win.ui.clear_sensitive();
@@ -205,6 +214,7 @@ impl<'a> WindowContext<'a> {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.win.ui.toast = Some(msg.into());
+        self.win.ui.dock_toast = false;
         self.win.toast_until = Some(Instant::now() + TOAST_DURATION);
         self.win.dirty = true;
     }
@@ -445,6 +455,7 @@ impl<'a> WindowContext<'a> {
         if self.win.toast_until.is_some_and(|t| Instant::now() >= t) {
             self.win.toast_until = None;
             self.win.ui.toast = None;
+            self.win.ui.dock_toast = false;
             self.win.dirty = true;
         }
 
@@ -566,7 +577,12 @@ impl<'a> WindowContext<'a> {
                     }
                     self.win.dirty = true;
                 } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Native) {
-                    self.win.ui.page_scroll_y = (self.win.ui.page_scroll_y - dy).max(0.0);
+                    let limit = if self.active_page() == Some(InternalPage::Settings) {
+                        self.win.last_frame.as_ref().map_or(f32::INFINITY, |f| imagine_ui::pages::settings_scroll_limit(f.content_rect))
+                    } else {
+                        f32::INFINITY
+                    };
+                    self.win.ui.page_scroll_y = (self.win.ui.page_scroll_y - dy).clamp(0.0, limit);
                     self.win.dirty = true;
                 }
             }
@@ -1184,6 +1200,10 @@ impl<'a> WindowContext<'a> {
                 self.win.browser.toggle_layout();
                 self.save_settings();
             }
+            UiAction::SetLayout(mode) => {
+                self.win.browser.settings.layout = mode;
+                self.save_settings();
+            }
             UiAction::ToggleMenu => {
                 if self.win.ui.menu_open {
                     self.win.ui.menu_open = false;
@@ -1194,6 +1214,10 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::CycleTheme => {
                 self.win.browser.cycle_theme();
+                self.save_settings();
+            }
+            UiAction::SetTheme(mode) => {
+                self.win.browser.settings.theme = mode;
                 self.save_settings();
             }
             UiAction::OpenInternalPage(p) => {
@@ -1284,7 +1308,7 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::ToggleBookmark => self.toggle_bookmark(now),
             UiAction::DeleteBookmark(id) => {
-                let _ = self.shared.storage.remove_bookmark(id);
+                self.shared.bookmarks_changed |= self.shared.storage.remove_bookmark(id).unwrap_or(false);
             }
             UiAction::DeleteHistoryEntry(id) => {
                 let _ = self.shared.storage.delete_history_entry(id);
@@ -1437,10 +1461,18 @@ impl<'a> WindowContext<'a> {
             UiAction::ImportBrowserProfile(idx) => match self.win.detected_browsers.get(idx).cloned() {
                 Some(b) => {
                     let rep = imagine_storage::import_browser_profile(&self.shared.storage, &b, now);
+                    // L'import peut avoir écrit des favoris avant de produire un avertissement.
+                    self.shared.bookmarks_changed |= b.bookmarks_path.is_some();
                     self.finish_import(rep);
                 }
                 None => self.show_toast("Navigateur introuvable"),
             },
+            UiAction::OpenGooglePasswordManager => {
+                self.open_url_in_new_tab("https://passwords.google.com/options", now);
+                self.win.ui.page_scroll_y = 0.0;
+                self.show_toast("Exportez en CSV sur Google, puis cliquez sur Importer CSV");
+                self.win.ui.dock_toast = true;
+            }
             UiAction::ImportPasswordsCsv => self.import_passwords_csv(now),
             UiAction::ImportCookiesFile => self.import_cookies_file(),
             UiAction::ToggleOsKeychainSync => {
@@ -1462,9 +1494,12 @@ impl<'a> WindowContext<'a> {
             return;
         }
         if self.shared.storage.is_bookmarked(&url) {
-            let _ = self.shared.storage.remove_bookmark_by_url(&url);
-            self.show_toast("Retiré des favoris");
+            if self.shared.storage.remove_bookmark_by_url(&url).unwrap_or(false) {
+                self.shared.bookmarks_changed = true;
+                self.show_toast("Retiré des favoris");
+            }
         } else if self.shared.storage.add_bookmark(&url, &title, None, now).is_ok() {
+            self.shared.bookmarks_changed = true;
             self.show_toast("Ajouté aux favoris");
         }
     }
@@ -1724,6 +1759,9 @@ impl<'a> WindowContext<'a> {
             if let Err(e) = self.shared.gpu.render(&mut o.surface, list, scale as f32) {
                 tracing::warn!("rendu overlay : {e}");
             }
+        }
+        if self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
+            self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
         }
         self.win.last_frame = Some(out);
         main_res.map_err(|e| e.to_string())

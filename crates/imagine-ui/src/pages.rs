@@ -307,90 +307,233 @@ fn column_xs(col: Rect) -> [f32; 6] {
 
 // ───────────────────────────── Réglages ─────────────────────────────
 
+const SETTINGS_HEADER_H: f32 = 76.0;
+const SETTINGS_SECTION_TITLE_H: f32 = 24.0;
+const SETTINGS_SECTION_GAP: f32 = 22.0;
+const SETTINGS_ROW_H: f32 = 68.0;
+const SETTINGS_SECTION_ROWS: [usize; 4] = [2, 3, 2, 2];
+const SETTINGS_LINK_H: f32 = 32.0;
+const SETTINGS_LINK_GAP: f32 = 8.0;
+const SETTINGS_LINKS: [(&str, InternalPage); 4] = [
+    ("Favoris", InternalPage::Bookmarks),
+    ("Historique", InternalPage::History),
+    ("Mots de passe", InternalPage::Passwords),
+    ("Importer un navigateur", InternalPage::Import),
+];
+
+fn settings_column(rc: Rect) -> Rect {
+    column(rc, 880.0)
+}
+
+fn settings_links_per_row(col: Rect) -> usize {
+    if col.width >= 480.0 { 4 } else { 2 }
+}
+
+pub fn settings_scroll_limit(rc: Rect) -> f32 {
+    let col = settings_column(rc);
+    let sections_h: f32 = SETTINGS_SECTION_ROWS.iter()
+        .map(|&rows| SETTINGS_SECTION_TITLE_H + rows as f32 * SETTINGS_ROW_H + SETTINGS_SECTION_GAP)
+        .sum();
+    let link_rows = (SETTINGS_LINKS.len() / settings_links_per_row(col)) as f32;
+    let links_h = link_rows * (SETTINGS_LINK_H + SETTINGS_LINK_GAP) - SETTINGS_LINK_GAP;
+    (col.y - rc.y + SETTINGS_HEADER_H + sections_h + links_h + 20.0 - rc.height).max(0.0)
+}
+
+enum SettingControl<'a> {
+    Segments(&'a [(&'a str, bool, UiAction)]),
+    Switch(bool, UiAction),
+    Stepper(usize),
+    Buttons(&'a [(&'a str, UiAction)]),
+}
+
+type SettingRow<'a> = (&'a str, &'a str, SettingControl<'a>);
+
 fn draw_settings(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
-    let col = column(rc, 640.0);
-    p.text_ex(r(col.x, col.y, col.width, 34.0), "Réglages", 22.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
-    let s = &input.browser.settings;
-    let card = r(col.x, col.y + 52.0, col.width, 5.0 * 60.0);
-    p.bordered(card, pal.surface, 12.0, pal.border);
-    let row = |i: usize| r(card.x, card.y + i as f32 * 60.0, card.width, 60.0);
-    let right = card.x + card.width - 20.0;
+    let col = settings_column(rc);
+    if col.width < 88.0 {
+        return;
+    }
+    let mut y = col.y - input.ui.page_scroll_y.clamp(0.0, settings_scroll_limit(rc));
+    let head = r(col.x, y, col.width, 34.0);
+    if fits(rc, head) {
+        p.text_ex(head, "Réglages", 24.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
+    }
+    let subtitle = r(col.x, y + 34.0, col.width, 22.0);
+    if fits(rc, subtitle) {
+        p.label(subtitle, &settings_label("Personnalisez l'apparence, la confidentialité, les performances et vos données", col.width, 13.0), 13.0, pal.text_muted);
+    }
+    y += SETTINGS_HEADER_H;
 
-    // 0 — Disposition.
-    let (h, v) = (s.layout == LayoutMode::Horizontal, s.layout == LayoutMode::Vertical);
-    setting_title(p, row(0), "Disposition des onglets");
-    segmented(p, row(0), right, &[("Horizontale", h), ("Verticale", v)], Some(UiAction::ToggleLayout), true);
-    // 1 — Thème.
-    setting_title(p, row(1), "Thème");
-    p.separator_h(card.x + 16.0, row(1).y, card.width - 32.0);
-    segmented(
-        p,
-        row(1),
-        right,
-        &[("Système", s.theme == ThemeMode::System), ("Clair", s.theme == ThemeMode::Light), ("Sombre", s.theme == ThemeMode::Dark)],
-        Some(UiAction::CycleTheme),
-        false,
-    );
-    // 2 — Max WebViews.
-    let r2 = row(2);
-    p.separator_h(card.x + 16.0, r2.y, card.width - 32.0);
-    setting_title(p, r2, "WebViews vivantes (max)");
-    let minus = r(right - 28.0 - 40.0 - 28.0 - 8.0, r2.y + 16.0, 28.0, 28.0);
-    let plus = r(right - 28.0, r2.y + 16.0, 28.0, 28.0);
-    p.bordered(minus, pal.surface_alt, 8.0, pal.border);
-    p.centered(minus, "-", 15.0, pal.text_primary, FontWeight::Medium);
-    p.hit(minus, UiAction::AdjustMaxLiveWebviews(-1));
-    p.centered(r(minus.x + 36.0, r2.y + 16.0, 40.0, 28.0), &s.memory_policy.max_live_webviews.to_string(), 14.0, pal.text_primary, FontWeight::SemiBold);
-    p.bordered(plus, pal.surface_alt, 8.0, pal.border);
-    p.centered(plus, "+", 15.0, pal.text_primary, FontWeight::Medium);
-    p.hit(plus, UiAction::AdjustMaxLiveWebviews(1));
-    // 3 / 4 — Bascules.
-    for (i, label, on, action) in [
-        (3, "Bloqueur de traqueurs", s.adblock_enabled, UiAction::ToggleAdblock),
-        (4, "Suggestions Google", s.google_suggestions_enabled, UiAction::ToggleGoogleSuggestions),
+    let s = &input.browser.settings;
+    let vault = format!("Synchronisation {}", input.data.os_vault_name);
+    use SettingControl::{Buttons, Segments, Stepper, Switch};
+    let appearance: [SettingRow<'_>; SETTINGS_SECTION_ROWS[0]] = [
+        (
+            "Disposition des onglets",
+            "Barre supérieure classique ou barre latérale verticale",
+            Segments(&[
+                ("Horizontale", s.layout == LayoutMode::Horizontal, UiAction::SetLayout(LayoutMode::Horizontal)),
+                ("Verticale", s.layout == LayoutMode::Vertical, UiAction::SetLayout(LayoutMode::Vertical)),
+            ]),
+        ),
+        (
+            "Thème",
+            "Adapte les couleurs au système ou force un mode",
+            Segments(&[
+                ("Système", s.theme == ThemeMode::System, UiAction::SetTheme(ThemeMode::System)),
+                ("Clair", s.theme == ThemeMode::Light, UiAction::SetTheme(ThemeMode::Light)),
+                ("Sombre", s.theme == ThemeMode::Dark, UiAction::SetTheme(ThemeMode::Dark)),
+            ]),
+        ),
+    ];
+    let performance: [SettingRow<'_>; SETTINGS_SECTION_ROWS[1]] = [
+        ("Mode Éco", "Limite à 1 seule WebView active pour réduire la RAM", Switch(s.memory_policy.max_live_webviews <= 1, UiAction::ToggleEcoMode)),
+        ("WebViews vivantes (max)", "Onglets web gardés prêts en mémoire en parallèle", Stepper(s.memory_policy.max_live_webviews)),
+        ("Moniteur Mémoire", "Inspecter la mémoire par onglet et libérer la RAM", Buttons(&[("Ouvrir", UiAction::OpenInternalPage(InternalPage::Memory))])),
+    ];
+    let privacy: [SettingRow<'_>; SETTINGS_SECTION_ROWS[2]] = [
+        ("Bloqueur de traqueurs", "Bloque les domaines publicitaires et trackers réseau", Switch(s.adblock_enabled, UiAction::ToggleAdblock)),
+        ("Suggestions Google", "Affiche les suggestions de recherche dans l'Omnibox", Switch(s.google_suggestions_enabled, UiAction::ToggleGoogleSuggestions)),
+    ];
+    let data: [SettingRow<'_>; SETTINGS_SECTION_ROWS[3]] = [
+        (&vault, "Enregistre et remplit via le coffre du système", Switch(s.sync_os_keychain, UiAction::ToggleOsKeychainSync)),
+        (
+            "Google Password Manager",
+            "Exportez vos mots de passe Google en CSV puis importez-les",
+            Buttons(&[("Ouvrir Google", UiAction::OpenGooglePasswordManager), ("Importer CSV…", UiAction::ImportPasswordsCsv)]),
+        ),
+    ];
+    for (title, rows) in [
+        ("APPARENCE", appearance.as_slice()),
+        ("PERFORMANCE & MÉMOIRE", performance.as_slice()),
+        ("CONFIDENTIALITÉ & RECHERCHE", privacy.as_slice()),
+        ("MOTS DE PASSE & DONNÉES", data.as_slice()),
     ] {
-        let rw = row(i);
-        p.separator_h(card.x + 16.0, rw.y, card.width - 32.0);
-        setting_title(p, rw, label);
-        toggle(p, r(right - 74.0, rw.y + 16.0, 74.0, 28.0), on, action);
+        let title_rect = r(col.x, y, col.width, SETTINGS_SECTION_TITLE_H);
+        if fits(rc, title_rect) {
+            p.text_ex(title_rect, &settings_label(title, col.width, 12.0), 12.0, pal.text_muted, FontWeight::SemiBold, TextAlign::Left);
+        }
+        y += title_rect.height;
+        let card = r(col.x, y, col.width, rows.len() as f32 * SETTINGS_ROW_H);
+        let top = card.y.max(rc.y);
+        let bottom = (card.y + card.height).min(rc.y + rc.height);
+        if bottom > top {
+            p.bordered(r(card.x, top, card.width, bottom - top), pal.surface, 12.0, pal.border);
+            for (i, setting) in rows.iter().enumerate() {
+                let row = r(card.x, y + i as f32 * SETTINGS_ROW_H, card.width, SETTINGS_ROW_H);
+                let separator = r(row.x + 8.0, row.y, row.width - 16.0, 1.0);
+                if i > 0 && fits(rc, separator) {
+                    p.separator_h(separator.x, separator.y, separator.width);
+                }
+                draw_setting_row(p, rc, row, setting);
+            }
+        }
+        y += card.height + SETTINGS_SECTION_GAP;
+    }
+
+    let per_row = settings_links_per_row(col);
+    let link_w = (col.width - (per_row - 1) as f32 * SETTINGS_LINK_GAP) / per_row as f32;
+    for (i, (label, page)) in SETTINGS_LINKS.into_iter().enumerate() {
+        let link = r(
+            col.x + (i % per_row) as f32 * (link_w + SETTINGS_LINK_GAP),
+            y + (i / per_row) as f32 * (SETTINGS_LINK_H + SETTINGS_LINK_GAP),
+            link_w,
+            SETTINGS_LINK_H,
+        );
+        if fits(rc, link) {
+            let action = UiAction::OpenInternalPage(page);
+            let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.surface_alt };
+            p.bordered(link, fill, link.height / 2.0, pal.border);
+            p.centered(link, &settings_label(label, link.width - 12.0, 12.0), 12.0, pal.text_secondary, FontWeight::Medium);
+            p.hit(link, action);
+        }
     }
 }
 
-fn setting_title(p: &mut Painter, rw: Rect, label: &str) {
-    let c = p.pal.text_primary;
-    p.label(r(rw.x + 20.0, rw.y, rw.width * 0.5, rw.height), label, 14.0, c);
+fn settings_label(label: &str, width: f32, size: f32) -> String {
+    truncate(label, (width / (size * 0.56)).floor() as usize)
 }
 
-fn segmented(p: &mut Painter, rw: Rect, right: f32, items: &[(&str, bool)], action: Option<UiAction>, only_inactive: bool) {
+fn draw_setting_row(p: &mut Painter, rc: Rect, row: Rect, (title, description, control): &SettingRow<'_>) {
     let pal = p.pal;
-    let seg_w = 92.0;
-    let total = seg_w * items.len() as f32;
-    let x0 = right - total;
-    p.bordered(r(x0, rw.y + 14.0, total, 32.0), pal.surface_alt, 9.0, pal.border);
-    for (i, (label, on)) in items.iter().enumerate() {
-        let seg = r(x0 + i as f32 * seg_w + 2.0, rw.y + 16.0, seg_w - 4.0, 28.0);
-        if *on {
-            p.bordered(seg, pal.surface_hover, 7.0, pal.border_strong);
+    let compact = row.width < 460.0;
+    let padding = if compact { 8.0 } else { 16.0 };
+    let inner_w = row.width - 2.0 * padding;
+    let control_w = match control {
+        SettingControl::Segments(segments) => 78.0 * segments.len() as f32,
+        SettingControl::Switch(..) => 46.0,
+        SettingControl::Stepper(_) => 100.0,
+        SettingControl::Buttons(buttons) if buttons.len() == 1 => 88.0,
+        SettingControl::Buttons(_) => 216.0,
+    }.min(inner_w);
+    let control_h = if matches!(control, SettingControl::Switch(..)) { 26.0 } else { 32.0 };
+    let control_y = if compact { row.y + 30.0 } else { row.y + (row.height - control_h) / 2.0 };
+    let controls = r(row.x + row.width - padding - control_w, control_y, control_w, control_h);
+    let text_w = if compact { inner_w } else { inner_w - control_w - 12.0 };
+    let ty = row.y + if compact { 4.0 } else { 12.0 };
+    let label = r(row.x + padding, ty, text_w, 22.0);
+    if fits(rc, label) {
+        p.text_ex(label, &settings_label(title, text_w, 14.0), 14.0, pal.text_primary, FontWeight::SemiBold, TextAlign::Left);
+    }
+    let sub = r(label.x, label.y + label.height, text_w, 22.0);
+    if !compact && fits(rc, sub) {
+        p.label(sub, &settings_label(description, text_w, 12.0), 12.0, pal.text_muted);
+    }
+    if !fits(rc, controls) {
+        return;
+    }
+
+    match control {
+        SettingControl::Segments(items) => segmented(p, controls, items),
+        SettingControl::Switch(on, action) => toggle(p, controls, *on, action.clone()),
+        SettingControl::Stepper(value) => {
+            let button_w = 28.0;
+            let minus = r(controls.x, controls.y, button_w, controls.height);
+            let plus = r(controls.x + controls.width - button_w, controls.y, button_w, controls.height);
+            let count = r(minus.x + button_w, controls.y, controls.width - 2.0 * button_w, controls.height);
+            small_button(p, minus, "-", UiAction::AdjustMaxLiveWebviews(-1));
+            p.centered(count, &value.to_string(), 14.0, pal.text_primary, FontWeight::SemiBold);
+            small_button(p, plus, "+", UiAction::AdjustMaxLiveWebviews(1));
         }
-        let c = if *on { pal.text_primary } else { pal.text_secondary };
-        p.centered(seg, label, 12.5, c, FontWeight::Medium);
-        if let Some(a) = &action {
-            // La disposition n'expose que la bascule vers l'autre mode.
-            if !only_inactive || !*on {
-                p.hit(seg, a.clone());
+        SettingControl::Buttons(buttons) => {
+            let gap = 6.0;
+            let width = (controls.width - (buttons.len() - 1) as f32 * gap) / buttons.len() as f32;
+            for (i, (label, action)) in buttons.iter().enumerate() {
+                let button = r(controls.x + i as f32 * (width + gap), controls.y, width, controls.height);
+                let label = settings_label(label, width - 8.0, 12.0);
+                if *action == UiAction::ImportPasswordsCsv {
+                    accent_button(p, button, &label, action.clone());
+                } else {
+                    small_button(p, button, &label, action.clone());
+                }
             }
         }
     }
 }
 
+fn segmented(p: &mut Painter, rc: Rect, items: &[(&str, bool, UiAction)]) {
+    let pal = p.pal;
+    p.bordered(rc, pal.surface_alt, 9.0, pal.border);
+    let width = (rc.width - 4.0) / items.len() as f32;
+    for (i, (label, on, action)) in items.iter().enumerate() {
+        let seg = r(rc.x + 2.5 + i as f32 * width, rc.y + 2.0, width - 1.0, rc.height - 4.0);
+        if *on {
+            p.quad(seg, pal.accent, 7.0);
+        } else if p.is_hovered(action) {
+            p.quad(seg, pal.surface_hover, 7.0);
+        }
+        let c = if *on { pal.on_accent } else { pal.text_secondary };
+        p.centered(seg, &settings_label(label, width - 4.0, 12.0), 12.0, c, FontWeight::Medium);
+        p.hit(seg, action.clone());
+    }
+}
+
 fn toggle(p: &mut Painter, rc: Rect, on: bool, action: UiAction) {
     let pal = p.pal;
-    let track = if on { pal.accent } else { pal.border_strong };
-    p.quad(r(rc.x + rc.width - 50.0, rc.y + 2.0, 50.0, 24.0), track, 12.0);
-    let kx = if on { rc.x + rc.width - 26.0 } else { rc.x + rc.width - 48.0 };
-    p.quad(r(kx, rc.y + 4.0, 20.0, 20.0), pal.on_accent, 10.0);
-    p.label(r(rc.x, rc.y, 24.0, rc.height), if on { "ON" } else { "OFF" }, 11.0, pal.text_muted);
+    p.quad(rc, if on { pal.accent } else { pal.border_strong }, 13.0);
+    let kx = rc.x + if on { 23.0 } else { 3.0 };
+    p.quad(r(kx, rc.y + 3.0, 20.0, 20.0), pal.on_accent, 10.0);
     p.hit(rc, action);
 }
 
@@ -679,7 +822,13 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     y += 32.0;
     let vault = input.data.os_vault_name;
     let cookies_desc = format!("cookies.txt / .json · {} cookies stockés chiffrés", input.data.imported_cookies_count);
-    let cards: [(String, String, &str, UiAction); 3] = [
+    let cards = [
+        (
+            "Google Password Manager".to_string(),
+            "Ouvrir la page d'export officielle de votre compte Google".to_string(),
+            "Ouvrir Google",
+            UiAction::OpenGooglePasswordManager,
+        ),
         (
             "Mots de passe (.csv)".to_string(),
             "Chrome, Safari, Arc, Edge, 1Password, Bitwarden".to_string(),
@@ -689,18 +838,34 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         ("Cookies".to_string(), cookies_desc, "Choisir un fichier…", UiAction::ImportCookiesFile),
         (vault.to_string(), "Identifiants enregistrés dans le coffre du système".to_string(), "Importer", UiAction::ImportFromOsKeychain),
     ];
+    let compact = col.width < 360.0;
+    let card_h = if compact { 86.0 } else { 60.0 };
+    let padding = if compact { 8.0 } else { 16.0 };
     for (title, desc, button, action) in cards {
-        let card = r(col.x, y, col.width, 60.0);
-        y += 68.0;
-        if !fits(rc, card) {
+        let card = r(col.x, y, col.width, card_h);
+        y += card.height + 8.0;
+        let top = card.y.max(rc.y);
+        let bottom = (card.y + card.height).min(rc.y + rc.height);
+        if bottom <= top || card.width <= 2.0 * padding {
             continue;
         }
-        p.bordered(card, pal.surface, 12.0, pal.border);
-        let tw = card.width - 32.0 - 160.0;
-        p.label(r(card.x + 16.0, card.y + 8.0, tw, 22.0), &truncate(&title, (tw / 7.5) as usize), 13.5, pal.text_primary);
-        p.label(r(card.x + 16.0, card.y + 31.0, tw, 20.0), &truncate(&desc, (tw / 6.5) as usize), 11.5, pal.text_muted);
-        let bw = if button == "Importer" { 90.0 } else { 140.0 };
-        accent_button(p, r(card.x + card.width - 16.0 - bw, card.y + 15.0, bw, 30.0), button, action);
+        p.bordered(r(card.x, top, card.width, bottom - top), pal.surface, 12.0, pal.border);
+        let inner_w = card.width - 2.0 * padding;
+        let text_w = inner_w - if compact { 0.0 } else { 160.0 };
+        let label = r(card.x + padding, card.y + 8.0, text_w, 22.0);
+        if fits(rc, label) {
+            p.label(label, &truncate(&title, (text_w / 7.5) as usize), 13.5, pal.text_primary);
+        }
+        let description = r(label.x, card.y + 31.0, text_w, 20.0);
+        if fits(rc, description) {
+            p.label(description, &truncate(&desc, (text_w / 6.5) as usize), 11.5, pal.text_muted);
+        }
+        let bw = (if button == "Importer" { 90.0_f32 } else { 140.0 }).min(inner_w);
+        let button_y = card.y + if compact { 51.0 } else { 15.0 };
+        let button_rect = r(card.x + card.width - padding - bw, button_y, bw, 30.0);
+        if fits(rc, button_rect) {
+            accent_button(p, button_rect, &truncate(button, ((bw - 8.0) / 7.0) as usize), action);
+        }
     }
 }
 

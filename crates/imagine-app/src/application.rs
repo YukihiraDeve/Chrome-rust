@@ -111,6 +111,7 @@ impl App {
             settings,
             shortcuts,
             preferences_changed: false,
+            bookmarks_changed: false,
             omnibox: OmniboxWorker::spawn(),
             memory: sample_memory(),
             quit: false,
@@ -463,16 +464,26 @@ impl App {
         }
     }
 
-    fn sync_preferences(&mut self) {
-        let Some(shared) = self.shared.as_mut().filter(|s| s.preferences_changed) else {
+    fn sync_windows(&mut self) {
+        let Some(shared) = self.shared.as_mut() else {
             return;
         };
-        shared.preferences_changed = false;
+        let preferences_changed = std::mem::take(&mut shared.preferences_changed);
+        let bookmarks_changed = std::mem::take(&mut shared.bookmarks_changed);
+        if !preferences_changed && !bookmarks_changed {
+            return;
+        }
         for win in &mut self.windows {
-            if win.browser.settings != shared.settings || win.browser.shortcuts != shared.shortcuts
-            {
+            let update_preferences = preferences_changed
+                && (win.browser.settings != shared.settings || win.browser.shortcuts != shared.shortcuts);
+            if update_preferences {
                 win.browser.settings.clone_from(&shared.settings);
                 win.browser.shortcuts.clone_from(&shared.shortcuts);
+            }
+            if bookmarks_changed {
+                WindowContext::new(win, shared).refresh_bookmark_data();
+            }
+            if update_preferences || bookmarks_changed {
                 win.dirty = true;
                 win.window.request_redraw();
             }
@@ -545,7 +556,7 @@ impl App {
             if let Some(command) = cx.command {
                 self.execute_command(el, key, command);
             }
-            self.sync_preferences();
+            self.sync_windows();
             if downloads_changed {
                 for win in &mut self.windows {
                     win.dirty |= win
@@ -562,7 +573,7 @@ impl App {
 
     fn tick(&mut self, el: &ActiveEventLoop) {
         self.route_engine_events(el);
-        self.sync_preferences();
+        self.sync_windows();
         self.poll_omnibox();
         self.poll_url_drag();
         self.clear_cancelled_drag();
@@ -958,7 +969,7 @@ impl ApplicationHandler for App {
         }) {
             self.update_drag(screen);
         }
-        self.sync_preferences();
+        self.sync_windows();
         self.poll_omnibox();
         self.exit_if_requested(el);
     }

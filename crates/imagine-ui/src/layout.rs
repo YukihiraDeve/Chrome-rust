@@ -1,9 +1,9 @@
 //! Composition d'une frame : chrome (onglets, barre d'outils / sidebar), page, overlay.
 
-use imagine_core::{Bookmark, BrowserState, DownloadItem, EngineKind, InternalPage, LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta};
+use imagine_core::{extract_monogram, Bookmark, BrowserState, DownloadItem, EngineKind, InternalPage, LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta};
 use imagine_engine::{Rect, ReaderDocument};
-use imagine_gpu::{Color, DrawList, FontWeight, Quad, TextAlign};
-use imagine_platform::{format_bytes, MemorySnapshot};
+use imagine_gpu::{Color, DrawList, FontWeight, Quad, TextAlign, TextSpan};
+use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
@@ -13,12 +13,12 @@ use crate::{omnibox, pages};
 
 pub const TAB_BAR_H: f32 = 38.0;
 pub const TOOLBAR_H: f32 = 44.0;
+pub const BOOKMARKS_BAR_H: f32 = 32.0;
 pub const SIDEBAR_W: f32 = 240.0;
 pub const MAC_TRAFFIC_LIGHTS_W: f32 = 78.0;
 const WIN_BTN_H: f32 = 38.0;
 const WIN_BTN_V: f32 = 38.0;
 const PROGRESS_H: f32 = 2.5;
-const RAM_W: f32 = 76.0;
 const DOTS_W: f32 = 30.0;
 const READER_W: f32 = 72.0;
 const ZOOM_W: f32 = 54.0;
@@ -99,7 +99,6 @@ pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
 /// Variante réservant aussi la largeur du badge de zoom (affiché quand le zoom ≠ 100 %).
 fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool) -> Rect {
     let right = toolbar_menu_rect(width).x
-        - if width >= 720.0 { RAM_W + 8.0 } else { 0.0 }
         - if show_zoom && width >= 560.0 { ZOOM_W + 8.0 } else { 0.0 }
         - if show_reader && width >= 560.0 { READER_W + 8.0 } else { 0.0 };
     let end = (right - 8.0).max(0.0);
@@ -158,6 +157,15 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     };
 
     // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
+    let active_tab = input.browser.active_tab_meta();
+    let active_is_newtab = active_tab.is_some_and(|t| {
+        t.engine == EngineKind::Native && InternalPage::from_url(&t.url) == Some(InternalPage::NewTab)
+    });
+    if active_is_newtab && cr.height >= BOOKMARKS_BAR_H + 40.0 {
+        draw_bookmarks_bar(&mut p, input.data.bookmarks, r(cr.x, cr.y, cr.width, BOOKMARKS_BAR_H), vertical);
+        cr.y += BOOKMARKS_BAR_H;
+        cr.height = (cr.height - BOOKMARKS_BAR_H).max(0.0);
+    }
     if input.ui.find_open {
         draw_find_bar(&mut p, input, r(cr.x, cr.y, cr.width, FIND_BAR_H));
         cr.y += FIND_BAR_H;
@@ -167,6 +175,15 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         draw_pending_password(&mut p, pending, r(cr.x, cr.y, cr.width, PASSWORD_BAR_H));
         cr.y += PASSWORD_BAR_H;
         cr.height = (cr.height - PASSWORD_BAR_H).max(0.0);
+    }
+    let mut toast_area = r(0.0, h - 64.0, w, 32.0);
+    // Une WebView native recouvre la couche GPU. Place le message dans la chrome.
+    let toast_dock_h = if cr.width < 450.0 { 54.0 } else { 38.0 };
+    if input.ui.dock_toast && input.ui.toast.is_some() && cr.height >= toast_dock_h
+        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView)
+    {
+        cr.height -= toast_dock_h;
+        toast_area = r(cr.x, cr.y + cr.height + 3.0, cr.width, toast_dock_h - 6.0);
     }
     out.content_rect = cr;
     if cr.width > 0.0 && cr.height > 0.0 {
@@ -202,7 +219,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         }
     }
     if let Some(msg) = &input.ui.toast {
-        draw_toast(&mut p, msg, w, h);
+        draw_toast(&mut p, msg, toast_area);
     }
     out.main_list = p.list;
     out.hit_boxes = p.hits;
@@ -212,6 +229,94 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
 enum Anchor {
     Horizontal(Rect),
     Vertical,
+}
+
+fn bookmark_label(bookmark: &Bookmark) -> &str {
+    if bookmark.title.is_empty() { &bookmark.url } else { &bookmark.title }
+}
+
+fn bookmark_chip_width(bookmark: &Bookmark, max_width: f32) -> f32 {
+    (approx_text_width(bookmark_label(bookmark), 12.0) + 32.0).clamp(40.0, max_width)
+}
+
+fn bookmark_bar_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
+    let pal = p.pal;
+    let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.surface_alt };
+    p.bordered(rc, fill, rc.height / 2.0, pal.border);
+    p.centered(rc, label, 11.5, pal.text_secondary, FontWeight::Medium);
+    p.hit(rc, action);
+}
+
+fn draw_bookmarks_bar(p: &mut Painter, bookmarks: &[Bookmark], bar: Rect, vertical: bool) {
+    const GAP: f32 = 4.0;
+    let pal = p.pal;
+    p.quad(bar, if vertical { pal.surface } else { pal.toolbar_bg }, 0.0);
+    p.separator_h(bar.x, bar.y + bar.height - 1.0, bar.width);
+
+    let y = bar.y + 4.0;
+    let mut x = bar.x + 8.0;
+    let mut right = bar.x + bar.width - 8.0;
+    let open_bookmarks = UiAction::OpenInternalPage(InternalPage::Bookmarks);
+    if bar.width >= 260.0 {
+        right -= 76.0;
+        bookmark_bar_button(p, r(right, y, 76.0, 24.0), "★ Favoris", open_bookmarks.clone());
+        right -= 8.0;
+    }
+
+    if bookmarks.is_empty() {
+        let label = "Ajoutez des sites avec ☆ ou importez vos favoris";
+        let show_import = right - x >= 136.0;
+        let text_w = (right - x - if show_import { 74.0 } else { 0.0 }).min(approx_text_width(label, 12.0));
+        if text_w >= 7.0 {
+            p.label(r(x, y, text_w, 24.0), &truncate(label, (text_w / 6.72).round() as usize), 12.0, pal.text_muted);
+        }
+        if show_import {
+            let button = r(x + text_w + 8.0, y, 66.0, 24.0);
+            bookmark_bar_button(p, button, "Importer", UiAction::OpenInternalPage(InternalPage::Import));
+        }
+        return;
+    }
+
+    // Vérifie d'abord si tous les favoris tiennent, puis réserve la place du compteur si nécessaire.
+    let max_chip_w = (right - x).min(188.0);
+    let mut primary_right = right;
+    let overflow_w = approx_text_width(&format!("+{}", bookmarks.len()), 11.5) + 16.0;
+    let all_fit = max_chip_w >= 40.0 && bookmarks.iter()
+        .scan(x - GAP, |end, bookmark| {
+            *end += GAP + bookmark_chip_width(bookmark, max_chip_w);
+            Some(*end)
+        })
+        .all(|end| end <= right);
+    if !all_fit {
+        primary_right -= overflow_w + GAP;
+    }
+
+    let max_chip_w = (primary_right - x).min(max_chip_w);
+    let mut shown = 0;
+    if max_chip_w >= 40.0 {
+        for bookmark in bookmarks {
+            let width = bookmark_chip_width(bookmark, max_chip_w);
+            if x + width > primary_right {
+                break;
+            }
+            let chip = r(x, y, width, 24.0);
+            let action = UiAction::OpenUrl(bookmark.url.clone());
+            if p.is_hovered(&action) {
+                p.bordered(chip, pal.surface_hover, 8.0, pal.border);
+            }
+            p.monogram(r(x + 6.0, y + 4.0, 16.0, 16.0), &extract_monogram(&bookmark.url, &bookmark.title), 10.0);
+            let text_w = width - 32.0;
+            let label = truncate(bookmark_label(bookmark), (text_w / 6.72).round() as usize);
+            p.label(r(x + 26.0, y, text_w, 24.0), &label, 12.0, pal.text_secondary);
+            p.hit(chip, action);
+            x += width + GAP;
+            shown += 1;
+        }
+    }
+    if shown < bookmarks.len() && x + overflow_w <= right {
+        let label = format!("+{}", bookmarks.len() - shown);
+        bookmark_bar_button(p, r(x, y, overflow_w, 24.0), &label, open_bookmarks);
+    }
 }
 
 /// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
@@ -326,17 +431,28 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
     p.hit(ok, UiAction::SavePendingPassword);
 }
 
-fn draw_toast(p: &mut Painter, msg: &str, w: f32, h: f32) {
+fn draw_toast(p: &mut Painter, msg: &str, area: Rect) {
+    if area.width < 32.0 {
+        return;
+    }
     let pal = p.pal;
-    let tw = (approx_text_width(msg, 12.5) + 40.0).clamp(120.0, (w - 40.0).max(120.0));
-    let rc = r((w - tw) / 2.0, h - 64.0, tw, 32.0);
+    let tw = (approx_text_width(msg, 12.5) + 40.0).max(120.0).min(area.width - 12.0);
+    let rc = r(area.x + (area.width - tw) / 2.0, area.y, tw, area.height);
     let mut t = Painter::new(Color::TRANSPARENT, pal, None);
     t.push_quad(
         Quad::rounded(rc.x, rc.y, rc.width, rc.height, pal.overlay_bg, 14.0)
             .with_border(pal.border_strong, 1.0)
             .with_shadow(pal.shadow, 18.0, 6.0),
     );
-    t.centered(rc, &truncate(msg, ((tw - 24.0) / 7.0) as usize), 12.5, pal.text_primary, FontWeight::Medium);
+    if rc.height > 32.0 {
+        let text = TextSpan::new(rc.x + 10.0, rc.y + 7.0, rc.width - 20.0, rc.height - 14.0, msg, 12.5, pal.text_primary)
+            .with_weight(FontWeight::Medium)
+            .with_align(TextAlign::Center)
+            .multiline();
+        t.list.push_text(text);
+    } else {
+        t.centered(rc, &truncate(msg, ((tw - 24.0) / 7.0) as usize), 12.5, pal.text_primary, FontWeight::Medium);
+    }
     p.append_as_overlay(t);
 }
 
@@ -647,15 +763,6 @@ fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f
     }
 }
 
-fn ram_badge(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
-    let pal = p.pal;
-    let action = UiAction::OpenInternalPage(InternalPage::Memory);
-    let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.badge_bg };
-    p.bordered(rc, fill, rc.height / 2.0, pal.border);
-    p.centered(rc, &format_bytes(input.memory.total_bytes), 11.0, pal.text_secondary, FontWeight::Medium);
-    p.hit(rc, action);
-}
-
 fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     if bar.width <= 0.0 {
         return;
@@ -734,7 +841,6 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     }
 
     let tab = input.browser.active_tab_meta();
-    let show_ram = w >= 720.0;
     let show_reader = shows_reader(tab) && w >= 560.0;
     let zoomed = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01 && w >= 560.0);
     let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some());
@@ -744,11 +850,6 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let dots = toolbar_menu_rect(w);
     p.icon_button(dots, "•••", pal.text_secondary, UiAction::ToggleMenu);
     let mut left_edge = dots.x;
-    if show_ram {
-        let ram = r(left_edge - 8.0 - RAM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, RAM_W, 24.0);
-        ram_badge(p, input, ram);
-        left_edge = ram.x;
-    }
     if let Some(t) = zoomed {
         let rc = r(left_edge - 8.0 - ZOOM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, ZOOM_W, 24.0);
         let action = UiAction::ResetZoom;
@@ -824,7 +925,6 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
     p.separator_h(0.0, bottom, SIDEBAR_W);
     let by = bottom + 6.0;
     p.icon_button(r(10.0, by, 34.0, 32.0), "•••", pal.text_secondary, UiAction::ToggleMenu);
-    ram_badge(p, input, r((SIDEBAR_W - 80.0) / 2.0, by + 5.0, 80.0, 22.0));
     let tg = r(SIDEBAR_W - 10.0 - 34.0, by, 34.0, 32.0);
     if p.is_hovered(&UiAction::ToggleLayout) {
         p.quad(tg, pal.surface_hover, 7.0);

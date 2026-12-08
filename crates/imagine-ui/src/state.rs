@@ -1,6 +1,6 @@
 //! État d'interface (Omnibox, menu, formulaire de raccourci) et actions de clic.
 
-use imagine_core::{InternalPage, TabId};
+use imagine_core::{InternalPage, LayoutMode, TabId, ThemeMode};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -44,8 +44,10 @@ pub enum UiAction {
     FocusAddShortcutUrl,
     RemoveShortcut(String),
     ToggleLayout,
+    SetLayout(LayoutMode),
     ToggleMenu,
     CycleTheme,
+    SetTheme(ThemeMode),
     OpenInternalPage(InternalPage),
     ToggleReaderMode,
     HibernateTab(TabId),
@@ -94,6 +96,7 @@ pub enum UiAction {
     CloseContextMenu,
     /// Importe le profil du navigateur détecté à l'index donné.
     ImportBrowserProfile(usize),
+    OpenGooglePasswordManager,
     ImportPasswordsCsv,
     ImportCookiesFile,
     ToggleOsKeychainSync,
@@ -173,6 +176,8 @@ pub struct UiState {
     pub add_password_field: u8,
     pub pending_password: Option<PendingPassword>,
     pub toast: Option<String>,
+    /// Réserve de l'espace pour afficher le toast au-dessus de la WebView native.
+    pub dock_toast: bool,
     pub context_menu: Option<ContextMenuState>,
 }
 
