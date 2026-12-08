@@ -1,0 +1,468 @@
+//! Moteur WebView hybride (Option C) basé sur `wry` en mode `build_as_child`.
+
+pub mod adblock;
+pub mod ipc;
+
+use std::path::{Path, PathBuf};
+
+use crossbeam_channel::Sender;
+use imagine_core::{EngineKind, TabId};
+use imagine_engine::{
+    Composition, EngineError, EngineEvent, EngineResult, NavRequest, ReaderDocument, Rect,
+    TabRenderer, ThrottleOutcome,
+};
+use wry::dpi::{LogicalPosition, LogicalSize};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
+
+pub use adblock::{build_init_script, is_blocked_tracker_url, is_subframe_or_noise_url};
+pub use ipc::{parse_ipc_message, IpcMessage};
+
+/// UA Safari moderne (macOS) pour la compatibilité OAuth Google/YouTube/Twitter.
+#[cfg(target_os = "macos")]
+const MACOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
+
+fn to_wry_rect(b: Rect) -> wry::Rect {
+    wry::Rect {
+        position: LogicalPosition::new(f64::from(b.x), f64::from(b.y)).into(),
+        size: LogicalSize::new(f64::from(b.width.max(1.0)), f64::from(b.height.max(1.0))).into(),
+    }
+}
+
+fn other<E: std::fmt::Display>(e: E) -> EngineError {
+    EngineError::Other(e.to_string())
+}
+
+/// Contexte partagé : un seul profil (cookies/sessions) et un seul environnement WebView2.
+pub struct WebViewHub {
+    context: WebContext,
+    downloads_dir: PathBuf,
+}
+
+/// Nettoie un nom de fichier proposé : basename uniquement, sans caractères dangereux.
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .replace("..", "_")
+        .chars()
+        .map(|c| if c.is_control() || c == ':' { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').trim();
+    if cleaned.is_empty() {
+        "download".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Chemin de destination sûr et unique dans `dir` (`nom (1).ext`, `nom (2).ext`…).
+pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
+    let name = sanitize_filename(filename);
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let p = Path::new(&name);
+    let stem = p
+        .file_stem()
+        .map_or_else(|| name.clone(), |s| s.to_string_lossy().into_owned());
+    let ext = p.extension().map(|e| e.to_string_lossy().into_owned());
+    let mut n: u32 = 1;
+    loop {
+        let candidate = match &ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+/// Script d'auto-remplissage (chaînes échappées en JSON : aucune injection possible).
+pub fn build_autofill_script(username: &str, password: &str) -> String {
+    let u = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
+    let p = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{var U={u},P={p};\
+var S=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;\
+var vis=function(e){{return e.getClientRects().length>0}};\
+var set=function(e,v){{e.focus();S.call(e,v);e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}))}};\
+var pw=Array.prototype.filter.call(document.querySelectorAll('input[type=password]'),vis)[0];\
+if(!pw)return;\
+var f=pw.form||document,us=Array.prototype.filter.call(f.querySelectorAll('input'),function(e){{var t=(e.type||'text').toLowerCase();return vis(e)&&(t==='text'||t==='email'||t==='tel')}}),un=null;\
+for(var i=0;i<us.length;i++){{if(us[i].compareDocumentPosition(pw)&4)un=us[i]}}\
+if(un&&U)set(un,U);set(pw,P)}})();"
+    )
+}
+
+impl WebViewHub {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            context: WebContext::new(Some(data_dir)),
+            downloads_dir: std::env::temp_dir(),
+        }
+    }
+
+    /// Définit le dossier de destination des téléchargements.
+    #[must_use]
+    pub fn with_downloads_dir(mut self, dir: PathBuf) -> Self {
+        self.downloads_dir = dir;
+        self
+    }
+
+    pub fn create_tab(
+        &mut self,
+        tab: TabId,
+        window: &winit::window::Window,
+        initial_url: &str,
+        bounds: Rect,
+        adblock_enabled: bool,
+        event_tx: Sender<EngineEvent>,
+    ) -> EngineResult<WebViewTabRenderer> {
+        let url = normalize_url(initial_url)?;
+
+        let tx_ipc = event_tx.clone();
+        let tx_title = event_tx.clone();
+        let tx_load = event_tx.clone();
+        let tx_nav = event_tx.clone();
+        let tx_new = event_tx.clone();
+        let tx_dl_start = event_tx.clone();
+        let tx_dl_done = event_tx;
+        let downloads_dir = self.downloads_dir.clone();
+
+        let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_url(&url)
+            .with_bounds(to_wry_rect(bounds))
+            .with_autoplay(false)
+            .with_devtools(cfg!(debug_assertions))
+            .with_initialization_script(build_init_script(adblock_enabled))
+            .with_ipc_handler(move |req| {
+                if let Some(msg) = parse_ipc_message(req.body()) {
+                    let _ = tx_ipc.send(msg.into_event(tab));
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                if !title.trim().is_empty() && title != "about:blank" {
+                    let _ = tx_title.send(EngineEvent::TitleChanged { tab, title });
+                }
+            })
+            .with_on_page_load_handler(move |ev, url| {
+                let noisy = is_subframe_or_noise_url(&url);
+                match ev {
+                    PageLoadEvent::Started => {
+                        if !noisy {
+                            let _ =
+                                tx_load.send(EngineEvent::LoadStateChanged { tab, loading: true });
+                        }
+                    }
+                    PageLoadEvent::Finished => {
+                        let _ = tx_load.send(EngineEvent::LoadStateChanged {
+                            tab,
+                            loading: false,
+                        });
+                    }
+                }
+                if !noisy {
+                    let _ = tx_load.send(EngineEvent::UrlChanged { tab, url });
+                }
+            })
+            .with_navigation_handler(move |url| {
+                if adblock_enabled && is_blocked_tracker_url(&url) {
+                    return false;
+                }
+                if !is_subframe_or_noise_url(&url) {
+                    let _ = tx_nav.send(EngineEvent::UrlChanged { tab, url });
+                }
+                true
+            })
+            .with_download_started_handler(move |url, path| {
+                let suggested = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let dest = unique_download_path(&downloads_dir, &suggested);
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                *path = dest.clone();
+                let _ = tx_dl_start.send(EngineEvent::DownloadStarted {
+                    tab,
+                    url,
+                    path: dest.to_string_lossy().into_owned(),
+                });
+                true
+            })
+            .with_download_completed_handler(move |url, path, success| {
+                let _ = tx_dl_done.send(EngineEvent::DownloadCompleted {
+                    tab,
+                    url,
+                    path: path
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    success,
+                });
+            })
+            .with_new_window_req_handler(move |url, _features| {
+                let _ = tx_new.send(EngineEvent::NewWindowRequested { tab, url });
+                NewWindowResponse::Deny
+            });
+
+        #[cfg(target_os = "macos")]
+        {
+            builder = builder.with_user_agent(MACOS_UA);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &mut builder;
+        }
+
+        let webview = builder.build_as_child(window).map_err(other)?;
+        Ok(WebViewTabRenderer {
+            webview,
+            bounds,
+            visible: true,
+            throttled: false,
+            loading: true,
+            pending_scroll: None,
+        })
+    }
+}
+
+/// Ajoute `https://` si aucun schéma n'est présent et valide l'URL.
+pub fn normalize_url(input: &str) -> EngineResult<String> {
+    let s = input.trim();
+    if s.is_empty() {
+        return Err(EngineError::InvalidUrl(input.to_string()));
+    }
+    let candidate = if s.contains("://") || s.starts_with("about:") || s.starts_with("data:") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    };
+    url::Url::parse(&candidate)
+        .map(|u| u.to_string())
+        .map_err(|_| EngineError::InvalidUrl(input.to_string()))
+}
+
+/// Script de restauration du scroll (valeur bornée et finie).
+fn scroll_script(y: f64) -> Option<String> {
+    (y.is_finite() && y > 1.0).then(|| format!("window.scrollTo(0, {});", y.round()))
+}
+
+pub struct WebViewTabRenderer {
+    webview: WebView,
+    bounds: Rect,
+    visible: bool,
+    throttled: bool,
+    loading: bool,
+    pending_scroll: Option<f64>,
+}
+
+impl WebViewTabRenderer {
+    pub fn is_throttled(&self) -> bool {
+        self.throttled
+    }
+
+    /// À appeler quand la page a fini de charger : applique le scroll en attente.
+    pub fn on_load_finished(&mut self) -> EngineResult<()> {
+        self.loading = false;
+        if let Some(y) = self.pending_scroll.take() {
+            self.restore_scroll(y)?;
+        }
+        Ok(())
+    }
+
+    fn eval(&self, js: &str) -> EngineResult<()> {
+        self.webview.evaluate_script(js).map_err(other)
+    }
+}
+
+impl TabRenderer for WebViewTabRenderer {
+    fn kind(&self) -> EngineKind {
+        EngineKind::WebView
+    }
+
+    fn composition(&self) -> Composition {
+        Composition::ChildView
+    }
+
+    fn navigate(&mut self, req: NavRequest) -> EngineResult<()> {
+        let url = normalize_url(&req.url)?;
+        self.loading = true;
+        self.webview.load_url(&url).map_err(other)
+    }
+
+    fn go_back(&mut self) -> EngineResult<()> {
+        self.eval("window.history.back();")
+    }
+
+    fn go_forward(&mut self) -> EngineResult<()> {
+        self.eval("window.history.forward();")
+    }
+
+    fn reload(&mut self) -> EngineResult<()> {
+        self.eval("window.location.reload();")
+    }
+
+    fn stop(&mut self) -> EngineResult<()> {
+        self.eval("window.stop();")
+    }
+
+    fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()> {
+        if bounds == self.bounds {
+            return Ok(());
+        }
+        self.webview
+            .set_bounds(to_wry_rect(bounds))
+            .map_err(other)?;
+        self.bounds = bounds;
+        Ok(())
+    }
+
+    fn set_visible(&mut self, visible: bool) -> EngineResult<()> {
+        if visible == self.visible {
+            return Ok(());
+        }
+        self.webview.set_visible(visible).map_err(other)?;
+        self.visible = visible;
+        Ok(())
+    }
+
+    fn throttle(&mut self) -> EngineResult<ThrottleOutcome> {
+        self.set_visible(false)?;
+        self.throttled = true;
+        #[cfg(target_os = "windows")]
+        {
+            Ok(ThrottleOutcome::Suspended)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(ThrottleOutcome::Detached)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            Ok(ThrottleOutcome::LowMemory)
+        }
+    }
+
+    fn resume(&mut self) -> EngineResult<()> {
+        // La visibilité est gérée par `set_visible` selon l'onglet actif.
+        self.throttled = false;
+        Ok(())
+    }
+
+    fn restore_scroll(&mut self, scroll_y: f64) -> EngineResult<()> {
+        let Some(js) = scroll_script(scroll_y) else {
+            return Ok(());
+        };
+        if self.loading {
+            self.pending_scroll = Some(scroll_y);
+            return Ok(());
+        }
+        self.eval(&js)
+    }
+
+    fn reader_document(&self) -> Option<&ReaderDocument> {
+        None
+    }
+
+    fn set_zoom(&mut self, factor: f64) -> EngineResult<()> {
+        let clamped = if factor.is_finite() {
+            factor.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        self.webview.zoom(clamped).map_err(other)
+    }
+
+    fn find_in_page(&mut self, query: &str, forward: bool) -> EngineResult<()> {
+        if query.is_empty() {
+            return self.clear_find_in_page();
+        }
+        let q = serde_json::to_string(query).map_err(other)?;
+        self.eval(&format!(
+            "window.find({q}, false, {}, true, false, true, false);",
+            !forward
+        ))
+    }
+
+    fn clear_find_in_page(&mut self) -> EngineResult<()> {
+        self.eval("try { window.getSelection && window.getSelection().removeAllRanges(); } catch (_) {}")
+    }
+
+    fn autofill_credentials(&mut self, username: &str, password: &str) -> EngineResult<()> {
+        self.eval(&build_autofill_script(username, password))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_urls() {
+        assert_eq!(
+            normalize_url("example.com").unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(
+            normalize_url(" https://a.com/x ").unwrap(),
+            "https://a.com/x"
+        );
+        assert!(normalize_url("").is_err());
+        assert!(normalize_url("http://").is_err());
+    }
+
+    #[test]
+    fn scroll_script_is_safe() {
+        assert_eq!(
+            scroll_script(250.4).as_deref(),
+            Some("window.scrollTo(0, 250);")
+        );
+        assert!(scroll_script(0.5).is_none());
+        assert!(scroll_script(f64::NAN).is_none());
+        assert!(scroll_script(f64::INFINITY).is_none());
+    }
+
+    #[test]
+    fn autofill_script_escapes() {
+        let js = build_autofill_script("a\"b\n</script>", "p\\'\"; alert(1);//");
+        assert!(js.contains(r#"var U="a\"b\n</script>""#));
+        assert!(js.contains(r#"P="p\\'\"; alert(1);//""#));
+        assert!(js.contains("getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')"));
+        assert!(js.contains("'input'") && js.contains("'change'"));
+        assert!(!js.contains("a\"b\n<"));
+    }
+
+    #[test]
+    fn download_path_sanitized_and_numbered() {
+        let dir = std::env::temp_dir().join(format!("imagine-dl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = unique_download_path(&dir, "../../etc/passwd");
+        assert_eq!(p, dir.join("passwd"));
+        assert_eq!(unique_download_path(&dir, ""), dir.join("download"));
+        assert_eq!(unique_download_path(&dir, "..\\..\\x.txt"), dir.join("x.txt"));
+        std::fs::write(dir.join("a.txt"), b"1").unwrap();
+        assert_eq!(unique_download_path(&dir, "a.txt"), dir.join("a (1).txt"));
+        std::fs::write(dir.join("a (1).txt"), b"1").unwrap();
+        assert_eq!(unique_download_path(&dir, "a.txt"), dir.join("a (2).txt"));
+        std::fs::write(dir.join("noext"), b"1").unwrap();
+        assert_eq!(unique_download_path(&dir, "noext"), dir.join("noext (1)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wry_rect_clamps_size() {
+        let r = to_wry_rect(Rect {
+            x: 1.0,
+            y: 2.0,
+            width: 0.0,
+            height: -5.0,
+        });
+        let s: LogicalSize<f64> = r.size.to_logical(1.0);
+        assert_eq!((s.width, s.height), (1.0, 1.0));
+    }
+}

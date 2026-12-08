@@ -1,0 +1,530 @@
+use serde::{Deserialize, Serialize};
+
+use crate::input::{classify_input, extract_monogram, InputIntent};
+use crate::memory::MemoryPolicy;
+use crate::types::{
+    default_shortcuts, EngineKind, InternalPage, LayoutMode, Lifecycle, Shortcut, TabId, TabMeta, TabProtection,
+    ThemeMode,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub layout: LayoutMode,
+    pub theme: ThemeMode,
+    #[serde(default)]
+    pub memory_policy: MemoryPolicy,
+    pub google_suggestions_enabled: bool,
+    pub adblock_enabled: bool,
+    pub search_engine_name: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            layout: LayoutMode::Horizontal,
+            theme: ThemeMode::System,
+            memory_policy: MemoryPolicy::default(),
+            google_suggestions_enabled: true,
+            adblock_enabled: true,
+            search_engine_name: "Google".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserState {
+    pub tabs: Vec<TabMeta>,
+    pub active_tab: Option<TabId>,
+    pub shortcuts: Vec<Shortcut>,
+    pub settings: AppSettings,
+    pub next_tab_id: u64,
+    /// Onglets fermés récemment `(url, title)`, le plus récent en dernier (max 20).
+    pub closed_tabs: Vec<(String, String)>,
+}
+
+impl BrowserState {
+    /// État initial : réglages et raccourcis par défaut, un onglet « Nouvel onglet » actif.
+    pub fn new_with_defaults(now_ms: u64) -> Self {
+        let mut s = Self {
+            tabs: Vec::new(),
+            active_tab: None,
+            shortcuts: default_shortcuts(),
+            settings: AppSettings::default(),
+            next_tab_id: 1,
+            closed_tabs: Vec::new(),
+        };
+        s.open_new_tab(now_ms);
+        s
+    }
+
+    fn alloc_id(&mut self) -> TabId {
+        let id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        id
+    }
+
+    fn tab_mut(&mut self, id: TabId) -> Option<&mut TabMeta> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&TabMeta> {
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    /// Ouvre et active un onglet « Nouvel onglet » (page interne, moteur Native).
+    pub fn open_new_tab(&mut self, now_ms: u64) -> TabId {
+        self.insert_tab(InputIntent::Internal(InternalPage::NewTab), now_ms)
+    }
+
+    /// Ouvre et active un onglet à partir d'une saisie (URL, recherche ou page interne).
+    pub fn open_url_in_new_tab(&mut self, raw: &str, now_ms: u64) -> TabId {
+        self.insert_tab(classify_input(raw), now_ms)
+    }
+
+    fn insert_tab(&mut self, intent: InputIntent, now_ms: u64) -> TabId {
+        let id = self.alloc_id();
+        let (url, engine, title) = match intent {
+            InputIntent::Internal(p) => (p.url().to_string(), EngineKind::Native, internal_title(p).to_string()),
+            InputIntent::DirectUrl(u) => (u, EngineKind::WebView, String::new()),
+            InputIntent::Search { url, query } => (url, EngineKind::WebView, query),
+        };
+        let monogram = extract_monogram(&url, &title);
+        self.tabs.push(TabMeta {
+            id,
+            title,
+            is_loading: engine != EngineKind::Native,
+            url,
+            engine,
+            lifecycle: Lifecycle::Live,
+            protection: TabProtection::default(),
+            scroll_y: 0.0,
+            can_go_back: false,
+            can_go_forward: false,
+            last_active_ms: now_ms,
+            created_at_ms: now_ms,
+            approx_ram_bytes: 0,
+            monogram,
+            snapshot_path: None,
+            zoom_factor: 1.0,
+        });
+        self.active_tab = Some(id);
+        id
+    }
+
+    /// Ferme un onglet. L'actif est remplacé par son voisin ; fermer le dernier ouvre un nouvel onglet.
+    pub fn close_tab(&mut self, id: TabId, now_ms: u64) -> bool {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let closed = self.tabs.remove(pos);
+        if InternalPage::from_url(&closed.url) != Some(InternalPage::NewTab) && !closed.url.is_empty() {
+            self.closed_tabs.push((closed.url, closed.title));
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+            self.open_new_tab(now_ms);
+        } else if self.active_tab == Some(id) {
+            let next = self.tabs[pos.min(self.tabs.len() - 1)].id;
+            self.activate_tab(next, now_ms);
+        }
+        true
+    }
+
+    /// Rouvre le dernier onglet fermé et restaure son titre.
+    pub fn reopen_closed_tab(&mut self, now_ms: u64) -> Option<TabId> {
+        let (url, title) = self.closed_tabs.pop()?;
+        let id = self.open_url_in_new_tab(&url, now_ms);
+        if !title.is_empty() {
+            if let Some(t) = self.tab_mut(id) {
+                t.title = title;
+            }
+        }
+        Some(id)
+    }
+
+    fn activate_offset(&mut self, delta: isize, now_ms: u64) -> Option<TabId> {
+        let n = self.tabs.len() as isize;
+        let cur = self.active_tab.and_then(|a| self.tabs.iter().position(|t| t.id == a)).unwrap_or(0) as isize;
+        let id = self.tabs.get((cur + delta).rem_euclid(n.max(1)) as usize)?.id;
+        self.activate_tab(id, now_ms).then_some(id)
+    }
+
+    /// Active l'onglet suivant (boucle au début).
+    pub fn activate_next_tab(&mut self, now_ms: u64) -> Option<TabId> {
+        self.activate_offset(1, now_ms)
+    }
+
+    /// Active l'onglet précédent (boucle à la fin).
+    pub fn activate_prev_tab(&mut self, now_ms: u64) -> Option<TabId> {
+        self.activate_offset(-1, now_ms)
+    }
+
+    /// Active le dernier onglet.
+    pub fn activate_last_tab(&mut self, now_ms: u64) -> Option<TabId> {
+        let id = self.tabs.last()?.id;
+        self.activate_tab(id, now_ms).then_some(id)
+    }
+
+    /// Active un onglet ; un onglet WebView hibernée/throttled repasse `Live`.
+    pub fn activate_tab(&mut self, id: TabId, now_ms: u64) -> bool {
+        let Some(t) = self.tab_mut(id) else {
+            return false;
+        };
+        t.last_active_ms = now_ms;
+        if matches!(t.lifecycle, Lifecycle::Throttled | Lifecycle::Hibernated | Lifecycle::Lazy) {
+            t.lifecycle = Lifecycle::Live;
+        }
+        self.active_tab = Some(id);
+        true
+    }
+
+    /// Navigue l'onglet actif selon la saisie ; renvoie l'intention résolue.
+    pub fn navigate_active(&mut self, raw: &str, now_ms: u64) -> Option<InputIntent> {
+        let id = self.active_tab?;
+        let intent = classify_input(raw);
+        let (url, engine, title) = match &intent {
+            InputIntent::Internal(p) => (p.url().to_string(), EngineKind::Native, internal_title(*p).to_string()),
+            InputIntent::DirectUrl(u) => (u.clone(), EngineKind::WebView, String::new()),
+            InputIntent::Search { url, query } => (url.clone(), EngineKind::WebView, query.clone()),
+        };
+        let monogram = extract_monogram(&url, &title);
+        let t = self.tab_mut(id)?;
+        // On garde Reader si l'onglet l'utilisait déjà et que la cible est externe.
+        t.engine = if engine == EngineKind::WebView && t.engine == EngineKind::Reader { EngineKind::Reader } else { engine };
+        t.is_loading = t.engine != EngineKind::Native;
+        t.url = url;
+        t.title = title;
+        t.monogram = monogram;
+        t.scroll_y = 0.0;
+        t.lifecycle = Lifecycle::Live;
+        t.last_active_ms = now_ms;
+        t.snapshot_path = None;
+        Some(intent)
+    }
+
+    /// Fixe le zoom de l'onglet actif (borné à 0.5..=2.5, arrondi au centième) ; renvoie la valeur appliquée.
+    pub fn set_active_zoom(&mut self, factor: f64) -> Option<f64> {
+        let id = self.active_tab?;
+        let z = if factor.is_finite() { (factor.clamp(0.5, 2.5) * 100.0).round() / 100.0 } else { 1.0 };
+        self.tab_mut(id)?.zoom_factor = z;
+        Some(z)
+    }
+
+    /// Ajuste le zoom de l'onglet actif de `delta`.
+    pub fn adjust_active_zoom(&mut self, delta: f64) -> Option<f64> {
+        let cur = self.active_tab_meta()?.zoom_factor;
+        self.set_active_zoom(cur + delta)
+    }
+
+    pub fn active_tab_meta(&self) -> Option<&TabMeta> {
+        self.active_tab.and_then(|id| self.tab(id))
+    }
+
+    pub fn toggle_layout(&mut self) -> LayoutMode {
+        self.settings.layout = match self.settings.layout {
+            LayoutMode::Horizontal => LayoutMode::Vertical,
+            LayoutMode::Vertical => LayoutMode::Horizontal,
+        };
+        self.settings.layout
+    }
+
+    pub fn cycle_theme(&mut self) -> ThemeMode {
+        self.settings.theme = match self.settings.theme {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        };
+        self.settings.theme
+    }
+
+    /// Ajoute un raccourci (URL normalisée via `classify_input`) ; renvoie `None` si la saisie n'est pas une URL.
+    pub fn add_shortcut(&mut self, title: &str, raw_url: &str) -> Option<String> {
+        let InputIntent::DirectUrl(url) = classify_input(raw_url) else {
+            return None;
+        };
+        if self.shortcuts.iter().any(|s| s.url == url) {
+            return None;
+        }
+        let id = format!("custom-{}", self.next_tab_id_hint());
+        let title = if title.trim().is_empty() { url.clone() } else { title.trim().to_string() };
+        let monogram = extract_monogram(&url, &title);
+        self.shortcuts.push(Shortcut { id: id.clone(), title, url, monogram });
+        Some(id)
+    }
+
+    fn next_tab_id_hint(&self) -> usize {
+        let mut n = self.shortcuts.len() + 1;
+        while self.shortcuts.iter().any(|s| s.id == format!("custom-{n}")) {
+            n += 1;
+        }
+        n
+    }
+
+    pub fn remove_shortcut(&mut self, id: &str) -> bool {
+        let before = self.shortcuts.len();
+        self.shortcuts.retain(|s| s.id != id);
+        self.shortcuts.len() != before
+    }
+
+    /// Bascule l'épinglage ; renvoie le nouvel état.
+    pub fn toggle_pin(&mut self, id: TabId) -> Option<bool> {
+        let t = self.tab_mut(id)?;
+        t.protection.pinned = !t.protection.pinned;
+        Some(t.protection.pinned)
+    }
+
+    /// Change le moteur de l'onglet actif (WebView ↔ Reader). Native est réservé aux pages internes.
+    pub fn switch_active_engine(&mut self, engine: EngineKind) -> bool {
+        let Some(id) = self.active_tab else {
+            return false;
+        };
+        let Some(t) = self.tab_mut(id) else {
+            return false;
+        };
+        let internal = InternalPage::from_url(&t.url).is_some();
+        if (engine == EngineKind::Native) != internal {
+            return false;
+        }
+        t.engine = engine;
+        t.is_loading = engine != EngineKind::Native;
+        t.lifecycle = Lifecycle::Live;
+        true
+    }
+
+    pub fn mark_tab_throttled(&mut self, id: TabId) -> bool {
+        self.set_lifecycle(id, Lifecycle::Throttled)
+    }
+
+    pub fn mark_tab_hibernated(&mut self, id: TabId) -> bool {
+        // L'onglet actif et les onglets Native ne s'hibernent jamais.
+        if self.active_tab == Some(id) {
+            return false;
+        }
+        match self.tab_mut(id) {
+            Some(t) if t.engine != EngineKind::Native => {
+                t.lifecycle = Lifecycle::Hibernated;
+                t.approx_ram_bytes = 0;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn mark_tab_live(&mut self, id: TabId) -> bool {
+        self.set_lifecycle(id, Lifecycle::Live)
+    }
+
+    fn set_lifecycle(&mut self, id: TabId, l: Lifecycle) -> bool {
+        match self.tab_mut(id) {
+            Some(t) => {
+                t.lifecycle = l;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn internal_title(p: InternalPage) -> &'static str {
+    match p {
+        InternalPage::NewTab => "Nouvel onglet",
+        InternalPage::Memory => "Mémoire",
+        InternalPage::Settings => "Réglages",
+        InternalPage::History => "Historique",
+        InternalPage::Bookmarks => "Favoris",
+        InternalPage::Passwords => "Mots de passe",
+        InternalPage::Downloads => "Téléchargements",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_clamps_and_rounds() {
+        let mut b = BrowserState::new_with_defaults(0);
+        assert_eq!(b.active_tab_meta().unwrap().zoom_factor, 1.0);
+        assert_eq!(b.set_active_zoom(1.234), Some(1.23));
+        assert_eq!(b.set_active_zoom(9.0), Some(2.5));
+        assert_eq!(b.set_active_zoom(0.1), Some(0.5));
+        assert_eq!(b.set_active_zoom(1.0), Some(1.0));
+        assert_eq!(b.adjust_active_zoom(0.1), Some(1.1));
+        assert_eq!(b.adjust_active_zoom(-5.0), Some(0.5));
+        b.active_tab = None;
+        assert_eq!(b.set_active_zoom(1.5), None);
+        assert_eq!(b.adjust_active_zoom(0.1), None);
+    }
+
+    #[test]
+    fn defaults() {
+        let s = BrowserState::new_with_defaults(10);
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.active_tab, Some(TabId(1)));
+        assert_eq!(s.shortcuts.len(), 4);
+        assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
+        assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
+        assert_eq!(s.settings.search_engine_name, "Google");
+    }
+
+    #[test]
+    fn open_url_creates_webview_tab() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("github.com", 5);
+        let t = s.tab(id).unwrap();
+        assert_eq!((t.url.as_str(), t.engine, t.monogram.as_str()), ("https://github.com", EngineKind::WebView, "G"));
+        assert_eq!(s.active_tab, Some(id));
+        assert_eq!(s.tabs.len(), 2);
+    }
+
+    #[test]
+    fn close_active_activates_neighbor() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("a.com", 1);
+        let b = s.open_url_in_new_tab("b.com", 2);
+        assert!(s.close_tab(b, 3));
+        assert_eq!(s.active_tab, Some(a));
+        assert!(!s.close_tab(b, 3));
+    }
+
+    #[test]
+    fn close_last_tab_opens_newtab() {
+        let mut s = BrowserState::new_with_defaults(0);
+        assert!(s.close_tab(TabId(1), 9));
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
+        assert_eq!(s.active_tab, Some(TabId(2)));
+    }
+
+    #[test]
+    fn activate_wakes_hibernated() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("a.com", 1);
+        s.open_url_in_new_tab("b.com", 2);
+        assert!(s.mark_tab_hibernated(a));
+        assert_eq!(s.tab(a).unwrap().lifecycle, Lifecycle::Hibernated);
+        assert!(s.activate_tab(a, 100));
+        let t = s.tab(a).unwrap();
+        assert_eq!((t.lifecycle, t.last_active_ms), (Lifecycle::Live, 100));
+        assert!(!s.activate_tab(TabId(99), 0));
+    }
+
+    #[test]
+    fn cannot_hibernate_active_or_native() {
+        let mut s = BrowserState::new_with_defaults(0);
+        assert!(!s.mark_tab_hibernated(TabId(1)));
+        let a = s.open_url_in_new_tab("a.com", 1);
+        assert!(!s.mark_tab_hibernated(a));
+    }
+
+    #[test]
+    fn navigate_active_updates_tab() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let intent = s.navigate_active("rust lang", 7).unwrap();
+        assert!(matches!(intent, InputIntent::Search { .. }));
+        let t = s.active_tab_meta().unwrap();
+        assert_eq!(t.engine, EngineKind::WebView);
+        assert!(t.url.starts_with("https://www.google.com/search?q=rust+lang"));
+        assert!(t.is_loading);
+        s.navigate_active("imagine://settings", 8);
+        assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
+    }
+
+    #[test]
+    fn layout_and_theme_cycle() {
+        let mut s = BrowserState::new_with_defaults(0);
+        assert_eq!(s.toggle_layout(), LayoutMode::Vertical);
+        assert_eq!(s.toggle_layout(), LayoutMode::Horizontal);
+        assert_eq!(s.cycle_theme(), ThemeMode::Light);
+        assert_eq!(s.cycle_theme(), ThemeMode::Dark);
+        assert_eq!(s.cycle_theme(), ThemeMode::System);
+    }
+
+    #[test]
+    fn shortcuts_add_remove() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.add_shortcut("Rust", "rust-lang.org").unwrap();
+        assert_eq!(s.shortcuts.len(), 5);
+        assert_eq!(s.shortcuts[4].url, "https://rust-lang.org");
+        assert!(s.add_shortcut("Dup", "https://rust-lang.org").is_none());
+        assert!(s.add_shortcut("x", "pas une url").is_none());
+        assert!(s.remove_shortcut(&id));
+        assert!(!s.remove_shortcut(&id));
+        assert_eq!(s.shortcuts.len(), 4);
+    }
+
+    #[test]
+    fn pin_toggle() {
+        let mut s = BrowserState::new_with_defaults(0);
+        assert_eq!(s.toggle_pin(TabId(1)), Some(true));
+        assert!(s.tab(TabId(1)).unwrap().protection.is_protected());
+        assert_eq!(s.toggle_pin(TabId(1)), Some(false));
+        assert_eq!(s.toggle_pin(TabId(42)), None);
+    }
+
+    #[test]
+    fn switch_engine_rules() {
+        let mut s = BrowserState::new_with_defaults(0);
+        assert!(!s.switch_active_engine(EngineKind::Reader)); // page interne
+        s.open_url_in_new_tab("a.com", 1);
+        assert!(s.switch_active_engine(EngineKind::Reader));
+        assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Reader);
+        assert!(!s.switch_active_engine(EngineKind::Native));
+        s.navigate_active("b.com", 2);
+        assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Reader);
+        assert!(s.switch_active_engine(EngineKind::WebView));
+    }
+
+    #[test]
+    fn lifecycle_marks() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("a.com", 1);
+        assert!(s.mark_tab_throttled(a));
+        assert_eq!(s.tab(a).unwrap().lifecycle, Lifecycle::Throttled);
+        assert!(s.mark_tab_live(a));
+        assert_eq!(s.tab(a).unwrap().lifecycle, Lifecycle::Live);
+        assert!(!s.mark_tab_live(TabId(77)));
+    }
+
+    #[test]
+    fn reopen_closed_tab_restores_url_and_title() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("https://example.com", 1);
+        s.tab_mut(id).unwrap().title = "Ex".into();
+        s.close_tab(id, 2);
+        assert_eq!(s.closed_tabs.len(), 1);
+        let n = s.reopen_closed_tab(3).unwrap();
+        assert_eq!(s.tab(n).unwrap().title, "Ex");
+        assert!(s.tab(n).unwrap().url.contains("example.com"));
+        assert!(s.reopen_closed_tab(4).is_none());
+    }
+
+    #[test]
+    fn newtab_not_stacked_and_stack_capped() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let first = s.active_tab.unwrap();
+        s.close_tab(first, 1);
+        assert!(s.closed_tabs.is_empty());
+        for i in 0..25 {
+            let id = s.open_url_in_new_tab(&format!("https://e{i}.com"), 1);
+            s.close_tab(id, 2);
+        }
+        assert_eq!(s.closed_tabs.len(), 20);
+    }
+
+    #[test]
+    fn next_prev_last_tab_wrap() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.active_tab.unwrap();
+        let b = s.open_url_in_new_tab("https://b.com", 1);
+        let c = s.open_url_in_new_tab("https://c.com", 1);
+        assert_eq!(s.activate_next_tab(2), Some(a));
+        assert_eq!(s.activate_prev_tab(2), Some(c));
+        assert_eq!(s.activate_prev_tab(2), Some(b));
+        assert_eq!(s.activate_last_tab(2), Some(c));
+        assert_eq!(s.active_tab, Some(c));
+    }
+}

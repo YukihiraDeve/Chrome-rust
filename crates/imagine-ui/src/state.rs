@@ -1,0 +1,425 @@
+//! État d'interface (Omnibox, menu, formulaire de raccourci) et actions de clic.
+
+use imagine_core::{InternalPage, TabId};
+use imagine_engine::Rect;
+use imagine_search::Suggestion;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformChrome {
+    MacOs,
+    Windows,
+}
+
+impl PlatformChrome {
+    pub fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::MacOs
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    ActivateTab(TabId),
+    CloseTab(TabId),
+    NewTab,
+    GoBack,
+    GoForward,
+    Reload,
+    OpenOmnibox,
+    CloseOmnibox,
+    SelectSuggestion(usize),
+    OpenUrl(String),
+    OpenAddShortcut,
+    SubmitAddShortcut,
+    CancelAddShortcut,
+    FocusAddShortcutTitle,
+    FocusAddShortcutUrl,
+    RemoveShortcut(String),
+    ToggleLayout,
+    ToggleMenu,
+    CycleTheme,
+    OpenInternalPage(InternalPage),
+    ToggleReaderMode,
+    HibernateTab(TabId),
+    TogglePinTab(TabId),
+    ToggleAdblock,
+    ToggleGoogleSuggestions,
+    AdjustMaxLiveWebviews(i32),
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    StartWindowDrag,
+    /// Consomme un clic sur le fond d'un panneau (ne ferme rien).
+    NoOp,
+    StopLoading,
+    ToggleBookmark,
+    DeleteBookmark(i64),
+    DeleteHistoryEntry(i64),
+    ClearHistory,
+    FocusHistorySearch,
+    SavePendingPassword,
+    DismissPendingPassword,
+    AutofillPassword(i64),
+    ToggleRevealPassword(i64),
+    CopyPassword(i64),
+    DeletePassword(i64),
+    OpenAddPassword,
+    CancelAddPassword,
+    SubmitAddPassword,
+    FocusAddPasswordField(u8),
+    OpenFindInPage,
+    CloseFindInPage,
+    FindNext,
+    FindPrev,
+    ResetZoom,
+}
+
+/// Identifiants détectés lors d'une soumission de formulaire, en attente de confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPassword {
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct HitBox {
+    pub rect: Rect,
+    pub action: UiAction,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UiState {
+    pub omnibox_open: bool,
+    pub omnibox_input: String,
+    /// Index en `char`, toujours `<= omnibox_input.chars().count()`.
+    pub omnibox_cursor: usize,
+    pub omnibox_suggestions: Vec<Suggestion>,
+    pub omnibox_selected: usize,
+    /// Largeur mesurée du texte situé avant le curseur.
+    pub omnibox_cursor_x_px: f32,
+    /// Tout le texte de l'Omnibox est sélectionné (la prochaine frappe le remplace).
+    pub omnibox_all_selected: bool,
+    pub menu_open: bool,
+    pub add_shortcut_open: bool,
+    pub add_shortcut_title: String,
+    pub add_shortcut_url: String,
+    pub add_shortcut_focus_url: bool,
+    pub hovered_action: Option<UiAction>,
+    pub reader_scroll_y: f32,
+    /// Progression de chargement animée, 0.0..=1.0.
+    pub load_progress: f32,
+    pub find_open: bool,
+    pub find_query: String,
+    pub history_search: String,
+    pub history_search_focused: bool,
+    pub page_scroll_y: f32,
+    pub revealed_password: Option<(i64, String)>,
+    pub add_password_open: bool,
+    pub add_password_origin: String,
+    pub add_password_user: String,
+    pub add_password_secret: String,
+    /// Champ actif : 0 = site, 1 = identifiant, 2 = mot de passe.
+    pub add_password_field: u8,
+    pub pending_password: Option<PendingPassword>,
+    pub toast: Option<String>,
+}
+
+fn byte_index(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map_or(s.len(), |(i, _)| i)
+}
+
+/// Début du mot précédant la fin de `chars` (espaces finaux puis mot jusqu'à séparateur).
+fn word_start(chars: &[char]) -> usize {
+    let mut i = chars.len();
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() && chars[i - 1].is_alphanumeric() {
+        i -= 1;
+    }
+    if i == chars.len() || (i > 0 && chars[i..].iter().all(|c| c.is_whitespace())) {
+        // Que des séparateurs : supprime un bloc de séparateurs non-espaces.
+        while i > 0 && !chars[i - 1].is_whitespace() && !chars[i - 1].is_alphanumeric() {
+            i -= 1;
+        }
+    }
+    i
+}
+
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+impl UiState {
+    fn char_count(&self) -> usize {
+        self.omnibox_input.chars().count()
+    }
+
+    fn edited(&mut self) {
+        self.omnibox_selected = 0;
+    }
+
+    pub fn open_omnibox(&mut self, initial: &str) {
+        self.omnibox_open = true;
+        self.menu_open = false;
+        self.omnibox_input = clean(initial);
+        self.omnibox_cursor = self.char_count();
+        self.omnibox_all_selected = !self.omnibox_input.is_empty();
+        self.omnibox_suggestions.clear();
+        self.omnibox_selected = 0;
+        self.omnibox_cursor_x_px = 0.0;
+    }
+
+    pub fn close_omnibox(&mut self) {
+        self.omnibox_open = false;
+        self.omnibox_input.clear();
+        self.omnibox_cursor = 0;
+        self.omnibox_all_selected = false;
+        self.omnibox_suggestions.clear();
+        self.omnibox_selected = 0;
+        self.omnibox_cursor_x_px = 0.0;
+    }
+
+    fn omnibox_drop_selection(&mut self) {
+        if self.omnibox_all_selected {
+            self.omnibox_input.clear();
+            self.omnibox_cursor = 0;
+            self.omnibox_all_selected = false;
+        }
+    }
+
+    pub fn omnibox_select_all(&mut self) {
+        self.omnibox_all_selected = !self.omnibox_input.is_empty();
+        self.omnibox_cursor = self.char_count();
+    }
+
+    /// Coupe la saisie (ou la sélection) ; renvoie le texte retiré.
+    pub fn omnibox_cut(&mut self) -> String {
+        let out = std::mem::take(&mut self.omnibox_input);
+        self.omnibox_cursor = 0;
+        self.omnibox_all_selected = false;
+        self.omnibox_cursor_x_px = 0.0;
+        self.edited();
+        out
+    }
+
+    pub fn omnibox_delete_word_backward(&mut self) {
+        if self.omnibox_all_selected {
+            self.omnibox_drop_selection();
+            self.edited();
+            return;
+        }
+        self.omnibox_cursor = self.omnibox_cursor.min(self.char_count());
+        let chars: Vec<char> = self.omnibox_input.chars().collect();
+        let start = word_start(&chars[..self.omnibox_cursor]);
+        let (a, b) = (byte_index(&self.omnibox_input, start), byte_index(&self.omnibox_input, self.omnibox_cursor));
+        self.omnibox_input.replace_range(a..b, "");
+        self.omnibox_cursor = start;
+        self.edited();
+    }
+
+    pub fn omnibox_text_before_cursor(&self) -> &str {
+        &self.omnibox_input[..byte_index(&self.omnibox_input, self.omnibox_cursor)]
+    }
+
+    pub fn omnibox_insert_str(&mut self, s: &str) {
+        let s = clean(s);
+        if s.is_empty() {
+            return;
+        }
+        self.omnibox_drop_selection();
+        self.omnibox_cursor = self.omnibox_cursor.min(self.char_count());
+        let at = byte_index(&self.omnibox_input, self.omnibox_cursor);
+        self.omnibox_input.insert_str(at, &s);
+        self.omnibox_cursor += s.chars().count();
+        self.edited();
+    }
+
+    pub fn omnibox_backspace(&mut self) {
+        self.omnibox_drop_selection();
+        self.omnibox_cursor = self.omnibox_cursor.min(self.char_count());
+        if self.omnibox_cursor == 0 {
+            return;
+        }
+        let at = byte_index(&self.omnibox_input, self.omnibox_cursor - 1);
+        self.omnibox_input.remove(at);
+        self.omnibox_cursor -= 1;
+        self.edited();
+    }
+
+    pub fn omnibox_delete(&mut self) {
+        self.omnibox_drop_selection();
+        if self.omnibox_cursor >= self.char_count() {
+            return;
+        }
+        let at = byte_index(&self.omnibox_input, self.omnibox_cursor);
+        self.omnibox_input.remove(at);
+        self.edited();
+    }
+
+    pub fn omnibox_move_left(&mut self) {
+        self.omnibox_all_selected = false;
+        self.omnibox_cursor = self.omnibox_cursor.min(self.char_count()).saturating_sub(1);
+    }
+
+    pub fn omnibox_move_right(&mut self) {
+        self.omnibox_all_selected = false;
+        self.omnibox_cursor = (self.omnibox_cursor + 1).min(self.char_count());
+    }
+
+    pub fn omnibox_move_home(&mut self) {
+        self.omnibox_all_selected = false;
+        self.omnibox_cursor = 0;
+    }
+
+    pub fn omnibox_move_end(&mut self) {
+        self.omnibox_all_selected = false;
+        self.omnibox_cursor = self.char_count();
+    }
+
+    pub fn omnibox_select_prev(&mut self) {
+        let n = self.omnibox_suggestions.len();
+        if n > 0 {
+            self.omnibox_selected = (self.omnibox_selected + n - 1) % n;
+        }
+    }
+
+    pub fn omnibox_select_next(&mut self) {
+        let n = self.omnibox_suggestions.len();
+        if n > 0 {
+            self.omnibox_selected = (self.omnibox_selected + 1) % n;
+        }
+    }
+
+    /// Remplace la saisie par la complétion de la suggestion sélectionnée.
+    pub fn omnibox_apply_tab_completion(&mut self) -> bool {
+        let Some(s) = self.omnibox_suggestions.get(self.omnibox_selected) else {
+            return false;
+        };
+        if s.completion_text.is_empty() || s.completion_text == self.omnibox_input {
+            return false;
+        }
+        self.omnibox_input = clean(&s.completion_text);
+        self.omnibox_cursor = self.char_count();
+        true
+    }
+
+    pub fn omnibox_selected_target(&self) -> Option<String> {
+        self.omnibox_suggestions.get(self.omnibox_selected).map(|s| s.target_url.clone())
+    }
+
+    pub fn open_add_shortcut(&mut self) {
+        self.add_shortcut_open = true;
+        self.add_shortcut_title.clear();
+        self.add_shortcut_url.clear();
+        self.add_shortcut_focus_url = false;
+    }
+
+    pub fn close_add_shortcut(&mut self) {
+        self.add_shortcut_open = false;
+        self.add_shortcut_title.clear();
+        self.add_shortcut_url.clear();
+        self.add_shortcut_focus_url = false;
+    }
+
+    fn add_shortcut_field(&mut self) -> &mut String {
+        if self.add_shortcut_focus_url {
+            &mut self.add_shortcut_url
+        } else {
+            &mut self.add_shortcut_title
+        }
+    }
+
+    pub fn add_shortcut_insert(&mut self, s: &str) {
+        let s = clean(s);
+        self.add_shortcut_field().push_str(&s);
+    }
+
+    pub fn add_shortcut_backspace(&mut self) {
+        self.add_shortcut_field().pop();
+    }
+
+    pub fn open_find(&mut self) {
+        self.find_open = true;
+        self.menu_open = false;
+        self.find_query.clear();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find_open = false;
+        self.find_query.clear();
+    }
+
+    pub fn find_insert(&mut self, s: &str) {
+        self.find_query.push_str(&clean(s));
+    }
+
+    pub fn find_backspace(&mut self) {
+        self.find_query.pop();
+    }
+
+    pub fn find_clear(&mut self) {
+        self.find_query.clear();
+    }
+
+    pub fn find_delete_word_backward(&mut self) {
+        let chars: Vec<char> = self.find_query.chars().collect();
+        let start = word_start(&chars);
+        self.find_query = chars[..start].iter().collect();
+    }
+
+    pub fn history_search_insert(&mut self, s: &str) {
+        self.history_search.push_str(&clean(s));
+    }
+
+    pub fn history_search_backspace(&mut self) {
+        self.history_search.pop();
+    }
+
+    pub fn open_add_password(&mut self, default_origin: &str) {
+        self.add_password_open = true;
+        self.add_password_origin = clean(default_origin);
+        self.add_password_user.clear();
+        self.add_password_secret.clear();
+        self.add_password_field = if self.add_password_origin.is_empty() { 0 } else { 1 };
+    }
+
+    pub fn close_add_password(&mut self) {
+        self.add_password_open = false;
+        self.add_password_origin.clear();
+        self.add_password_user.clear();
+        self.add_password_secret.clear();
+        self.add_password_field = 0;
+    }
+
+    fn add_password_current(&mut self) -> &mut String {
+        match self.add_password_field {
+            0 => &mut self.add_password_origin,
+            1 => &mut self.add_password_user,
+            _ => &mut self.add_password_secret,
+        }
+    }
+
+    pub fn add_password_insert(&mut self, s: &str) {
+        let s = clean(s);
+        self.add_password_current().push_str(&s);
+    }
+
+    pub fn add_password_backspace(&mut self) {
+        self.add_password_current().pop();
+    }
+
+    pub fn add_password_next_field(&mut self) {
+        self.add_password_field = (self.add_password_field + 1) % 3;
+    }
+
+    /// Efface les secrets conservés en mémoire.
+    pub fn clear_sensitive(&mut self) {
+        self.revealed_password = None;
+        self.add_password_secret.clear();
+    }
+}

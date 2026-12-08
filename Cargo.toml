@@ -1,0 +1,79 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/imagine-core",
+  "crates/imagine-engine",
+  "crates/imagine-storage",
+  "crates/imagine-search",
+  "crates/imagine-platform",
+  "crates/imagine-engine-webview",
+  "crates/imagine-engine-reader",
+  "crates/imagine-gpu",
+  "crates/imagine-ui",
+  "crates/imagine-app",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internes
+imagine-core = { path = "crates/imagine-core" }
+imagine-engine = { path = "crates/imagine-engine" }
+imagine-storage = { path = "crates/imagine-storage" }
+imagine-search = { path = "crates/imagine-search" }
+imagine-platform = { path = "crates/imagine-platform" }
+imagine-engine-webview = { path = "crates/imagine-engine-webview" }
+imagine-engine-reader = { path = "crates/imagine-engine-reader" }
+imagine-gpu = { path = "crates/imagine-gpu" }
+imagine-ui = { path = "crates/imagine-ui" }
+
+# Fenêtrage / GPU / texte (glyphon 0.12 exige wgpu 30 ; wry 0.58 et winit 0.30 utilisent raw-window-handle 0.6)
+winit = "0.30"
+raw-window-handle = "0.6"
+wgpu = { version = "30.0", default-features = false, features = ["wgsl", "metal", "dx12"] }
+glyphon = "0.12"
+wry = "0.58"
+taffy = "0.16"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+# Données / réseau
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+ureq = "3.6"
+url = "2"
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+dirs = "7"
+chacha20poly1305 = "0.10"
+
+# Utilitaires
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+crossbeam-channel = "0.5"
+libc = "0.2"
+
+# Spécifiques OS
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Memory", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# Les crates squelettes déclarent déjà leurs dépendances futures.
+[workspace.lints.cargo]
+unused_dependencies = "allow"

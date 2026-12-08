@@ -1,0 +1,245 @@
+//! Implémentation macOS (libproc, sysctl, AppKit).
+
+use std::ffi::{c_char, c_int, c_void, CString};
+
+use imagine_core::{MemoryPressure, ResolvedTheme};
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSColor, NSPasteboard, NSPasteboardTypeString, NSView, NSWindow, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility,
+};
+use objc2_foundation::{MainThreadMarker, NSString, NSUserDefaults};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use winit::window::Window;
+
+const RUSAGE_INFO_V4: c_int = 4;
+
+#[repr(C)]
+#[derive(Default)]
+struct RusageInfoV4 {
+    ri_uuid: [u8; 16],
+    ri_user_time: u64,
+    ri_system_time: u64,
+    ri_pkg_idle_wkups: u64,
+    ri_interrupt_wkups: u64,
+    ri_pageins: u64,
+    ri_wired_size: u64,
+    ri_resident_size: u64,
+    ri_phys_footprint: u64,
+    ri_proc_start_abstime: u64,
+    ri_proc_exit_abstime: u64,
+    ri_child_user_time: u64,
+    ri_child_system_time: u64,
+    ri_child_pkg_idle_wkups: u64,
+    ri_child_interrupt_wkups: u64,
+    ri_child_pageins: u64,
+    ri_child_elapsed_abstime: u64,
+    ri_diskio_bytesread: u64,
+    ri_diskio_byteswritten: u64,
+    ri_cpu_time_qos_default: u64,
+    ri_cpu_time_qos_maintenance: u64,
+    ri_cpu_time_qos_background: u64,
+    ri_cpu_time_qos_utility: u64,
+    ri_cpu_time_qos_legacy: u64,
+    ri_cpu_time_qos_user_initiated: u64,
+    ri_cpu_time_qos_user_interactive: u64,
+    ri_billed_system_time: u64,
+    ri_serviced_system_time: u64,
+    ri_logical_writes: u64,
+    ri_lifetime_max_phys_footprint: u64,
+    ri_instructions: u64,
+    ri_cycles: u64,
+    ri_billed_energy: u64,
+    ri_serviced_energy: u64,
+    ri_interval_max_phys_footprint: u64,
+    ri_runnable_time: u64,
+}
+
+extern "C" {
+    fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    fn proc_listchildpids(ppid: c_int, buffer: *mut c_void, buffersize: c_int) -> c_int;
+}
+
+fn footprint(pid: i32) -> Option<u64> {
+    let mut info = RusageInfoV4::default();
+    // SAFETY: `info` est une struct #[repr(C)] valide de la taille attendue par RUSAGE_INFO_V4.
+    let r =
+        unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, (&mut info as *mut RusageInfoV4).cast()) };
+    (r == 0).then_some(info.ri_phys_footprint)
+}
+
+fn child_pids(pid: i32) -> Vec<i32> {
+    let mut cap = 256usize;
+    loop {
+        let mut buf = vec![0i32; cap];
+        let bytes = (cap * std::mem::size_of::<i32>()) as c_int;
+        // SAFETY: le buffer est valide pour `bytes` octets.
+        let n = unsafe { proc_listchildpids(pid, buf.as_mut_ptr().cast(), bytes) };
+        if n <= 0 {
+            return Vec::new();
+        }
+        // Le buffer est initialisé à zéro : on ne retient que les PIDs positifs écrits,
+        // sans dépendre de l'unité (octets/éléments) de la valeur de retour.
+        buf.retain(|p| *p > 0);
+        if buf.len() >= cap && cap < 65_536 {
+            cap *= 4;
+            continue;
+        }
+        return buf;
+    }
+}
+
+fn collect_descendants(pid: i32, out: &mut Vec<i32>, depth: u32) {
+    if depth > 8 {
+        return;
+    }
+    for c in child_pids(pid) {
+        if !out.contains(&c) {
+            out.push(c);
+            collect_descendants(c, out, depth + 1);
+        }
+    }
+}
+
+pub fn sample() -> (u64, u64, usize, &'static str) {
+    let me = std::process::id() as i32;
+    let app = footprint(me).unwrap_or(0);
+    let mut kids = Vec::new();
+    collect_descendants(me, &mut kids, 0);
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for pid in kids {
+        if let Some(f) = footprint(pid) {
+            total = total.saturating_add(f);
+            count += 1;
+        }
+    }
+    (app, total, count, "phys_footprint")
+}
+
+pub fn pressure() -> MemoryPressure {
+    let Ok(name) = CString::new("kern.memorystatus_vm_pressure_level") else {
+        return MemoryPressure::Normal;
+    };
+    let mut level: c_int = 0;
+    let mut size = std::mem::size_of::<c_int>();
+    // SAFETY: pointeurs valides vers un c_int et sa taille.
+    let r = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr() as *const c_char,
+            (&mut level as *mut c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if r != 0 {
+        return MemoryPressure::Normal;
+    }
+    match level {
+        2 => MemoryPressure::Warning,
+        l if l >= 4 => MemoryPressure::Critical,
+        _ => MemoryPressure::Normal,
+    }
+}
+
+pub fn detect_theme() -> ResolvedTheme {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str("AppleInterfaceStyle");
+    match defaults.stringForKey(&key) {
+        Some(s) if s.to_string() == "Light" => ResolvedTheme::Light,
+        Some(_) => ResolvedTheme::Dark,
+        // Clé absente : macOS est en mode clair.
+        None => ResolvedTheme::Light,
+    }
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    let pb = NSPasteboard::generalPasteboard();
+    // SAFETY: `NSPasteboardTypeString` est une constante AppKit toujours valide.
+    let s = unsafe { pb.stringForType(NSPasteboardTypeString) }?;
+    let s = s.to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+pub fn write_clipboard_text(text: &str) -> bool {
+    let pb = NSPasteboard::generalPasteboard();
+    pb.clearContents();
+    // SAFETY: `NSPasteboardTypeString` est une constante AppKit toujours valide.
+    unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
+}
+
+fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+    MainThreadMarker::new()?;
+    let handle = window.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(h) => {
+            // SAFETY: le pointeur NSView fourni par winit est valide tant que la fenêtre vit,
+            // et nous sommes sur le thread principal.
+            let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+            view.window()
+        }
+        _ => None,
+    }
+}
+
+pub fn configure_main_window(window: &Window) {
+    let Some(w) = ns_window(window) else { return };
+    w.setTitlebarAppearsTransparent(true);
+    w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    let mask = w.styleMask() | NSWindowStyleMask::FullSizeContentView;
+    w.setStyleMask(mask);
+}
+
+/// Fait de la vue racine winit le first responder (retire le clavier à la `WKWebView`).
+pub fn focus_chrome(window: &Window) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let _ = mtm;
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: le pointeur NSView fourni par winit est valide tant que la fenêtre vit,
+    // et nous sommes sur le thread principal.
+    let view: &NSView = unsafe { h.ns_view.cast::<NSView>().as_ref() };
+    if let Some(w) = view.window() {
+        w.makeFirstResponder(Some(view));
+    }
+}
+
+pub fn attach_overlay(parent: &Window, overlay: &Window) {
+    let (Some(p), Some(o)) = (ns_window(parent), ns_window(overlay)) else {
+        return;
+    };
+    o.setOpaque(false);
+    o.setBackgroundColor(Some(&NSColor::clearColor()));
+    o.setHasShadow(true);
+    // SAFETY: les deux NSWindow sont valides, thread principal vérifié.
+    unsafe { p.addChildWindow_ordered(&o, NSWindowOrderingMode::Above) };
+}
+
+pub fn detach_overlay(parent: &Window, overlay: &Window) {
+    let (Some(p), Some(o)) = (ns_window(parent), ns_window(overlay)) else {
+        return;
+    };
+    p.removeChildWindow(&o);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn counts_child_process() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let (_, _, count, _) = super::sample();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(count >= 1, "enfant non détecté");
+    }
+}

@@ -1,0 +1,19 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Imagine local runtime data / benchmark outputs
+.imagine-dev-data/
+bench-results/*.csv

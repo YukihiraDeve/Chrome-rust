@@ -1,0 +1,17 @@
+[package]
+name = "imagine-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+imagine-core.workspace = true
+imagine-engine.workspace = true
+imagine-search.workspace = true
+imagine-platform.workspace = true
+imagine-gpu.workspace = true
+taffy.workspace = true
+
+[lints]
+workspace = true
