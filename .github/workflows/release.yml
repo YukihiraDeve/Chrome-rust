@@ -57,6 +57,8 @@ jobs:
         with:
           name: imagine-windows-x64
           path: |
+            target/release/Imagine-*-windows-x64.exe
+            target/release/Imagine-*-windows-x64.exe.sha256
             target/release/Imagine-*-windows-x64.zip
             target/release/Imagine-*-windows-x64.zip.sha256
           if-no-files-found: error
@@ -79,8 +81,9 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           dmg="Imagine-${version}-macos-arm64.dmg"
+          exe="Imagine-${version}-windows-x64.exe"
           zip="Imagine-${version}-windows-x64.zip"
-          cat "$dmg.sha256" "$zip.sha256" > SHA256SUMS.txt
+          cat "$dmg.sha256" "$exe.sha256" "$zip.sha256" > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
 
           cat > release-notes.md <<EOF
@@ -95,9 +98,9 @@ jobs:
 
           ### Windows (x64)
 
-          Extrayez \`${zip}\` et lancez \`Imagine.exe\` dans le dossier extrait.
+          Lancez directement \`${exe}\`, ou extrayez \`${zip}\` et lancez \`Imagine.exe\` dans le dossier extrait.
           EOF
 
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "Imagine $GITHUB_REF_NAME" \
             --notes-file release-notes.md --generate-notes \
-            "$dmg" "$dmg.sha256" "$zip" "$zip.sha256" SHA256SUMS.txt
+            "$dmg" "$dmg.sha256" "$exe" "$exe.sha256" "$zip" "$zip.sha256" SHA256SUMS.txt

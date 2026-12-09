@@ -1,6 +1,8 @@
 //! Mesure de la mémoire et empaquetage des distributions Imagine.
 
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,7 +20,7 @@ COMMANDES:
                                mesure la RAM (processus courant, Chrome, imagine-app)
   bundle-macos                 construit target/release/Imagine.app
   package-macos                crée le DMG macOS ARM64 et son fichier SHA-256
-  package-windows              crée le ZIP Windows x64 et son fichier SHA-256
+  package-windows              crée l’EXE, le ZIP Windows x64 et leurs fichiers SHA-256
 ";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -449,51 +451,105 @@ impl Drop for Staging {
     }
 }
 
-fn powershell(script: &str) -> Command {
-    let mut command = Command::new("powershell");
-    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    command
+// Compression d’un bloc SHA-256 selon FIPS 180-4, sections 4.2.2 et 6.2.2.
+fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut words = [0u32; 64];
+    for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+        *word = u32::from_be_bytes(*bytes);
+    }
+    for i in 16..words.len() {
+        let x = words[i - 15];
+        let y = words[i - 2];
+        let sigma0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3);
+        let sigma1 = y.rotate_right(17) ^ y.rotate_right(19) ^ (y >> 10);
+        words[i] = words[i - 16]
+            .wrapping_add(sigma0)
+            .wrapping_add(words[i - 7])
+            .wrapping_add(sigma1);
+    }
+
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for (constant, word) in K.into_iter().zip(words) {
+        let sum1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let choose = (e & f) ^ (!e & g);
+        let t1 = h
+            .wrapping_add(sum1)
+            .wrapping_add(choose)
+            .wrapping_add(constant)
+            .wrapping_add(word);
+        let sum0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let majority = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = sum0.wrapping_add(majority);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    for (word, compressed) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+        *word = word.wrapping_add(compressed);
+    }
 }
 
 fn sha256(path: &Path) -> Result<String, String> {
-    let mut command = if cfg!(windows) {
-        let mut command = powershell(
-            "$ErrorActionPreference = 'Stop'; (Get-FileHash -Algorithm SHA256 -LiteralPath $env:IMAGINE_HASH_FILE).Hash",
-        );
-        command.env("IMAGINE_HASH_FILE", path);
-        command
-    } else {
-        let mut command = if cfg!(target_os = "macos") {
-            let mut command = Command::new("shasum");
-            command.args(["-a", "256"]);
-            command
-        } else {
-            Command::new("sha256sum")
+    let read_error = |e| format!("lecture de {} : {e}", path.display());
+    let mut file = fs::File::open(path).map_err(read_error)?;
+    let mut state = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut buffer = [0; 64 * 1024];
+    let mut remaining = 0;
+    let mut bit_length = 0u64;
+    loop {
+        let read = match file.read(&mut buffer[remaining..]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(read_error(e)),
         };
-        let file =
-            fs::File::open(path).map_err(|e| format!("lecture de {} : {e}", path.display()))?;
-        command.stdin(Stdio::from(file));
-        command
-    };
-    let program = command.get_program().to_string_lossy().into_owned();
-    let output = command
-        .output()
-        .map_err(|e| format!("lancement de {program} impossible : {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "{program} a échoué : {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
+        bit_length = bit_length
+            .checked_add(read as u64 * 8)
+            .ok_or_else(|| format!("fichier trop grand pour SHA-256 : {}", path.display()))?;
+        let available = remaining + read;
+        let (blocks, tail) = buffer[..available].as_chunks::<64>();
+        for block in blocks {
+            sha256_compress(&mut state, block);
+        }
+        remaining = tail.len();
+        buffer.copy_within(available - remaining..available, 0);
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let hash = stdout.split_ascii_whitespace().next().unwrap_or_default();
-    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "empreinte SHA-256 invalide pour {}",
-            path.display()
-        ));
+
+    // FIPS 180-4, section 5.1.1 : un bit à 1, des zéros et la longueur sur 64 bits.
+    let mut padding = [0; 128];
+    padding[..remaining].copy_from_slice(&buffer[..remaining]);
+    padding[remaining] = 0x80;
+    let padded_len = if remaining < 56 { 64 } else { 128 };
+    padding[padded_len - 8..padded_len].copy_from_slice(&bit_length.to_be_bytes());
+    for block in padding[..padded_len].as_chunks::<64>().0 {
+        sha256_compress(&mut state, block);
     }
-    Ok(hash.to_ascii_lowercase())
+
+    let mut hash = String::with_capacity(64);
+    for word in state {
+        write!(&mut hash, "{word:08x}").expect("écriture dans une chaîne");
+    }
+    Ok(hash)
 }
 
 fn finish_package(staging: &Staging, release: &Path, name: &str) -> Result<(), String> {
@@ -581,23 +637,31 @@ fn package_windows(root: &Path, release: &Path) -> Result<(), String> {
     let stem = format!("Imagine-{VERSION}-windows-x64");
     let folder = staging.0.join(&stem);
     fs::create_dir(&folder).map_err(|e| format!("création de {stem} : {e}"))?;
-    fs::copy(bin, folder.join("Imagine.exe")).map_err(|e| format!("copie de Imagine.exe : {e}"))?;
+    let exe = format!("{stem}.exe");
+    let standalone = staging.0.join(&exe);
+    fs::copy(bin, &standalone).map_err(|e| format!("copie de {exe} : {e}"))?;
+    fs::copy(standalone, folder.join("Imagine.exe"))
+        .map_err(|e| format!("copie de Imagine.exe : {e}"))?;
 
-    let name = format!("{stem}.zip");
+    let zip = format!("{stem}.zip");
     if cfg!(windows) {
         run_command(
-            powershell("$ErrorActionPreference = 'Stop'; Compress-Archive -LiteralPath $env:IMAGINE_ZIP_SOURCE -DestinationPath $env:IMAGINE_ZIP_DESTINATION")
-                .env("IMAGINE_ZIP_SOURCE", folder)
-                .env("IMAGINE_ZIP_DESTINATION", staging.0.join(&name)),
+            Command::new("tar.exe")
+                .args(["-a", "-c", "-f"])
+                .arg(staging.0.join(&zip))
+                .arg("-C")
+                .arg(&staging.0)
+                .arg(&stem),
         )?;
     } else {
         run_command(
             Command::new("zip")
-                .args(["-r", &name, &stem])
+                .args(["-r", &zip, &stem])
                 .current_dir(&staging.0),
         )?;
     }
-    finish_package(&staging, release, &name)
+    finish_package(&staging, release, &exe)?;
+    finish_package(&staging, release, &zip)
 }
 
 fn main() {
@@ -705,6 +769,38 @@ mod tests {
             "<key>LSItemContentTypes</key>\n            <array>\n                <string>public.html</string>\n                <string>public.xhtml</string>",
         ] {
             assert!(p.contains(needle), "manquant : {needle}");
+        }
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        let staging = Staging::new(&std::env::temp_dir()).unwrap();
+        let artifact = staging.0.join("vecteur-sha256");
+        for (input, expected) in [
+            (
+                b"".as_slice(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                &vec![b'a'; 1_000_000],
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0",
+            ),
+        ] {
+            fs::write(&artifact, input).unwrap();
+            assert_eq!(
+                sha256(&artifact).unwrap(),
+                expected,
+                "{} octets",
+                input.len()
+            );
         }
     }
 

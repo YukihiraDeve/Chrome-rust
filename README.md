@@ -7,7 +7,7 @@ Navigateur web desktop écrit en Rust pour **macOS ARM64 (Apple Silicon)** et **
 Téléchargez l’artefact correspondant à votre système. Les fichiers `.sha256` et `SHA256SUMS.txt` permettent de vérifier les téléchargements. [Release v0.1.0](https://github.com/YukihiraDeve/Chrome-rust/releases/tag/v0.1.0)
 
 - **macOS 13 ou ultérieur (Apple Silicon)**. Ouvrez `Imagine-0.1.0-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez Imagine depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous avez vérifié l’empreinte du téléchargement, exécutez `xattr -cr /Applications/Imagine.app`, puis relancez Imagine.
-- **Windows x64**. Extrayez `Imagine-0.1.0-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
+- **Windows x64**. Lancez directement `Imagine-0.1.0-windows-x64.exe`, ou extrayez `Imagine-0.1.0-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
 
 L’icône officielle s’affiche dans le Finder grâce à `assets/Imagine.icns` et dans l’Explorateur Windows grâce à `assets/imagine.ico`, intégrée à l’exécutable avec ses métadonnées de version.
 
@@ -86,7 +86,7 @@ cargo run --release -p xtask -- bundle-macos
 # Créer le DMG et son empreinte sur macOS ARM64
 cargo run --release -p xtask -- package-macos
 
-# Créer le ZIP et son empreinte sous Windows x64
+# Créer l’EXE, le ZIP et leurs empreintes sous Windows x64
 cargo run --release -p xtask -- package-windows
 ```
 
@@ -96,4 +96,4 @@ Les commandes d’empaquetage réutilisent le binaire release présent dans `tar
 
 Le workflow CI exécute `cargo check --workspace`, `cargo test --workspace` et `cargo clippy --workspace --all-targets -- -D warnings` sur `macos-latest` et `windows-latest`. Il dépose les binaires de compilation dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
 
-Le workflow de release teste les deux plateformes et produit le DMG, le ZIP et leurs empreintes. Il publie la GitHub Release sur un tag `v*` correspondant à la version du workspace. Un lancement manuel sur une branche produit les artefacts téléchargeables depuis l’exécution du workflow. [Workflow de release](.github/workflows/release.yml)
+Le workflow de release teste les deux plateformes et produit le DMG, l’EXE, le ZIP et leurs empreintes. Il publie la GitHub Release sur un tag `v*` correspondant à la version du workspace. Un lancement manuel sur une branche produit les artefacts téléchargeables depuis l’exécution du workflow. [Workflow de release](.github/workflows/release.yml)
