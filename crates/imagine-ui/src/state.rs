@@ -1,6 +1,6 @@
 //! État d'interface (Omnibox, menu, formulaire de raccourci) et actions de clic.
 
-use imagine_core::{InternalPage, LayoutMode, TabId, ThemeMode};
+use imagine_core::{AccentColor, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -20,7 +20,52 @@ impl PlatformChrome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MainSubmenu {
+    Bookmarks,
+    History,
+    Passwords,
+    MoreTools,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsSection {
+    General,
+    SearchEngine,
+    #[default]
+    Appearance,
+    Bookmarks,
+    Privacy,
+    Downloads,
+    Languages,
+    About,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookmarkPopoverState {
+    pub bookmark_id: i64,
+    pub title: String,
+    pub folder_id: i64,
+    pub is_new: bool,
+    pub folder_menu_open: bool,
+}
+
+impl BookmarkPopoverState {
+    pub fn insert(&mut self, text: &str) {
+        self.title.push_str(&clean(text));
+    }
+
+    pub fn backspace(&mut self) {
+        self.title.pop();
+    }
+
+    pub fn clear(&mut self) {
+        self.title.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
     ActivateTab(TabId),
     CloseTab(TabId),
@@ -102,10 +147,82 @@ pub enum UiAction {
     ToggleOsKeychainSync,
     LookupOsKeychain,
     ImportFromOsKeychain,
+    NewPrivateWindow,
+    HoverMainSubmenu(MainSubmenu),
+    KeepSubmenuOpen,
+    ZoomIn,
+    ZoomOut,
+    ToggleWindowFullscreen,
+    PrintPage,
+    SavePage,
+    CreateShortcutFromActive,
+    TakeScreenshot,
+    OpenDevTools,
+    ViewPageSource,
+    OpenCustomize,
+    CloseCustomize,
+    OpenSettingsSection(SettingsSection),
+    /// Index dans `BrowserState::closed_tabs`, en ordre de stockage.
+    ReopenClosedTabAt(usize),
+    BookmarkAllTabs,
+    OpenHelpCenter,
+    ReportIssue,
+    OpenWhatsNew,
+    QuitApp,
+    SetAccent(AccentColor),
+    ToggleHomeButton,
+    ToggleDownloadsButton,
+    ToggleBookmarksBar,
+    ToggleNewTabShortcuts,
+    ToggleNewTabTintedBg,
+    ResetAppearanceDefaults,
+    GoHome,
+    SetSearchEngine(SearchEngineId),
+    ToggleAutocompleteUrls,
+    CycleFontSize,
+    CycleDefaultZoom,
+    ToggleThirdPartyCookies,
+    CycleSafeBrowsing,
+    ToggleAlwaysHttps,
+    ToggleDoNotTrack,
+    CycleStartupBehavior,
+    ClearBrowsingData,
+    FocusSettingsSearch,
+    OpenBookmarkPopover,
+    CloseBookmarkPopover,
+    RemovePopoverBookmark,
+    TogglePopoverFolderMenu,
+    SetPopoverBookmarkFolder(i64),
+    OpenBookmarkBarFolder { folder_id: i64, anchor_x: f32 },
+    HoverBookmarkSubfolder(i64),
+    OpenFolderInTabs(i64),
+    OpenFolderInNewWindow(i64),
+    ToggleSidebarFolder(i64),
+    SelectBookmarkFolder(i64),
+    FocusBookmarksSearch,
+    ToggleSelectBookmark(i64),
+    ToggleSelectAllBookmarks,
+    ClearBookmarkSelection,
+    OpenSelectedBookmarksInTabs,
+    OpenSelectedBookmarksInNewWindow,
+    OpenSelectedBookmarksPrivate,
+    CopySelectedBookmarksUrls,
+    DeleteSelectedBookmarks,
+    ToggleMoveBookmarksMenu,
+    MoveSelectedBookmarksToFolder(i64),
+    OpenAddBookmarkModal,
+    CancelAddBookmarkModal,
+    FocusAddBookmarkField(u8),
+    SubmitAddBookmarkModal,
+    OpenNewFolderModal,
+    CancelNewFolderModal,
+    SubmitNewFolderModal,
+    DeleteBookmarkFolder(i64),
+    OpenBookmarkFolderInManager(i64),
 }
 
 /// Ligne d'un menu contextuel.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContextMenuItem {
     pub label: String,
     pub shortcut: Option<String>,
@@ -153,6 +270,28 @@ pub struct UiState {
     /// Tout le texte de l'Omnibox est sélectionné (la prochaine frappe le remplace).
     pub omnibox_all_selected: bool,
     pub menu_open: bool,
+    pub active_submenu: Option<MainSubmenu>,
+    pub open_bookmark_folder: Option<(i64, f32)>,
+    pub open_bookmark_subfolder: Option<i64>,
+    pub expanded_sidebar_folders: Vec<i64>,
+    pub bookmark_popover: Option<BookmarkPopoverState>,
+    pub customize_open: bool,
+    pub customize_scroll_y: f32,
+    pub settings_section: SettingsSection,
+    pub settings_search: String,
+    pub settings_search_focused: bool,
+    /// Une valeur <= 0 désigne la barre de favoris.
+    pub bookmarks_selected_folder: i64,
+    pub bookmarks_search: String,
+    pub bookmarks_search_focused: bool,
+    pub bookmarks_selected_ids: Vec<i64>,
+    pub add_bookmark_modal_open: bool,
+    pub add_bookmark_title: String,
+    pub add_bookmark_url: String,
+    pub add_bookmark_field: u8,
+    pub new_folder_modal_open: bool,
+    pub new_folder_name: String,
+    pub move_bookmarks_menu_open: bool,
     pub add_shortcut_open: bool,
     pub add_shortcut_title: String,
     pub add_shortcut_url: String,
@@ -208,6 +347,43 @@ fn clean(s: &str) -> String {
 }
 
 impl UiState {
+    pub fn close_all_menus(&mut self) {
+        self.menu_open = false;
+        self.active_submenu = None;
+        self.open_bookmark_folder = None;
+        self.open_bookmark_subfolder = None;
+        self.bookmark_popover = None;
+        self.context_menu = None;
+    }
+
+    /// Enregistre le survol d'une ligne ouvrante et garde les sous-menus
+    /// accessibles pendant le déplacement du pointeur dans leurs panneaux.
+    pub fn set_hovered_action(&mut self, action: Option<UiAction>) {
+        match action {
+            Some(UiAction::HoverMainSubmenu(submenu)) if self.menu_open => {
+                self.active_submenu = Some(submenu);
+            }
+            Some(UiAction::HoverBookmarkSubfolder(id)) if self.open_bookmark_folder.is_some() => {
+                self.open_bookmark_subfolder = Some(id);
+            }
+            Some(
+                UiAction::NoOp | UiAction::ToggleMenu | UiAction::NewTab | UiAction::NewWindow
+                | UiAction::NewPrivateWindow | UiAction::OpenInternalPage(InternalPage::Downloads | InternalPage::Settings)
+                | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom | UiAction::ToggleWindowFullscreen
+                | UiAction::PrintPage | UiAction::OpenFindInPage | UiAction::OpenCustomize | UiAction::QuitApp,
+            ) if self.menu_open => {
+                self.active_submenu = None;
+            }
+            Some(UiAction::OpenBookmarkBarFolder { .. } | UiAction::NoOp)
+                if self.open_bookmark_folder.is_some() =>
+            {
+                self.open_bookmark_subfolder = None;
+            }
+            _ => {}
+        }
+        self.hovered_action = action;
+    }
+
     fn char_count(&self) -> usize {
         self.omnibox_input.chars().count()
     }
@@ -217,9 +393,8 @@ impl UiState {
     }
 
     pub fn open_omnibox(&mut self, initial: &str) {
+        self.close_all_menus();
         self.omnibox_open = true;
-        self.menu_open = false;
-        self.context_menu = None;
         self.omnibox_input = clean(initial);
         self.omnibox_cursor = self.char_count();
         self.omnibox_all_selected = !self.omnibox_input.is_empty();
@@ -231,7 +406,7 @@ impl UiState {
     /// Ouvre un menu contextuel (ferme l'Omnibox et le menu `•••`).
     pub fn open_context_menu(&mut self, menu: ContextMenuState) {
         self.close_omnibox();
-        self.menu_open = false;
+        self.close_all_menus();
         self.context_menu = Some(menu);
     }
 
@@ -414,9 +589,8 @@ impl UiState {
             self.find_clear();
         }
         self.find_open = true;
-        self.menu_open = false;
-        self.omnibox_open = false;
-        self.context_menu = None;
+        self.close_omnibox();
+        self.close_all_menus();
     }
 
     pub fn close_find(&mut self) {

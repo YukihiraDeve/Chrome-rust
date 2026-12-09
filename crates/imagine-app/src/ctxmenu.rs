@@ -84,6 +84,21 @@ pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)]) ->
     v
 }
 
+/// Actions communes aux favoris sélectionnés dans le gestionnaire.
+pub fn bookmarks_selection_menu(count: usize) -> Vec<ContextMenuItem> {
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![
+        item("Ouvrir dans de nouveaux onglets", None, UiAction::OpenSelectedBookmarksInTabs),
+        item("Ouvrir dans une nouvelle fenêtre", None, UiAction::OpenSelectedBookmarksInNewWindow),
+        item("Ouvrir en navigation privée", None, UiAction::OpenSelectedBookmarksPrivate),
+        sep(item("Copier les adresses", Some(key("C")), UiAction::CopySelectedBookmarksUrls)),
+        item("Déplacer vers…", None, UiAction::ToggleMoveBookmarksMenu),
+        sep(item("Supprimer", Some("Suppr".into()), UiAction::DeleteSelectedBookmarks)),
+    ]
+}
+
 /// Menu de la barre d'adresse.
 pub fn omnibox_menu(b: &BrowserState) -> Vec<ContextMenuItem> {
     let url = b.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
@@ -275,6 +290,25 @@ mod tests {
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
+    }
+
+    #[test]
+    fn grouped_bookmark_actions_and_separators_match_the_manager() {
+        assert!(bookmarks_selection_menu(0).is_empty());
+        let menu = bookmarks_selection_menu(3);
+        assert_eq!(actions(&menu), [
+            UiAction::OpenSelectedBookmarksInTabs,
+            UiAction::OpenSelectedBookmarksInNewWindow,
+            UiAction::OpenSelectedBookmarksPrivate,
+            UiAction::CopySelectedBookmarksUrls,
+            UiAction::ToggleMoveBookmarksMenu,
+            UiAction::DeleteSelectedBookmarks,
+        ]);
+        assert_eq!(menu.iter().map(|item| item.separator_before).collect::<Vec<_>>(),
+            [false, false, false, true, false, true]);
+        assert!(menu.iter().all(|item| !item.disabled));
+        assert_eq!(menu[3].shortcut.as_deref(), Some(key("C").as_str()));
+        assert_eq!(menu[5].shortcut.as_deref(), Some("Suppr"));
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use imagine_core::{
-    default_shortcuts, extract_origin, AppSettings, Bookmark, EngineKind, ImportedCookie,
-    PasswordMeta, Shortcut,
+    default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder, EngineKind,
+    ImportedCookie, PasswordMeta, Shortcut, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -106,12 +106,22 @@ CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
     INSERT INTO history_fts(history_fts, rowid, url, title) VALUES ('delete', old.id, old.url, old.title);
     INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
 END;
+CREATE TABLE IF NOT EXISTS bookmark_folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id INTEGER REFERENCES bookmark_folders(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bookmark_folders_parent_name ON bookmark_folders(parent_id, name);
+INSERT OR IGNORE INTO bookmark_folders (id, parent_id, name, created_at_ms)
+    VALUES (1, NULL, 'Barre de favoris', 0), (2, NULL, 'Autres favoris', 0);
 CREATE TABLE IF NOT EXISTS bookmarks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     url TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     folder TEXT NOT NULL DEFAULT 'Barre de favoris',
-    created_at_ms INTEGER NOT NULL
+    created_at_ms INTEGER NOT NULL,
+    folder_id INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_bookmarks_created ON bookmarks(created_at_ms DESC);
 CREATE TABLE IF NOT EXISTS passwords (
@@ -220,8 +230,44 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     })
 }
 
-const DEFAULT_FOLDER: &str = "Barre de favoris";
-const BM_COLS: &str = "id, url, title, folder, created_at_ms";
+const BOOKMARKS_BAR_NAME: &str = "Barre de favoris";
+const OTHER_BOOKMARKS_NAME: &str = "Autres favoris";
+const SELECT_BOOKMARKS: &str = "SELECT b.id, b.url, b.title, f.name, b.created_at_ms, b.folder_id
+    FROM bookmarks b JOIN bookmark_folders f ON f.id = b.folder_id";
+
+fn migrate_bookmark_folders(conn: &Connection) -> StorageResult<()> {
+    let columns = conn
+        .prepare("PRAGMA table_info(bookmarks)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|name| name == "folder_id") {
+        conn.execute(
+            "ALTER TABLE bookmarks ADD COLUMN folder_id INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO bookmark_folders(parent_id, name, created_at_ms)
+             SELECT ?1, folder, MIN(created_at_ms) FROM bookmarks
+             WHERE folder NOT IN ('', ?2, ?3) GROUP BY folder",
+            params![
+                BOOKMARKS_BAR_FOLDER_ID,
+                BOOKMARKS_BAR_NAME,
+                OTHER_BOOKMARKS_NAME
+            ],
+        )?;
+        conn.execute(
+            "UPDATE bookmarks SET folder_id = CASE folder WHEN ?1 THEN ?2 ELSE COALESCE(
+                (SELECT id FROM bookmark_folders WHERE parent_id = ?3 AND name = bookmarks.folder), ?3
+             ) END",
+            params![OTHER_BOOKMARKS_NAME, OTHER_BOOKMARKS_FOLDER_ID, BOOKMARKS_BAR_FOLDER_ID],
+        )?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder_id)",
+        [],
+    )?;
+    Ok(())
+}
 
 fn row_to_bookmark(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
     Ok(Bookmark {
@@ -230,7 +276,89 @@ fn row_to_bookmark(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
         title: r.get(2)?,
         folder: r.get(3)?,
         created_at_ms: r.get::<_, i64>(4)?.max(0) as u64,
+        folder_id: r.get(5)?,
     })
+}
+
+fn row_to_bookmark_folder(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkFolder> {
+    Ok(BookmarkFolder {
+        id: r.get(0)?,
+        parent_id: r.get(1)?,
+        name: r.get(2)?,
+        created_at_ms: r.get::<_, i64>(3)?.max(0) as u64,
+    })
+}
+
+fn bookmark_folder_name(conn: &Connection, id: i64) -> StorageResult<String> {
+    conn.query_row(
+        "SELECT name FROM bookmark_folders WHERE id = ?1",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| StorageError::Invalid("Dossier de favoris introuvable".into()))
+}
+
+fn get_or_create_bookmark_folder(
+    conn: &Connection,
+    name: &str,
+    parent_id: i64,
+    now_ms: u64,
+) -> StorageResult<i64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(StorageError::Invalid("Nom de dossier vide".into()));
+    }
+    bookmark_folder_name(conn, parent_id)?;
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM bookmark_folders WHERE parent_id = ?1 AND name = ?2",
+            params![parent_id, name],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    Ok(conn.query_row(
+        "INSERT INTO bookmark_folders(parent_id, name, created_at_ms) VALUES (?1, ?2, ?3)
+         RETURNING id",
+        params![parent_id, name, now_ms as i64],
+        |r| r.get(0),
+    )?)
+}
+
+fn ensure_editable_bookmark_folder(id: i64) -> StorageResult<()> {
+    if matches!(id, BOOKMARKS_BAR_FOLDER_ID | OTHER_BOOKMARKS_FOLDER_ID) {
+        return Err(StorageError::Invalid("Dossier racine protégé".into()));
+    }
+    Ok(())
+}
+
+fn upsert_bookmark(
+    conn: &Connection,
+    url: &str,
+    title: &str,
+    folder_id: i64,
+    now_ms: u64,
+) -> StorageResult<Bookmark> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(StorageError::Invalid("URL vide".into()));
+    }
+    let title = match title.trim() {
+        "" => url,
+        title => title,
+    };
+    let folder = bookmark_folder_name(conn, folder_id)?;
+    Ok(conn.query_row(
+        "INSERT INTO bookmarks(url, title, folder, created_at_ms, folder_id) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder,
+                                        folder_id = excluded.folder_id
+         RETURNING id, url, title, folder, created_at_ms, folder_id",
+        params![url, title, folder, now_ms as i64, folder_id],
+        row_to_bookmark,
+    )?)
 }
 
 fn row_to_pwmeta(r: &rusqlite::Row<'_>) -> rusqlite::Result<PasswordMeta> {
@@ -264,11 +392,15 @@ impl Storage {
         Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection, dir: Option<PathBuf>) -> StorageResult<Self> {
+    fn init(mut conn: Connection, dir: Option<PathBuf>) -> StorageResult<Self> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000; PRAGMA temp_store = MEMORY;",
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -2000;
+             PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;",
         )?;
-        conn.execute_batch(SCHEMA)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        migrate_bookmark_folders(&tx)?;
+        tx.commit()?;
         let vault = vault::load_or_create_key(dir.as_deref())?;
         let storage = Self { conn, dir, vault };
         storage.purge_unrecordable_history()?;
@@ -398,6 +530,67 @@ impl Storage {
 
     // ---------- Favoris ----------
 
+    pub fn list_bookmark_folders(&self) -> StorageResult<Vec<BookmarkFolder>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, parent_id, name, created_at_ms FROM bookmark_folders ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], row_to_bookmark_folder)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn create_bookmark_folder(
+        &self,
+        name: &str,
+        parent_id: i64,
+        now_ms: u64,
+    ) -> StorageResult<i64> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let id = get_or_create_bookmark_folder(&tx, name, parent_id, now_ms)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn rename_bookmark_folder(&self, id: i64, name: &str) -> StorageResult<()> {
+        ensure_editable_bookmark_folder(id)?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(StorageError::Invalid("Nom de dossier vide".into()));
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE bookmark_folders SET name = ?1 WHERE id = ?2",
+            params![name, id],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Invalid(
+                "Dossier de favoris introuvable".into(),
+            ));
+        }
+        tx.execute(
+            "UPDATE bookmarks SET folder = ?1 WHERE folder_id = ?2",
+            params![name, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_bookmark_folder(&self, id: i64) -> StorageResult<()> {
+        ensure_editable_bookmark_folder(id)?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // La colonne ajoutée aux anciennes bases ne peut pas porter de clé étrangère avec ce défaut.
+        tx.execute(
+            "WITH RECURSIVE descendants(id) AS (
+                 SELECT ?1 UNION ALL
+                 SELECT f.id FROM bookmark_folders f JOIN descendants d ON f.parent_id = d.id
+             )
+             DELETE FROM bookmarks WHERE folder_id IN (SELECT id FROM descendants)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM bookmark_folders WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn add_bookmark(
         &self,
         url: &str,
@@ -405,28 +598,91 @@ impl Storage {
         folder: Option<&str>,
         now_ms: u64,
     ) -> StorageResult<Bookmark> {
-        let url = url.trim();
-        if url.is_empty() {
-            return Err(StorageError::Invalid("URL vide".into()));
-        }
-        let title = match title.trim() {
-            "" => url,
-            t => t,
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder_id = match folder.map(str::trim) {
+            None | Some("" | BOOKMARKS_BAR_NAME) => BOOKMARKS_BAR_FOLDER_ID,
+            Some(OTHER_BOOKMARKS_NAME) => OTHER_BOOKMARKS_FOLDER_ID,
+            Some(name) => {
+                get_or_create_bookmark_folder(&tx, name, BOOKMARKS_BAR_FOLDER_ID, now_ms)?
+            }
         };
-        let folder = match folder.map(str::trim) {
-            Some(f) if !f.is_empty() => f,
-            _ => DEFAULT_FOLDER,
-        };
-        self.conn.execute(
-            "INSERT INTO bookmarks(url, title, folder, created_at_ms) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder",
-            params![url, title, folder, now_ms as i64],
+        let bookmark = upsert_bookmark(&tx, url, title, folder_id, now_ms)?;
+        tx.commit()?;
+        Ok(bookmark)
+    }
+
+    pub fn add_bookmark_in_folder(
+        &self,
+        url: &str,
+        title: &str,
+        folder_id: i64,
+        now_ms: u64,
+    ) -> StorageResult<i64> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let bookmark = upsert_bookmark(&tx, url, title, folder_id, now_ms)?;
+        tx.commit()?;
+        Ok(bookmark.id)
+    }
+
+    pub fn find_bookmark_by_url(&self, url: &str) -> StorageResult<Option<Bookmark>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SELECT_BOOKMARKS} WHERE b.url = ?1"),
+                [url.trim()],
+                row_to_bookmark,
+            )
+            .optional()?)
+    }
+
+    pub fn update_bookmark(&self, id: i64, title: &str, folder_id: i64) -> StorageResult<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = bookmark_folder_name(&tx, folder_id)?;
+        let changed = tx.execute(
+            "UPDATE bookmarks SET title = COALESCE(NULLIF(?1, ''), url), folder = ?2, folder_id = ?3
+             WHERE id = ?4",
+            params![title.trim(), folder, folder_id, id],
         )?;
-        Ok(self.conn.query_row(
-            &format!("SELECT {BM_COLS} FROM bookmarks WHERE url = ?1"),
-            params![url],
-            row_to_bookmark,
-        )?)
+        if changed == 0 {
+            return Err(StorageError::Invalid("Favori introuvable".into()));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_bookmarks(&self, ids: &[i64], folder_id: i64) -> StorageResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder = bookmark_folder_name(&tx, folder_id)?;
+        let mut moved = 0;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE bookmarks SET folder = ?1, folder_id = ?2 WHERE id = ?3 AND folder_id != ?2",
+            )?;
+            for id in ids {
+                moved += stmt.execute(params![folder, folder_id, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
+    pub fn delete_bookmarks(&self, ids: &[i64]) -> StorageResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut deleted = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM bookmarks WHERE id = ?1")?;
+            for &id in ids {
+                deleted += stmt.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 
     pub fn remove_bookmark(&self, id: i64) -> StorageResult<bool> {
@@ -455,7 +711,7 @@ impl Storage {
 
     pub fn list_bookmarks(&self) -> StorageResult<Vec<Bookmark>> {
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {BM_COLS} FROM bookmarks ORDER BY created_at_ms DESC, id DESC"
+            "{SELECT_BOOKMARKS} ORDER BY b.created_at_ms DESC, b.id DESC"
         ))?;
         let rows = stmt.query_map([], row_to_bookmark)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -475,9 +731,9 @@ impl Storage {
                 .replace('_', "\\_")
         );
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {BM_COLS} FROM bookmarks
-             WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\' OR folder LIKE ?1 ESCAPE '\\'
-             ORDER BY created_at_ms DESC, id DESC LIMIT ?2"
+            "{SELECT_BOOKMARKS}
+             WHERE b.url LIKE ?1 ESCAPE '\\' OR b.title LIKE ?1 ESCAPE '\\' OR f.name LIKE ?1 ESCAPE '\\'
+             ORDER BY b.created_at_ms DESC, b.id DESC LIMIT ?2"
         ))?;
         let rows = stmt.query_map(params![like, limit as i64], row_to_bookmark)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -904,6 +1160,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_settings_and_bookmark_json_use_new_defaults() {
+        let settings: AppSettings = serde_json::from_str(
+            r#"{
+                "layout": "Vertical",
+                "theme": "Dark",
+                "google_suggestions_enabled": false,
+                "adblock_enabled": false,
+                "search_engine_name": "Google"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            settings,
+            AppSettings {
+                layout: imagine_core::LayoutMode::Vertical,
+                theme: imagine_core::ThemeMode::Dark,
+                google_suggestions_enabled: false,
+                adblock_enabled: false,
+                ..AppSettings::default()
+            }
+        );
+
+        let bookmark: Bookmark = serde_json::from_str(
+            r#"{"id":1,"url":"https://a.com","title":"A","folder":"Barre de favoris","created_at_ms":7}"#,
+        )
+        .unwrap();
+        assert_eq!(bookmark.folder_id, BOOKMARKS_BAR_FOLDER_ID);
+    }
+
+    #[test]
     fn windows_session_roundtrip_takes_priority_over_legacy_session() {
         let dir = tmpdir("windows-session");
         let storage = Storage::open_at(&dir).unwrap();
@@ -1018,6 +1304,178 @@ mod tests {
         assert!(!s.remove_bookmark(b.id).unwrap());
         assert!(s.list_bookmarks().unwrap().is_empty());
         assert!(s.add_bookmark("  ", "x", None, 1).is_err());
+    }
+
+    #[test]
+    fn bookmark_folders_are_nested_and_roots_are_protected() {
+        let s = Storage::open_in_memory().unwrap();
+        let roots = s.list_bookmark_folders().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(
+            (roots[0].id, roots[0].name.as_str()),
+            (BOOKMARKS_BAR_FOLDER_ID, BOOKMARKS_BAR_NAME)
+        );
+        assert_eq!(
+            (roots[1].id, roots[1].name.as_str()),
+            (OTHER_BOOKMARKS_FOLDER_ID, OTHER_BOOKMARKS_NAME)
+        );
+        for root in &roots {
+            assert_eq!(root.parent_id, None);
+            assert_eq!(root.created_at_ms, 0);
+            assert!(s.rename_bookmark_folder(root.id, "Nouveau nom").is_err());
+            assert!(s.delete_bookmark_folder(root.id).is_err());
+        }
+
+        let rust = s
+            .create_bookmark_folder("Rust", BOOKMARKS_BAR_FOLDER_ID, 10)
+            .unwrap();
+        let nested = s.create_bookmark_folder("Async", rust, 11).unwrap();
+        assert_eq!(s.create_bookmark_folder("Async", rust, 12).unwrap(), nested);
+        assert!(s.create_bookmark_folder("  ", rust, 13).is_err());
+        assert!(s.create_bookmark_folder("Sans parent", -1, 13).is_err());
+        let folders = s.list_bookmark_folders().unwrap();
+        assert_eq!(folders[0..2], roots);
+        assert_eq!(folders[2].parent_id, Some(BOOKMARKS_BAR_FOLDER_ID));
+        assert_eq!(
+            folders[3],
+            BookmarkFolder {
+                id: nested,
+                parent_id: Some(rust),
+                name: "Async".into(),
+                created_at_ms: 11,
+            }
+        );
+
+        let imported = s
+            .add_bookmark("https://rust-lang.org", "Rust", Some("Rust"), 14)
+            .unwrap();
+        assert_eq!(imported.folder_id, rust);
+        let nested_bookmark = s
+            .add_bookmark_in_folder("https://async.rs", "Async Rust", nested, 15)
+            .unwrap();
+        let outside = s
+            .add_bookmark("https://a.com", "A", Some(OTHER_BOOKMARKS_NAME), 16)
+            .unwrap();
+        s.rename_bookmark_folder(nested, "Asynchrone").unwrap();
+        assert_eq!(
+            s.search_bookmarks("Asynchrone", 10).unwrap()[0].id,
+            nested_bookmark
+        );
+        assert_eq!(
+            s.find_bookmark_by_url("https://async.rs")
+                .unwrap()
+                .unwrap()
+                .folder,
+            "Asynchrone"
+        );
+
+        s.delete_bookmark_folder(rust).unwrap();
+        assert_eq!(s.list_bookmark_folders().unwrap(), roots);
+        assert_eq!(s.list_bookmarks().unwrap(), vec![outside]);
+        assert!(!s.is_bookmarked("https://rust-lang.org"));
+        assert!(!s.is_bookmarked("https://async.rs"));
+    }
+
+    #[test]
+    fn bookmarks_can_be_updated_moved_and_deleted_in_groups() {
+        let s = Storage::open_in_memory().unwrap();
+        let folder = s
+            .create_bookmark_folder("Rust", BOOKMARKS_BAR_FOLDER_ID, 1)
+            .unwrap();
+        let a = s
+            .add_bookmark_in_folder("https://a.com", "A", folder, 2)
+            .unwrap();
+        let b = s
+            .add_bookmark_in_folder("https://b.com", "B", folder, 3)
+            .unwrap();
+        assert_eq!(
+            s.add_bookmark_in_folder("https://a.com", "Nouveau titre", folder, 4)
+                .unwrap(),
+            a
+        );
+        s.update_bookmark(b, "Titre modifié", BOOKMARKS_BAR_FOLDER_ID)
+            .unwrap();
+        let updated = s.find_bookmark_by_url(" https://b.com ").unwrap().unwrap();
+        assert_eq!(updated.title, "Titre modifié");
+        assert_eq!(updated.folder_id, BOOKMARKS_BAR_FOLDER_ID);
+        assert_eq!(updated.created_at_ms, 3);
+
+        assert!(s.move_bookmarks(&[a, b], -1).is_err());
+        assert!(s.update_bookmark(a, "Autre titre", -1).is_err());
+        assert_eq!(
+            s.move_bookmarks(&[a, b, b, -1], OTHER_BOOKMARKS_FOLDER_ID)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            s.move_bookmarks(&[a, b], OTHER_BOOKMARKS_FOLDER_ID)
+                .unwrap(),
+            0
+        );
+        let bookmarks = s.list_bookmarks().unwrap();
+        assert!(bookmarks
+            .iter()
+            .all(|bookmark| bookmark.folder_id == OTHER_BOOKMARKS_FOLDER_ID
+                && bookmark.folder == OTHER_BOOKMARKS_NAME));
+        assert_eq!(bookmarks[1].title, "Nouveau titre");
+        assert_eq!(bookmarks[1].created_at_ms, 2);
+
+        assert_eq!(s.delete_bookmarks(&[a, a, b, -1]).unwrap(), 2);
+        assert_eq!(s.delete_bookmarks(&[]).unwrap(), 0);
+        assert!(s.find_bookmark_by_url("https://a.com").unwrap().is_none());
+        assert!(s.list_bookmarks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_old_bookmarks_and_can_reopen_the_database() {
+        let dir = tmpdir("bookmark-migration");
+        fs::create_dir_all(&dir).unwrap();
+        let conn = Connection::open(dir.join("history.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL UNIQUE,
+                title TEXT NOT NULL,
+                folder TEXT NOT NULL DEFAULT 'Barre de favoris',
+                created_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO bookmarks(id, url, title, folder, created_at_ms) VALUES
+                (4, 'https://a.com', 'A', 'Barre de favoris', 10),
+                (5, 'https://b.com', 'B', 'Autres favoris', 20),
+                (6, 'https://c.com', 'C', 'Dev', 30);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let s = Storage::open_at(&dir).unwrap();
+        let bookmarks = s.list_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 3);
+        let folders = s.list_bookmark_folders().unwrap();
+        assert_eq!(folders.len(), 3);
+        let dev = &folders[2];
+        assert_eq!(dev.name, "Dev");
+        assert_eq!(dev.parent_id, Some(BOOKMARKS_BAR_FOLDER_ID));
+        let migrated: Vec<_> = bookmarks
+            .iter()
+            .map(|b| (b.id, b.folder_id, b.created_at_ms))
+            .collect();
+        assert_eq!(
+            migrated,
+            [
+                (6, dev.id, 30),
+                (5, OTHER_BOOKMARKS_FOLDER_ID, 20),
+                (4, BOOKMARKS_BAR_FOLDER_ID, 10)
+            ]
+        );
+        assert_eq!(s.move_bookmarks(&[5], dev.id).unwrap(), 1);
+        let bookmarks = s.list_bookmarks().unwrap();
+        drop(s);
+
+        let s = Storage::open_at(&dir).unwrap();
+        assert_eq!(s.list_bookmark_folders().unwrap(), folders);
+        assert_eq!(s.list_bookmarks().unwrap(), bookmarks);
+        drop(s);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

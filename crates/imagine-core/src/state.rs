@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-use crate::input::{classify_input, extract_monogram, InputIntent};
+use crate::input::{classify_input, classify_input_with_engine, extract_monogram, InputIntent};
 use crate::memory::MemoryPolicy;
 use crate::types::{
-    default_shortcuts, EngineKind, InternalPage, LayoutMode, Lifecycle, Shortcut, TabId, TabMeta, TabProtection,
+    default_shortcuts, AccentColor, EngineKind, FontSizeSetting, InternalPage, LayoutMode, Lifecycle,
+    SafeBrowsingMode, SearchEngineId, Shortcut, StartupBehavior, TabId, TabMeta, TabProtection,
     ThemeMode,
 };
 
@@ -18,10 +19,50 @@ pub struct AppSettings {
     pub search_engine_name: String,
     #[serde(default = "default_true")]
     pub sync_os_keychain: bool,
+    #[serde(default)]
+    pub accent: AccentColor,
+    #[serde(default)]
+    pub show_home_button: bool,
+    #[serde(default)]
+    pub show_downloads_button: bool,
+    #[serde(default = "default_true")]
+    pub show_bookmarks_bar: bool,
+    #[serde(default = "default_true")]
+    pub show_newtab_shortcuts: bool,
+    #[serde(default)]
+    pub newtab_tinted_bg: bool,
+    #[serde(default)]
+    pub search_engine: SearchEngineId,
+    #[serde(default = "default_true")]
+    pub autocomplete_urls: bool,
+    #[serde(default)]
+    pub font_size: FontSizeSetting,
+    #[serde(default = "default_zoom")]
+    pub default_zoom: u16,
+    #[serde(default = "default_true")]
+    pub block_third_party_cookies: bool,
+    #[serde(default)]
+    pub safe_browsing: SafeBrowsingMode,
+    #[serde(default = "default_true")]
+    pub always_https: bool,
+    #[serde(default)]
+    pub do_not_track: bool,
+    #[serde(default)]
+    pub startup_behavior: StartupBehavior,
+    #[serde(default = "default_language")]
+    pub language: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_zoom() -> u16 {
+    100
+}
+
+fn default_language() -> String {
+    "Français (France)".into()
 }
 
 impl Default for AppSettings {
@@ -34,7 +75,37 @@ impl Default for AppSettings {
             adblock_enabled: true,
             search_engine_name: "Google".to_string(),
             sync_os_keychain: true,
+            accent: AccentColor::default(),
+            show_home_button: false,
+            show_downloads_button: false,
+            show_bookmarks_bar: true,
+            show_newtab_shortcuts: true,
+            newtab_tinted_bg: false,
+            search_engine: SearchEngineId::default(),
+            autocomplete_urls: true,
+            font_size: FontSizeSetting::default(),
+            default_zoom: default_zoom(),
+            block_third_party_cookies: true,
+            safe_browsing: SafeBrowsingMode::default(),
+            always_https: true,
+            do_not_track: false,
+            startup_behavior: StartupBehavior::default(),
+            language: default_language(),
         }
+    }
+}
+
+impl AppSettings {
+    pub fn reset_appearance_defaults(&mut self) {
+        let defaults = Self::default();
+        self.theme = defaults.theme;
+        self.accent = defaults.accent;
+        self.layout = defaults.layout;
+        self.show_home_button = defaults.show_home_button;
+        self.show_downloads_button = defaults.show_downloads_button;
+        self.show_bookmarks_bar = defaults.show_bookmarks_bar;
+        self.show_newtab_shortcuts = defaults.show_newtab_shortcuts;
+        self.newtab_tinted_bg = defaults.newtab_tinted_bg;
     }
 }
 
@@ -99,7 +170,8 @@ impl BrowserState {
 
     /// Ouvre et active un onglet à partir d'une saisie (URL, recherche ou page interne).
     pub fn open_url_in_new_tab(&mut self, raw: &str, now_ms: u64) -> TabId {
-        self.insert_tab(classify_input(raw), now_ms)
+        let intent = classify_input_with_engine(raw, self.settings.search_engine);
+        self.insert_tab(intent, now_ms)
     }
 
     fn insert_tab(&mut self, intent: InputIntent, now_ms: u64) -> TabId {
@@ -287,7 +359,7 @@ impl BrowserState {
     /// Navigue l'onglet actif selon la saisie ; renvoie l'intention résolue.
     pub fn navigate_active(&mut self, raw: &str, now_ms: u64) -> Option<InputIntent> {
         let id = self.active_tab?;
-        let intent = classify_input(raw);
+        let intent = classify_input_with_engine(raw, self.settings.search_engine);
         let (url, engine, title) = match &intent {
             InputIntent::Internal(p) => (p.url().to_string(), EngineKind::Native, internal_title(*p).to_string()),
             InputIntent::DirectUrl(u) => (u.clone(), EngineKind::WebView, String::new()),
@@ -510,6 +582,56 @@ mod tests {
         assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
         assert_eq!(s.settings.search_engine_name, "Google");
+    }
+
+    #[test]
+    fn reset_appearance_restores_only_appearance_defaults() {
+        let expected = AppSettings {
+            search_engine: SearchEngineId::Qwant,
+            default_zoom: 110,
+            font_size: FontSizeSetting::Large,
+            do_not_track: true,
+            startup_behavior: StartupBehavior::NewTab,
+            language: "English".into(),
+            ..AppSettings::default()
+        };
+        let mut settings = AppSettings {
+            theme: ThemeMode::Dark,
+            accent: AccentColor::Green,
+            layout: LayoutMode::Vertical,
+            show_home_button: true,
+            show_downloads_button: true,
+            show_bookmarks_bar: false,
+            show_newtab_shortcuts: false,
+            newtab_tinted_bg: true,
+            ..expected.clone()
+        };
+        settings.reset_appearance_defaults();
+        assert_eq!(settings, expected);
+    }
+
+    #[test]
+    fn navigation_uses_the_configured_search_engine() {
+        let mut state = BrowserState::new_with_defaults(0);
+        state.settings.search_engine = SearchEngineId::Bing;
+        let id = state.open_url_in_new_tab("rust lang", 1);
+        assert_eq!(
+            state.tab(id).unwrap().url,
+            "https://www.bing.com/search?q=rust+lang",
+        );
+
+        state.settings.search_engine = SearchEngineId::DuckDuckGo;
+        assert_eq!(
+            state.navigate_active("rust lang", 2),
+            Some(InputIntent::Search {
+                query: "rust lang".into(),
+                url: "https://duckduckgo.com/?q=rust+lang".into(),
+            }),
+        );
+        assert_eq!(
+            state.tab(id).unwrap().url,
+            "https://duckduckgo.com/?q=rust+lang",
+        );
     }
 
     #[test]

@@ -37,6 +37,172 @@ pub enum ResolvedTheme {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum AccentColor {
+    #[default]
+    Rust,
+    Blue,
+    Green,
+    Purple,
+    Raspberry,
+    Graphite,
+}
+
+impl AccentColor {
+    pub const ALL: [Self; 6] = [
+        Self::Rust,
+        Self::Blue,
+        Self::Green,
+        Self::Purple,
+        Self::Raspberry,
+        Self::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rouille",
+            Self::Blue => "Bleu",
+            Self::Green => "Vert",
+            Self::Purple => "Violet",
+            Self::Raspberry => "Framboise",
+            Self::Graphite => "Graphite",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SearchEngineId {
+    #[default]
+    Google,
+    Bing,
+    DuckDuckGo,
+    Qwant,
+}
+
+impl SearchEngineId {
+    pub const ALL: [Self; 4] = [Self::Google, Self::Bing, Self::DuckDuckGo, Self::Qwant];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Bing => "Bing",
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Qwant => "Qwant",
+        }
+    }
+
+    pub fn domain(self) -> &'static str {
+        match self {
+            Self::Google => "google.com",
+            Self::Bing => "bing.com",
+            Self::DuckDuckGo => "duckduckgo.com",
+            Self::Qwant => "qwant.com",
+        }
+    }
+
+    pub fn monogram(self) -> &'static str {
+        match self {
+            Self::Google => "G",
+            Self::Bing => "B",
+            Self::DuckDuckGo => "D",
+            Self::Qwant => "Q",
+        }
+    }
+
+    pub fn search_url(self, query: &str) -> String {
+        let base = match self {
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Qwant => "https://www.qwant.com/?q=",
+        };
+        let mut url = String::with_capacity(base.len() + query.len());
+        url.push_str(base);
+        // Conserve les caractères non réservés de RFC 3986 et encode l'espace en `+`.
+        for byte in query.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    url.push(char::from(byte));
+                }
+                b' ' => url.push('+'),
+                _ => url.push_str(&format!("%{byte:02X}")),
+            }
+        }
+        url
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum FontSizeSetting {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    VeryLarge,
+}
+
+impl FontSizeSetting {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Petite",
+            Self::Medium => "Moyenne (recommandée)",
+            Self::Large => "Grande",
+            Self::VeryLarge => "Très grande",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Small => Self::Medium,
+            Self::Medium => Self::Large,
+            Self::Large => Self::VeryLarge,
+            Self::VeryLarge => Self::Small,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SafeBrowsingMode {
+    #[default]
+    Standard,
+    Enhanced,
+    Off,
+}
+
+impl SafeBrowsingMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Protection standard",
+            Self::Enhanced => "Protection renforcée",
+            Self::Off => "Aucune protection",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Enhanced,
+            Self::Enhanced => Self::Off,
+            Self::Off => Self::Standard,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum StartupBehavior {
+    #[default]
+    RestoreSession,
+    NewTab,
+}
+
+impl StartupBehavior {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RestoreSession => "Reprendre là où vous vous êtes arrêté",
+            Self::NewTab => "Ouvrir la page Nouvel onglet",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InternalPage {
     NewTab,
@@ -68,9 +234,9 @@ impl InternalPage {
         match u.as_str() {
             "imagine://newtab" => Some(InternalPage::NewTab),
             "imagine://memory" => Some(InternalPage::Memory),
-            "imagine://settings" => Some(InternalPage::Settings),
+            "imagine://settings" | "imagine://parametres" => Some(InternalPage::Settings),
             "imagine://history" => Some(InternalPage::History),
-            "imagine://bookmarks" => Some(InternalPage::Bookmarks),
+            "imagine://bookmarks" | "imagine://favoris" => Some(InternalPage::Bookmarks),
             "imagine://passwords" => Some(InternalPage::Passwords),
             "imagine://downloads" => Some(InternalPage::Downloads),
             "imagine://import" => Some(InternalPage::Import),
@@ -189,12 +355,29 @@ pub struct TabMeta {
     pub zoom_factor: f64,
 }
 
+pub const BOOKMARKS_BAR_FOLDER_ID: i64 = 1;
+pub const OTHER_BOOKMARKS_FOLDER_ID: i64 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkFolder {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub created_at_ms: u64,
+}
+
+fn default_bookmarks_bar_id() -> i64 {
+    BOOKMARKS_BAR_FOLDER_ID
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     pub id: i64,
     pub url: String,
     pub title: String,
     pub folder: String,
+    #[serde(default = "default_bookmarks_bar_id")]
+    pub folder_id: i64,
     pub created_at_ms: u64,
 }
 
@@ -251,6 +434,38 @@ mod tests {
         assert_eq!(InternalPage::from_url("imagine://bookmarks/"), Some(InternalPage::Bookmarks));
         assert_eq!(InternalPage::from_url("IMAGINE://Passwords"), Some(InternalPage::Passwords));
         assert_eq!(InternalPage::from_url("imagine://downloads"), Some(InternalPage::Downloads));
+        assert_eq!(
+            InternalPage::from_url("IMAGINE://PARAMETRES/"),
+            Some(InternalPage::Settings),
+        );
+        assert_eq!(
+            InternalPage::from_url("imagine://favoris"),
+            Some(InternalPage::Bookmarks),
+        );
+    }
+
+    #[test]
+    fn accent_colors_match_the_available_choices() {
+        assert_eq!(
+            AccentColor::ALL.map(AccentColor::label),
+            ["Rouille", "Bleu", "Vert", "Violet", "Framboise", "Graphite"],
+        );
+    }
+
+    #[test]
+    fn search_engines_match_the_available_choices() {
+        assert_eq!(
+            SearchEngineId::ALL.map(SearchEngineId::label),
+            ["Google", "Bing", "DuckDuckGo", "Qwant"],
+        );
+        assert_eq!(
+            SearchEngineId::ALL.map(SearchEngineId::domain),
+            ["google.com", "bing.com", "duckduckgo.com", "qwant.com"],
+        );
+        assert_eq!(
+            SearchEngineId::ALL.map(SearchEngineId::monogram),
+            ["G", "B", "D", "Q"],
+        );
     }
 
     #[test]

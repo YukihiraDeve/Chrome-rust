@@ -1,0 +1,1051 @@
+//! Navigation, réglages et recherche de la page imagine://settings.
+
+use std::borrow::Cow;
+
+use imagine_core::{InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, ThemeMode};
+use imagine_engine::Rect;
+use imagine_gpu::{FontWeight, Quad, TextAlign};
+
+use crate::customize::draw_switch;
+use crate::draw::{approx_text_width, r, Painter};
+use crate::layout::RenderInput;
+use crate::menu::bookmarks_bar_shortcut;
+use crate::pages::{
+    append_page_view, bookmark_outline, fit_label, inset_x, page_painter, search_field, search_key,
+    small_button, split_page, PAGE_NAV_BREAKPOINT,
+};
+use crate::state::{SettingsSection, UiAction};
+use crate::theme::ThemePalette;
+
+use SettingsSection::{
+    About, Appearance, Bookmarks, Downloads, General, Languages, Privacy, SearchEngine,
+};
+
+const SECTIONS: [(SettingsSection, &str, &str, &str); 8] = [
+    (General, "Général", "Général", "☷"),
+    (SearchEngine, "Moteur de recherche", "Recherche", "⌕"),
+    (Appearance, "Apparence", "Apparence", "◐"),
+    (Bookmarks, "Favoris", "Favoris", "♧"),
+    (
+        Privacy,
+        "Confidentialité et sécurité",
+        "Confidentialité",
+        "♢",
+    ),
+    (Downloads, "Téléchargements", "Téléchargements", "↓"),
+    (Languages, "Langues", "Langues", "◎"),
+    (About, "À propos d'Imagine", "À propos", "ⓘ"),
+];
+const ROW_H: f32 = 60.0;
+const STACKED_ROW_H: f32 = 84.0;
+const GROUP_GAP: f32 = 22.0;
+
+/// Borne pour les appelants qui ne possèdent que le rectangle. Le rendu borne
+/// ensuite le défilement à la hauteur réelle de la section ou des résultats.
+pub fn settings_scroll_limit(rc: Rect) -> f32 {
+    (3_600.0 - rc.height).max(0.0)
+}
+
+pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    if rc.width < 24.0 || rc.height < 20.0 {
+        return;
+    }
+    let compact = rc.width < PAGE_NAV_BREAKPOINT;
+    let columns = if (210.0..380.0).contains(&rc.width) {
+        2
+    } else {
+        4
+    };
+    let nav_height = (76.0 + 26.0 * (SECTIONS.len() / columns) as f32).min(rc.height * 0.53);
+    let (nav, view) = split_page(rc, nav_height);
+    let mut sidebar = page_painter(p, input);
+    draw_navigation(&mut sidebar, input, nav, compact, columns);
+    append_page_view(p, sidebar, nav);
+    if view.height < 12.0 {
+        return;
+    }
+
+    let mut content = page_painter(p, input);
+    let mut col = inset_x(view, if compact { 16.0 } else { 46.0 });
+    col.width = col.width.min(584.0);
+    let mut y = col.y + 30.0_f32.min(view.height * 0.16);
+    let normalized = search_key(&input.ui.settings_search);
+    let terms: Vec<_> = normalized.split_whitespace().collect();
+    if terms.is_empty() {
+        let section = input.ui.settings_section;
+        let name = SECTIONS
+            .iter()
+            .find(|entry| entry.0 == section)
+            .map_or("", |entry| entry.1);
+        heading(&mut content, col, &mut y, name, subtitle(section));
+        draw_section(&mut content, input, col, &mut y, section, name, &terms);
+    } else {
+        heading(&mut content, col, &mut y, "Résultats de recherche", "");
+        let start = y;
+        for (section, name, _, _) in SECTIONS {
+            draw_section(&mut content, input, col, &mut y, section, name, &terms);
+        }
+        if y == start {
+            content.label(
+                r(col.x, y, col.width, 32.0),
+                "Aucun paramètre trouvé",
+                14.0,
+                p.pal.text_secondary,
+            );
+            y += 32.0;
+        }
+    }
+    let limit = (y + 6.0 - view.y - view.height).max(0.0);
+    content.translate(0.0, -input.ui.page_scroll_y.clamp(0.0, limit));
+    append_page_view(p, content, view);
+}
+
+fn draw_navigation(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    nav: Rect,
+    compact: bool,
+    columns: usize,
+) {
+    let pal = p.pal;
+    let inner = inset_x(nav, 11.0);
+    let title_h = if compact {
+        28.0_f32.min(nav.height * 0.24)
+    } else {
+        39.0
+    };
+    let search_h = if compact {
+        32.0_f32.min(nav.height * 0.28)
+    } else {
+        34.0
+    };
+    let top = nav.y + if compact { 3.0 } else { 9.0 };
+    let title = inset_x(r(inner.x, top, inner.width, title_h), 9.0);
+    p.text_ex(
+        title,
+        "Paramètres",
+        17.0,
+        pal.text_primary,
+        FontWeight::Bold,
+        TextAlign::Left,
+    );
+    let search = r(inner.x, top + title_h + 3.0, inner.width, search_h);
+    search_field(
+        p,
+        search,
+        &input.ui.settings_search,
+        "Rechercher un paramètre",
+        input.ui.settings_search_focused,
+        "",
+    );
+    p.hit(search, UiAction::FocusSettingsSearch);
+
+    let start = search.y + search.height + if compact { 4.0 } else { 12.0 };
+    let per_row = if compact { columns } else { 1 };
+    let step = ((nav.y + nav.height - start - 2.0) / (SECTIONS.len() / per_row) as f32)
+        .clamp(0.0, if compact { 26.0 } else { 35.5 });
+    let cell_w = inner.width / per_row as f32;
+    for (i, (section, name, short, icon)) in SECTIONS.into_iter().enumerate() {
+        let row = r(
+            inner.x + (i % per_row) as f32 * cell_w,
+            start + (i / per_row) as f32 * step,
+            cell_w - 1.0,
+            step - 2.0,
+        );
+        let action = UiAction::OpenSettingsSection(section);
+        let selected =
+            input.ui.settings_search.trim().is_empty() && section == input.ui.settings_section;
+        if selected || p.is_hovered(&action) {
+            p.quad(row, pal.surface_hover, 8.0);
+        }
+        let icon_color = if selected {
+            pal.accent_bright
+        } else {
+            pal.text_secondary
+        };
+        if compact && cell_w < 72.0 {
+            section_icon(p, row, section, icon, icon_color);
+        } else {
+            let icon_w = if compact { 22.0 } else { 34.0 };
+            section_icon(
+                p,
+                r(row.x, row.y, icon_w, row.height),
+                section,
+                icon,
+                icon_color,
+            );
+            let label = if compact { short } else { name };
+            let text = r(row.x + icon_w, row.y, row.width - icon_w - 3.0, row.height);
+            p.text_ex(
+                text,
+                label,
+                12.0,
+                pal.text_primary,
+                if selected {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
+                TextAlign::Left,
+            );
+        }
+        p.hit(row, action);
+    }
+    if compact {
+        p.separator_h(nav.x, nav.y + nav.height - 1.0, nav.width);
+    } else {
+        p.quad(
+            r(nav.x + nav.width - 1.0, nav.y, 1.0, nav.height),
+            pal.border,
+            0.0,
+        );
+    }
+}
+
+fn section_icon(
+    p: &mut Painter,
+    rc: Rect,
+    section: SettingsSection,
+    glyph: &str,
+    color: imagine_gpu::Color,
+) {
+    if rc.width >= 16.0 && rc.height >= 15.0 {
+        match section {
+            SearchEngine => p.magnifier(
+                rc.x + (rc.width - 15.0) / 2.0,
+                rc.y + (rc.height - 15.0) / 2.0,
+                color,
+            ),
+            Bookmarks => bookmark_outline(p, rc, color),
+            _ => p.centered(rc, glyph, 15.0, color, FontWeight::Medium),
+        }
+    }
+}
+
+fn subtitle(section: SettingsSection) -> &'static str {
+    match section {
+        Appearance => {
+            "Personnalisez l'aspect d'Imagine. Les changements s'appliquent immédiatement."
+        }
+        SearchEngine => {
+            "Choisissez le moteur utilisé dans la barre d'adresse et sur la page Nouvel onglet."
+        }
+        Privacy => "Contrôlez les données qu'Imagine conserve et ce que les sites peuvent faire.",
+        _ => "",
+    }
+}
+
+fn heading(p: &mut Painter, col: Rect, y: &mut f32, title: &str, detail: &str) {
+    let pal = p.pal;
+    p.text_ex(
+        r(col.x, *y, col.width, 34.0),
+        title,
+        23.0,
+        pal.text_primary,
+        FontWeight::Bold,
+        TextAlign::Left,
+    );
+    *y += 34.0;
+    if !detail.is_empty() {
+        let line_h = 17.0;
+        let lines = (approx_text_width(detail, 12.5) / col.width)
+            .ceil()
+            .clamp(1.0, 5.0);
+        p.list.push_text(
+            imagine_gpu::TextSpan::new(
+                col.x,
+                *y + 1.0,
+                col.width,
+                lines * line_h,
+                detail,
+                12.5,
+                pal.text_secondary,
+            )
+            .with_line_height(line_h)
+            .multiline(),
+        );
+        *y += lines * line_h;
+    }
+    *y += 23.0;
+}
+
+enum Control<'a> {
+    Switch(bool, UiAction),
+    Choice(Cow<'a, str>, UiAction),
+    Button(&'static str, UiAction),
+    Buttons([(&'static str, UiAction); 2]),
+    Stepper(usize),
+    Value(&'a str),
+}
+
+struct Setting<'a> {
+    title: &'static str,
+    detail: Cow<'a, str>,
+    control: Control<'a>,
+}
+
+impl<'a> Setting<'a> {
+    fn new(title: &'static str, detail: impl Into<Cow<'a, str>>, control: Control<'a>) -> Self {
+        Self {
+            title,
+            detail: detail.into(),
+            control,
+        }
+    }
+
+    fn matches(&self, terms: &[&str], section: &str) -> bool {
+        if terms.is_empty() {
+            return true;
+        }
+        let value = match &self.control {
+            Control::Choice(value, _) => value.as_ref(),
+            Control::Button(label, _) | Control::Value(label) => label,
+            _ => "",
+        };
+        matches(
+            terms,
+            section,
+            self.title,
+            &format!("{} {value}", self.detail),
+        )
+    }
+}
+
+enum Group<'a> {
+    Rows(Vec<Setting<'a>>),
+    Themes,
+    Layouts,
+    Engines,
+    About,
+}
+
+fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a>> {
+    use Control::{Button, Buttons, Choice, Stepper, Switch, Value};
+    use UiAction::OpenInternalPage;
+    let s = &input.browser.settings;
+    let row = Setting::new;
+    // Le formatage dynamique partage les mêmes lignes et règles de recherche.
+    let bookmarks_bar = || {
+        Setting::new(
+            "Afficher la barre de favoris",
+            format!("Raccourci : {}", bookmarks_bar_shortcut(input.platform)),
+            Switch(s.show_bookmarks_bar, UiAction::ToggleBookmarksBar),
+        )
+    };
+    let memory = || Button("Ouvrir", OpenInternalPage(InternalPage::Memory));
+    match section {
+        General => vec![Group::Rows(vec![
+            row(
+                "Au démarrage",
+                "Choisissez ce qu'Imagine ouvre au lancement",
+                Choice(
+                    s.startup_behavior.label().into(),
+                    UiAction::CycleStartupBehavior,
+                ),
+            ),
+            row(
+                "Mode Éco",
+                "Limite à 1 seule WebView active pour réduire la RAM",
+                Switch(
+                    s.memory_policy.max_live_webviews <= 1,
+                    UiAction::ToggleEcoMode,
+                ),
+            ),
+            row(
+                "WebViews vivantes (max)",
+                "Onglets web gardés prêts en mémoire",
+                Stepper(s.memory_policy.max_live_webviews),
+            ),
+            row(
+                "Moniteur Mémoire",
+                "Inspecter la mémoire par onglet et libérer la RAM",
+                memory(),
+            ),
+            row(
+                "Personnaliser Imagine",
+                "",
+                Button("Personnaliser", UiAction::OpenCustomize),
+            ),
+        ])],
+        SearchEngine => {
+            let engines = SearchEngineId::ALL;
+            let index = engines
+                .iter()
+                .position(|&engine| engine == s.search_engine)
+                .unwrap_or_default();
+            let next = engines[(index + 1) % engines.len()];
+            vec![
+                Group::Rows(vec![
+                    row(
+                        "Moteur par défaut",
+                        "Pour les recherches de la barre d'adresse",
+                        Choice(
+                            s.search_engine.label().into(),
+                            UiAction::SetSearchEngine(next),
+                        ),
+                    ),
+                    row(
+                        "Suggestions de recherche",
+                        "Affiche des propositions pendant la saisie",
+                        Switch(
+                            s.google_suggestions_enabled,
+                            UiAction::ToggleGoogleSuggestions,
+                        ),
+                    ),
+                    row(
+                        "Compléter les adresses",
+                        "Propose la fin des adresses déjà visitées",
+                        Switch(s.autocomplete_urls, UiAction::ToggleAutocompleteUrls),
+                    ),
+                ]),
+                Group::Engines,
+            ]
+        }
+        Appearance => vec![
+            Group::Themes,
+            Group::Layouts,
+            Group::Rows(vec![
+                bookmarks_bar(),
+                row(
+                    "Taille de la police",
+                    "S'applique aux pages qui ne la fixent pas",
+                    Choice(s.font_size.label().into(), UiAction::CycleFontSize),
+                ),
+                row(
+                    "Zoom par défaut",
+                    "Chaque site peut garder son propre zoom",
+                    Choice(
+                        format!("{} %", s.default_zoom).into(),
+                        UiAction::CycleDefaultZoom,
+                    ),
+                ),
+                Setting::new(
+                    "Couleur d'accent et barre d'outils",
+                    format!("Accent actuel : {}", s.accent.label()),
+                    Button("Personnaliser", UiAction::OpenCustomize),
+                ),
+            ]),
+        ],
+        Bookmarks => vec![Group::Rows(vec![
+            bookmarks_bar(),
+            row(
+                "Gestionnaire de favoris",
+                "Organisez vos favoris et vos dossiers",
+                Button("Ouvrir", OpenInternalPage(InternalPage::Bookmarks)),
+            ),
+            row(
+                "Importer ou exporter",
+                "",
+                Button("Ouvrir", OpenInternalPage(InternalPage::Import)),
+            ),
+        ])],
+        Privacy => vec![
+            Group::Rows(vec![
+                row(
+                    "Effacer les données de navigation",
+                    "Historique, cookies, images et fichiers en cache",
+                    Button("Effacer…", UiAction::ClearBrowsingData),
+                ),
+                row(
+                    "Cookies tiers",
+                    "Empêche les sites de vous suivre d'un site à l'autre",
+                    Choice(
+                        if s.block_third_party_cookies {
+                            "Bloqués"
+                        } else {
+                            "Autorisés"
+                        }
+                        .into(),
+                        UiAction::ToggleThirdPartyCookies,
+                    ),
+                ),
+                row(
+                    "Navigation sécurisée",
+                    "Avertit avant d'ouvrir un site dangereux",
+                    Choice(s.safe_browsing.label().into(), UiAction::CycleSafeBrowsing),
+                ),
+                row(
+                    "Bloqueur de traqueurs",
+                    "Bloque les domaines publicitaires et les traqueurs réseau",
+                    Switch(s.adblock_enabled, UiAction::ToggleAdblock),
+                ),
+                row(
+                    "Toujours utiliser HTTPS",
+                    "Prévient avant de charger un site non sécurisé",
+                    Switch(s.always_https, UiAction::ToggleAlwaysHttps),
+                ),
+                row(
+                    "Envoyer « Ne pas suivre »",
+                    "Demande aux sites de ne pas suivre votre navigation",
+                    Switch(s.do_not_track, UiAction::ToggleDoNotTrack),
+                ),
+            ]),
+            Group::Rows(vec![
+                row(
+                    "Autorisations des sites",
+                    "Position, caméra, micro, notifications",
+                    Value(""),
+                ),
+                row(
+                    "Mots de passe et clés d'accès",
+                    "Gérés par le coffre et le trousseau du système",
+                    Button("›", OpenInternalPage(InternalPage::Passwords)),
+                ),
+                row(
+                    "Google Password Manager",
+                    "Exportez vos mots de passe Google en CSV puis importez-les",
+                    Buttons([
+                        ("Ouvrir Google", UiAction::OpenGooglePasswordManager),
+                        ("Importer CSV…", UiAction::ImportPasswordsCsv),
+                    ]),
+                ),
+            ]),
+        ],
+        Downloads => vec![Group::Rows(vec![
+            row(
+                "Bouton Téléchargements dans la barre d'outils",
+                "",
+                Switch(s.show_downloads_button, UiAction::ToggleDownloadsButton),
+            ),
+            row(
+                "Ouvrir les téléchargements",
+                "",
+                Button("Ouvrir", OpenInternalPage(InternalPage::Downloads)),
+            ),
+        ])],
+        Languages => vec![Group::Rows(vec![row(
+            "Langue d'interface",
+            "",
+            Value(&s.language),
+        )])],
+        About => vec![Group::About],
+    }
+}
+
+fn matches(terms: &[&str], section: &str, title: &str, detail: &str) -> bool {
+    if terms.is_empty() {
+        return true;
+    }
+    let text = search_key(&format!("{section} {title} {detail}"));
+    terms.iter().all(|term| text.contains(term))
+}
+
+fn draw_section(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    col: Rect,
+    y: &mut f32,
+    section: SettingsSection,
+    name: &str,
+    terms: &[&str],
+) {
+    let mut section_heading = !terms.is_empty();
+    for mut group in groups(input, section) {
+        let visible = match &mut group {
+            Group::Rows(rows) => {
+                rows.retain(|row| row.matches(terms, name));
+                !rows.is_empty()
+            }
+            Group::Themes => matches(terms, name, "Thème", "Système Clair Sombre"),
+            Group::Layouts => matches(
+                terms,
+                name,
+                "Disposition des onglets",
+                "Horizontale Verticale",
+            ),
+            Group::Engines => SearchEngineId::ALL
+                .into_iter()
+                .any(|engine| engine_matches(engine, name, terms)),
+            Group::About => matches(
+                terms,
+                name,
+                "Imagine",
+                "Version Navigateur Rust Moniteur Mémoire",
+            ),
+        };
+        if !visible {
+            continue;
+        }
+        if section_heading {
+            group_title(p, col, y, name, 15.0);
+            section_heading = false;
+        }
+        match group {
+            Group::Rows(rows) => draw_rows(p, col, y, &rows),
+            Group::Themes => draw_previews(p, input, col, y, true),
+            Group::Layouts => draw_previews(p, input, col, y, false),
+            Group::Engines => draw_engines(p, input, col, y, name, terms),
+            Group::About => draw_about(p, col, y),
+        }
+        *y += GROUP_GAP;
+    }
+}
+
+fn group_title(p: &mut Painter, col: Rect, y: &mut f32, title: &str, size: f32) {
+    p.text_ex(
+        r(col.x, *y, col.width, 25.0),
+        title,
+        size,
+        p.pal.text_primary,
+        FontWeight::SemiBold,
+        TextAlign::Left,
+    );
+    *y += 28.0;
+}
+
+fn draw_rows(p: &mut Painter, col: Rect, y: &mut f32, rows: &[Setting<'_>]) {
+    let pal = p.pal;
+    let row_h = if col.width < 365.0 {
+        STACKED_ROW_H
+    } else {
+        ROW_H
+    };
+    p.bordered(
+        r(col.x, *y, col.width, row_h * rows.len() as f32),
+        pal.content_bg,
+        11.0,
+        pal.border,
+    );
+    for (i, setting) in rows.iter().enumerate() {
+        if i > 0 {
+            p.separator_h(col.x + 1.0, *y, col.width - 2.0);
+        }
+        draw_row(p, r(col.x, *y, col.width, row_h), setting);
+        *y += row_h;
+    }
+}
+
+fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
+    let pal = p.pal;
+    let row = inset_x(rc, 19.0);
+    let compact = rc.height == STACKED_ROW_H;
+    let wanted = match &setting.control {
+        Control::Switch(..) => 38.0,
+        Control::Choice(value, _) => (approx_text_width(value, 12.0) + 35.0).max(184.0),
+        Control::Button("›", _) => 30.0,
+        Control::Button(label, _) => approx_text_width(label, 12.0) + 29.0,
+        Control::Buttons(_) => 222.0,
+        Control::Stepper(_) => 100.0,
+        Control::Value(value) => approx_text_width(value, 12.0) + 8.0,
+    };
+    let control_w = wanted.min(if compact { row.width } else { row.width * 0.47 });
+    let text_w = if compact {
+        row.width
+    } else {
+        row.width - control_w - 10.0
+    };
+    let title_y = row.y
+        + if compact {
+            5.0
+        } else if setting.detail.is_empty() {
+            19.0
+        } else {
+            9.0
+        };
+    let title = r(row.x, title_y, text_w, 22.0);
+    p.text_ex(
+        title,
+        &fit_label(setting.title, title.width, 13.0),
+        13.0,
+        pal.text_primary,
+        FontWeight::SemiBold,
+        TextAlign::Left,
+    );
+    let detail = r(title.x, title.y + 19.0, title.width, 20.0);
+    p.label(
+        detail,
+        &fit_label(&setting.detail, detail.width, 12.0),
+        12.0,
+        pal.text_secondary,
+    );
+
+    let control = r(
+        row.x + row.width - control_w,
+        row.y + if compact { 47.0 } else { 13.0 },
+        control_w,
+        34.0,
+    );
+    match &setting.control {
+        Control::Switch(on, action) => {
+            if control.width >= 38.0 {
+                draw_switch(p, r(control.x, control.y + 6.0, 38.0, 22.0), *on, true);
+            }
+            p.hit(control, action.clone());
+        }
+        Control::Choice(value, action) => {
+            let fill = if p.is_hovered(action) {
+                pal.surface_hover
+            } else {
+                pal.content_bg
+            };
+            p.bordered(control, fill, 8.0, pal.border_strong);
+            let label = r(
+                control.x + 12.0,
+                control.y,
+                control.width - 38.0,
+                control.height,
+            );
+            p.label(
+                label,
+                &fit_label(value, label.width, 12.0),
+                12.0,
+                pal.text_primary,
+            );
+            if control.width >= 25.0 {
+                p.centered(
+                    r(
+                        control.x + control.width - 26.0,
+                        control.y,
+                        23.0,
+                        control.height,
+                    ),
+                    "⌄",
+                    14.0,
+                    pal.text_secondary,
+                    FontWeight::Regular,
+                );
+            }
+            p.hit(control, action.clone());
+        }
+        Control::Button("›", action) => {
+            p.icon_button(control, "›", pal.text_secondary, action.clone())
+        }
+        Control::Button(text, action) => small_button(
+            p,
+            control,
+            &fit_label(text, control.width - 8.0, 12.0),
+            action.clone(),
+        ),
+        Control::Buttons(buttons) => {
+            let width = (control.width - 6.0).max(0.0) / 2.0;
+            for (i, (text, action)) in buttons.iter().enumerate() {
+                let button = r(
+                    control.x + i as f32 * (width + 6.0),
+                    control.y,
+                    width,
+                    control.height,
+                );
+                small_button(
+                    p,
+                    button,
+                    &fit_label(text, width - 8.0, 12.0),
+                    action.clone(),
+                );
+            }
+        }
+        Control::Stepper(count) => {
+            let width = 30.0_f32.min(control.width / 3.0);
+            small_button(
+                p,
+                r(control.x, control.y, width, control.height),
+                "−",
+                UiAction::AdjustMaxLiveWebviews(-1),
+            );
+            p.centered(
+                r(
+                    control.x + width,
+                    control.y,
+                    control.width - width * 2.0,
+                    control.height,
+                ),
+                &count.to_string(),
+                13.0,
+                pal.text_primary,
+                FontWeight::Medium,
+            );
+            small_button(
+                p,
+                r(
+                    control.x + control.width - width,
+                    control.y,
+                    width,
+                    control.height,
+                ),
+                "+",
+                UiAction::AdjustMaxLiveWebviews(1),
+            );
+        }
+        Control::Value(value) => p.text_ex(
+            control,
+            &fit_label(value, control.width, 12.0),
+            12.0,
+            pal.text_secondary,
+            FontWeight::Regular,
+            TextAlign::Right,
+        ),
+    }
+}
+
+enum Preview {
+    Theme(ThemeMode),
+    Layout(LayoutMode),
+}
+
+fn draw_previews(p: &mut Painter, input: &RenderInput<'_>, col: Rect, y: &mut f32, themes: bool) {
+    let pal = p.pal;
+    let items = if themes {
+        group_title(p, col, y, "Thème", 12.5);
+        vec![
+            ("Système", Preview::Theme(ThemeMode::System)),
+            ("Clair", Preview::Theme(ThemeMode::Light)),
+            ("Sombre", Preview::Theme(ThemeMode::Dark)),
+        ]
+    } else {
+        group_title(p, col, y, "Disposition des onglets", 12.5);
+        vec![
+            ("Horizontale", Preview::Layout(LayoutMode::Horizontal)),
+            ("Verticale", Preview::Layout(LayoutMode::Vertical)),
+        ]
+    };
+    let gap = 12.0_f32.min(col.width / 12.0);
+    let width = (col.width - 2.0 * gap) / 3.0;
+    let height = if col.width < 260.0 { 74.0 } else { 100.0 };
+    for (i, (label, preview)) in items.into_iter().enumerate() {
+        let (action, selected) = match preview {
+            Preview::Theme(theme) => (
+                UiAction::SetTheme(theme),
+                input.browser.settings.theme == theme,
+            ),
+            Preview::Layout(layout) => (
+                UiAction::SetLayout(layout),
+                input.browser.settings.layout == layout,
+            ),
+        };
+        let card = r(col.x + i as f32 * (width + gap), *y, width, height);
+        let fill = if p.is_hovered(&action) {
+            pal.surface_hover
+        } else {
+            pal.content_bg
+        };
+        let border = if selected { pal.accent } else { pal.border };
+        p.push_quad(
+            Quad::rounded(card.x, card.y, card.width, card.height, fill, 10.0)
+                .with_border(border, if selected { 2.0 } else { 1.0 }),
+        );
+        let inner = inset_x(card, 9.0);
+        let mini = r(inner.x, inner.y + 9.0, inner.width, card.height - 41.0);
+        match preview {
+            Preview::Theme(ThemeMode::System) => {
+                let half = mini.width / 2.0;
+                preview_window(
+                    p,
+                    r(mini.x, mini.y, half, mini.height),
+                    ResolvedTheme::Light,
+                    LayoutMode::Horizontal,
+                );
+                preview_window(
+                    p,
+                    r(mini.x + half, mini.y, half, mini.height),
+                    ResolvedTheme::Dark,
+                    LayoutMode::Horizontal,
+                );
+            }
+            Preview::Theme(theme) => preview_window(
+                p,
+                mini,
+                if theme == ThemeMode::Light {
+                    ResolvedTheme::Light
+                } else {
+                    ResolvedTheme::Dark
+                },
+                LayoutMode::Horizontal,
+            ),
+            Preview::Layout(mode) => preview_window(p, mini, input.theme, mode),
+        }
+        let check_w = if selected && inner.width >= 35.0 {
+            15.0
+        } else {
+            0.0
+        };
+        let label_rect = r(
+            inner.x,
+            mini.y + mini.height + 3.0,
+            inner.width - check_w,
+            25.0,
+        );
+        p.label(
+            label_rect,
+            &fit_label(label, label_rect.width, 12.0),
+            12.0,
+            pal.text_primary,
+        );
+        if check_w > 0.0 {
+            p.centered(
+                r(inner.x + inner.width - check_w, label_rect.y, check_w, 25.0),
+                "✓",
+                14.0,
+                pal.accent,
+                FontWeight::Bold,
+            );
+        }
+        p.hit(card, action);
+    }
+    *y += height;
+}
+
+fn preview_window(p: &mut Painter, rc: Rect, theme: ResolvedTheme, layout: LayoutMode) {
+    let pal = ThemePalette::for_theme(theme);
+    let edge = if p.pal.content_bg == pal.content_bg {
+        pal.surface_alt
+    } else {
+        pal.chrome_bg
+    };
+    let chrome = match layout {
+        LayoutMode::Horizontal => r(rc.x, rc.y, rc.width, 12.0_f32.min(rc.height)),
+        LayoutMode::Vertical => r(rc.x, rc.y, 20.0_f32.min(rc.width / 4.0), rc.height),
+    };
+    p.quad(rc, edge, 6.0);
+    p.quad(chrome, pal.border_strong, 5.0);
+    let content = match layout {
+        LayoutMode::Horizontal => r(
+            rc.x + 5.0,
+            rc.y + chrome.height + 4.0,
+            rc.width - 10.0,
+            rc.height - chrome.height - 9.0,
+        ),
+        LayoutMode::Vertical => r(
+            rc.x + chrome.width + 5.0,
+            rc.y + 5.0,
+            rc.width - chrome.width - 10.0,
+            rc.height - 10.0,
+        ),
+    };
+    p.quad(content, pal.content_bg, 3.0);
+}
+
+fn engine_matches(engine: SearchEngineId, section: &str, terms: &[&str]) -> bool {
+    matches(
+        terms,
+        section,
+        "Moteurs disponibles",
+        &format!("{} {}", engine.label(), engine.domain()),
+    )
+}
+
+fn draw_engines(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    col: Rect,
+    y: &mut f32,
+    section: &str,
+    terms: &[&str],
+) {
+    let pal = p.pal;
+    let engines: Vec<_> = SearchEngineId::ALL
+        .into_iter()
+        .filter(|&engine| engine_matches(engine, section, terms))
+        .collect();
+    if engines.is_empty() {
+        return;
+    }
+    group_title(p, col, y, "Moteurs disponibles", 14.0);
+    let current = input.browser.settings.search_engine;
+    let row_h = 52.0;
+    p.bordered(
+        r(col.x, *y, col.width, row_h * engines.len() as f32),
+        pal.content_bg,
+        11.0,
+        pal.border,
+    );
+    for (i, engine) in engines.into_iter().enumerate() {
+        let row = r(col.x + 1.0, *y, col.width - 2.0, row_h);
+        let action = UiAction::SetSearchEngine(engine);
+        let active = engine == current;
+        if i > 0 {
+            p.separator_h(row.x, row.y, row.width);
+        }
+        if p.is_hovered(&action) {
+            p.quad(
+                r(row.x, row.y + 1.0, row.width, row.height - 1.0),
+                pal.surface_hover,
+                8.0,
+            );
+        }
+        let inner = inset_x(row, 19.0);
+        if inner.width >= 28.0 {
+            let radio = r(inner.x, inner.y + 19.0, 14.0, 14.0);
+            let color = if active { pal.accent } else { pal.text_muted };
+            p.bordered(radio, pal.content_bg, 7.0, color);
+            if active {
+                p.quad(r(radio.x + 3.0, radio.y + 3.0, 8.0, 8.0), pal.accent, 4.0);
+            }
+        }
+        let mono_w = if inner.width >= 140.0 { 41.0 } else { 0.0 };
+        if mono_w > 0.0 {
+            p.monogram(
+                r(inner.x + 27.0, inner.y + 13.0, 26.0, 26.0),
+                engine.monogram(),
+                12.0,
+            );
+        }
+        let show_badge = active && inner.width >= 230.0;
+        let label = r(
+            inner.x + 23.0 + mono_w,
+            inner.y + 9.0,
+            inner.width - 23.0 - mono_w - if show_badge { 84.0 } else { 0.0 },
+            19.0,
+        );
+        p.text_ex(
+            label,
+            engine.label(),
+            13.0,
+            pal.text_primary,
+            FontWeight::SemiBold,
+            TextAlign::Left,
+        );
+        p.label(
+            r(label.x, label.y + 15.0, label.width, 18.0),
+            engine.domain(),
+            12.0,
+            pal.text_secondary,
+        );
+        if show_badge {
+            let badge = r(inner.x + inner.width - 76.0, inner.y + 16.0, 76.0, 20.0);
+            p.quad(badge, pal.accent_soft, 10.0);
+            p.centered(badge, "Par défaut", 11.0, pal.accent, FontWeight::Medium);
+        }
+        p.hit(row, action);
+        *y += row_h;
+    }
+}
+
+fn draw_about(p: &mut Painter, col: Rect, y: &mut f32) {
+    let pal = p.pal;
+    let card = inset_x(r(col.x, *y, col.width, 110.0), 16.0);
+    p.bordered(
+        r(col.x, *y, col.width, 110.0),
+        pal.content_bg,
+        11.0,
+        pal.border,
+    );
+    let logo_w = 48.0_f32.min(card.width);
+    p.logo(r(card.x, card.y + 12.0, logo_w, logo_w), 12.0, 18.0);
+    let text = r(
+        card.x + logo_w + 12.0,
+        card.y + 10.0,
+        card.width - logo_w - 12.0,
+        24.0,
+    );
+    p.text_ex(
+        text,
+        "Imagine",
+        17.0,
+        pal.text_primary,
+        FontWeight::Bold,
+        TextAlign::Left,
+    );
+    p.label(
+        r(text.x, text.y + 22.0, text.width, 21.0),
+        "Version 0.1.0 — Navigateur natif Rust (GPU + WebView + Mode Lecture)",
+        12.0,
+        pal.text_secondary,
+    );
+    let button = r(card.x, card.y + 68.0, 151.0_f32.min(card.width), 32.0);
+    small_button(
+        p,
+        button,
+        "Moniteur Mémoire",
+        UiAction::OpenInternalPage(InternalPage::Memory),
+    );
+    *y += 110.0;
+}

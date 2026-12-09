@@ -19,6 +19,19 @@ winit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 crossbeam-channel.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+wry = { workspace = true, features = ["devtools"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+objc2-web-kit = { workspace = true, features = ["WKSnapshotConfiguration"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
 
 [[bin]]
 name = "imagine-app"

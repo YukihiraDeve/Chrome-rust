@@ -1,6 +1,6 @@
 //! Palettes Clair / Sombre relevées sur les maquettes.
 
-use imagine_core::ResolvedTheme;
+use imagine_core::{AccentColor, ResolvedTheme};
 use imagine_gpu::Color;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -17,6 +17,9 @@ pub struct ThemePalette {
     pub border_strong: Color,
     pub accent: Color,
     pub accent_bright: Color,
+    pub accent_soft: Color,
+    pub newtab_tint_bg: Color,
+    pub danger: Color,
     pub text_primary: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
@@ -27,7 +30,20 @@ pub struct ThemePalette {
 
 impl ThemePalette {
     pub fn for_theme(theme: ResolvedTheme) -> Self {
+        Self::for_theme_and_accent(theme, AccentColor::Rust)
+    }
+
+    pub fn accent_swatch(theme: ResolvedTheme, accent: AccentColor) -> Color {
+        let colors = AccentColors::new(accent);
+        Color::from_hex(match theme {
+            ResolvedTheme::Light => colors.base,
+            ResolvedTheme::Dark => colors.dark_swatch,
+        })
+    }
+
+    pub fn for_theme_and_accent(theme: ResolvedTheme, accent: AccentColor) -> Self {
         let h = Color::from_hex;
+        let colors = AccentColors::new(accent);
         match theme {
             ResolvedTheme::Dark => Self {
                 chrome_bg: h(0x0F0F11),
@@ -40,14 +56,25 @@ impl ThemePalette {
                 overlay_selected: h(0x29292F),
                 border: h(0x2E2E33),
                 border_strong: h(0x3A3A42),
-                accent: h(0xC84B11),
-                accent_bright: h(0xE05A1B),
+                accent: h(if accent == AccentColor::Graphite {
+                    colors.dark_swatch
+                } else {
+                    colors.base
+                }),
+                accent_bright: h(colors.dark_swatch),
+                accent_soft: h(colors.dark_soft),
+                newtab_tint_bg: h(colors.dark_tint),
+                danger: h(0xF87171),
                 text_primary: h(0xF4F4F5),
                 text_secondary: h(0xA1A1AA),
                 text_muted: h(0x71717A),
                 badge_bg: h(0x26262B),
                 shadow: Color::from_hex_alpha(0x000000, 0.55),
-                on_accent: h(0xFFFFFF),
+                on_accent: h(if accent == AccentColor::Graphite {
+                    0x18181B
+                } else {
+                    0xFFFFFF
+                }),
             },
             ResolvedTheme::Light => Self {
                 chrome_bg: h(0xEFEFF1),
@@ -60,8 +87,11 @@ impl ThemePalette {
                 overlay_selected: h(0xF2F2F5),
                 border: h(0xE2E2E6),
                 border_strong: h(0xD4D4DA),
-                accent: h(0xC84B11),
-                accent_bright: h(0xE05A1B),
+                accent: h(colors.base),
+                accent_bright: h(colors.base),
+                accent_soft: h(colors.light_soft),
+                newtab_tint_bg: h(colors.light_tint),
+                danger: h(0xB91C1C),
                 text_primary: h(0x18181B),
                 text_secondary: h(0x6B6B73),
                 text_muted: h(0x8E8E96),
@@ -69,6 +99,36 @@ impl ThemePalette {
                 shadow: Color::from_hex_alpha(0x000000, 0.16),
                 on_accent: h(0xFFFFFF),
             },
+        }
+    }
+}
+
+struct AccentColors {
+    base: u32,
+    dark_swatch: u32,
+    light_soft: u32,
+    dark_soft: u32,
+    light_tint: u32,
+    dark_tint: u32,
+}
+
+impl AccentColors {
+    fn new(accent: AccentColor) -> Self {
+        let (base, dark_swatch, light_soft, dark_soft, light_tint, dark_tint) = match accent {
+            AccentColor::Rust => (0xC2410C, 0xFB7A3C, 0xFCEBE3, 0x422820, 0xFFF7F2, 0x2B201D),
+            AccentColor::Blue => (0x2563EB, 0x6EA0FF, 0xE8F0FF, 0x263654, 0xF2F6FF, 0x17223A),
+            AccentColor::Green => (0x15803D, 0x4ADE80, 0xE5F5EA, 0x203D2A, 0xF1FAF3, 0x182A20),
+            AccentColor::Purple => (0x7C3AED, 0xA98BFF, 0xF1EAFE, 0x34284E, 0xF8F3FF, 0x251C39),
+            AccentColor::Raspberry => (0xBE185D, 0xF472B6, 0xFCE7F3, 0x46253A, 0xFFF2F8, 0x2D1B29),
+            AccentColor::Graphite => (0x3F3F46, 0xD4D4D8, 0xEBEBEE, 0x35353C, 0xF6F6F8, 0x232327),
+        };
+        Self {
+            base,
+            dark_swatch,
+            light_soft,
+            dark_soft,
+            light_tint,
+            dark_tint,
         }
     }
 }

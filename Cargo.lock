@@ -1521,6 +1521,7 @@ dependencies = [
 name = "imagine-app"
 version = "0.1.0"
 dependencies = [
+ "block2 0.6.2",
  "crossbeam-channel",
  "imagine-core",
  "imagine-engine",
@@ -1531,9 +1532,17 @@ dependencies = [
  "imagine-search",
  "imagine-storage",
  "imagine-ui",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+ "rusqlite",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
+ "webview2-com",
+ "windows",
  "winit",
+ "wry",
 ]
 
 [[package]]

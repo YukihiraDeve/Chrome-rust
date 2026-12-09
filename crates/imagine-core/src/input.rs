@@ -1,25 +1,10 @@
-use crate::types::InternalPage;
+use crate::types::{InternalPage, SearchEngineId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputIntent {
     Internal(InternalPage),
     DirectUrl(String),
     Search { query: String, url: String },
-}
-
-const SEARCH_BASE: &str = "https://www.google.com/search?q=";
-
-/// Encodage pourcentage (RFC 3986 « unreserved » conservés, espace → `+`).
-fn encode_query(q: &str) -> String {
-    let mut out = String::with_capacity(q.len() * 2);
-    for b in q.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
 }
 
 fn is_local_host(host: &str) -> bool {
@@ -65,6 +50,10 @@ fn looks_like_host(host: &str) -> bool {
 }
 
 pub fn classify_input(raw: &str) -> InputIntent {
+    classify_input_with_engine(raw, SearchEngineId::Google)
+}
+
+pub fn classify_input_with_engine(raw: &str, engine: SearchEngineId) -> InputIntent {
     let s = raw.trim();
     if let Some(p) = InternalPage::from_url(s) {
         return InputIntent::Internal(p);
@@ -85,7 +74,10 @@ pub fn classify_input(raw: &str) -> InputIntent {
             return InputIntent::DirectUrl(format!("{scheme}://{s}"));
         }
     }
-    InputIntent::Search { query: s.to_string(), url: format!("{SEARCH_BASE}{}", encode_query(s)) }
+    InputIntent::Search {
+        query: s.to_string(),
+        url: engine.search_url(s),
+    }
 }
 
 /// Monogramme (1–2 lettres) pour un onglet.
@@ -175,6 +167,32 @@ mod tests {
         assert!(matches!(classify_input("rust"), InputIntent::Search { .. }));
         assert!(matches!(classify_input("bonjour.le monde"), InputIntent::Search { .. }));
         assert!(matches!(classify_input(""), InputIntent::Search { .. }));
+    }
+
+    #[test]
+    fn searches_use_the_selected_engine() {
+        for (engine, base) in SearchEngineId::ALL.into_iter().zip([
+            "https://www.google.com/search?q=",
+            "https://www.bing.com/search?q=",
+            "https://duckduckgo.com/?q=",
+            "https://www.qwant.com/?q=",
+        ]) {
+            assert_eq!(
+                classify_input_with_engine(" café & thé+ ", engine),
+                InputIntent::Search {
+                    query: "café & thé+".into(),
+                    url: format!("{base}caf%C3%A9+%26+th%C3%A9%2B"),
+                },
+            );
+            assert_eq!(
+                classify_input_with_engine("rust-lang.org", engine),
+                direct("https://rust-lang.org"),
+            );
+            assert_eq!(
+                classify_input_with_engine("imagine://favoris", engine),
+                InputIntent::Internal(InternalPage::Bookmarks),
+            );
+        }
     }
 
     #[test]

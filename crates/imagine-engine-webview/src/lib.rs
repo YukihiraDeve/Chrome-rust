@@ -5,10 +5,12 @@ pub mod find;
 pub mod ipc;
 pub mod macos_ram;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crossbeam_channel::Sender;
-use imagine_core::{EngineKind, TabId};
+use imagine_core::{AppSettings, EngineKind, FontSizeSetting, SafeBrowsingMode, TabId};
 use imagine_engine::{
     Composition, EngineError, EngineEvent, EngineResult, NavRequest, ReaderDocument, Rect,
     TabRenderer, ThrottleOutcome,
@@ -36,7 +38,7 @@ pub fn purge_memory_caches() {
 const MACOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 #[cfg(target_os = "windows")]
-const WINDOWS_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache,SpareRendererForSitePerProcess --disable-background-networking";
+const WINDOWS_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,SpareRendererForSitePerProcess";
 
 /// Conserve une fenêtre native pour les popups et les flux d'authentification.
 pub fn should_allow_popup(url: &str, has_explicit_size: bool) -> bool {
@@ -70,6 +72,11 @@ fn other<E: std::fmt::Display>(e: E) -> EngineError {
 }
 
 /// Contexte partagé : un seul profil (cookies/sessions) et un seul environnement WebView2.
+pub struct WebViewOptions<'a> {
+    pub settings: &'a AppSettings,
+    pub private: bool,
+}
+
 pub struct WebViewHub {
     context: WebContext,
     downloads_dir: PathBuf,
@@ -201,6 +208,34 @@ impl WebViewHub {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn clear_browsing_data(&self) -> EngineResult<()> {
+        use block2::RcBlock;
+        use objc2::MainThreadMarker;
+        use objc2_foundation::NSDate;
+        use objc2_web_kit::WKWebsiteDataStore;
+
+        let mtm = MainThreadMarker::new().ok_or_else(|| other("WebKit exige le thread principal"))?;
+        // SAFETY: Le magasin persistant et les objets de la requête restent valides durant l'appel.
+        unsafe {
+            WKWebsiteDataStore::defaultDataStore(mtm).removeDataOfTypes_modifiedSince_completionHandler(
+                &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                &NSDate::distantPast(),
+                &RcBlock::new(|| {}),
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn temporary_profile_view(&mut self, window: &winit::window::Window) -> EngineResult<WebView> {
+        WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_additional_browser_args(WINDOWS_BROWSER_ARGS)
+            .with_visible(false)
+            .build_as_child(window)
+            .map_err(other)
+    }
+
     /// Définit le dossier de destination des téléchargements.
     #[must_use]
     pub fn with_downloads_dir(mut self, dir: PathBuf) -> Self {
@@ -214,10 +249,18 @@ impl WebViewHub {
         window: &winit::window::Window,
         initial_url: &str,
         bounds: Rect,
-        adblock_enabled: bool,
+        options: WebViewOptions<'_>,
         event_tx: Sender<EngineEvent>,
     ) -> EngineResult<WebViewTabRenderer> {
+        let WebViewOptions { settings, private } = options;
+        #[cfg(not(target_os = "windows"))]
         let url = normalize_url(initial_url)?;
+        #[cfg(target_os = "windows")]
+        normalize_url(initial_url)?;
+        let adblock_enabled = settings.adblock_enabled;
+        let https_only = Rc::new(Cell::new(require_https(settings)));
+        let nav_https_only = Rc::clone(&https_only);
+        let popup_https_only = Rc::clone(&https_only);
 
         let tx_ipc = event_tx.clone();
         let tx_title = event_tx.clone();
@@ -229,10 +272,12 @@ impl WebViewHub {
         let downloads_dir = self.downloads_dir.clone();
 
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_incognito(private)
             .with_bounds(to_wry_rect(bounds))
             .with_autoplay(false)
-            .with_devtools(cfg!(debug_assertions))
+            .with_devtools(true)
             .with_initialization_script_for_main_only(build_init_script(false), false)
+            .with_initialization_script_for_main_only(document_preferences(settings.font_size, settings.do_not_track), true)
             .with_ipc_handler(move |req| {
                 if let Some(msg) = parse_ipc_message(req.body()) {
                     let _ = tx_ipc.send(msg.into_event(tab));
@@ -264,6 +309,12 @@ impl WebViewHub {
                 }
             })
             .with_navigation_handler(move |url| {
+                if nav_https_only.get() {
+                    if let Some(url) = secure_url(&url) {
+                        let _ = tx_nav.send(EngineEvent::SecureNavigationRequested { tab, url });
+                        return false;
+                    }
+                }
                 if adblock_enabled && is_blocked_tracker_url(&url) {
                     return false;
                 }
@@ -300,6 +351,12 @@ impl WebViewHub {
                 });
             })
             .with_new_window_req_handler(move |url, features| {
+                if popup_https_only.get() {
+                    if let Some(url) = secure_url(&url) {
+                        let _ = tx_new.send(EngineEvent::NewWindowRequested { tab, url });
+                        return NewWindowResponse::Deny;
+                    }
+                }
                 if should_allow_popup(&url, features.size.is_some()) {
                     return NewWindowResponse::Allow;
                 }
@@ -312,10 +369,7 @@ impl WebViewHub {
         if adblock_enabled {
             builder = builder.with_initialization_script(adblock::build_adblock_script());
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            builder = builder.with_url(&url);
-        }
+
         #[cfg(target_os = "macos")]
         {
             builder = builder
@@ -334,8 +388,15 @@ impl WebViewHub {
         } else {
             macos_ram::PendingNavigation::default()
         };
-        let renderer = WebViewTabRenderer {
+        let mut renderer = WebViewTabRenderer {
             webview,
+            #[cfg(target_os = "windows")]
+            private,
+            https_only,
+            font_size: settings.font_size,
+            do_not_track: settings.do_not_track,
+            #[cfg(target_os = "macos")]
+            cookie_rules: Rc::new(Default::default()),
             bounds,
             bounds_dirty: false,
             visible: true,
@@ -348,9 +409,115 @@ impl WebViewHub {
             #[cfg(target_os = "macos")]
             reattach_view: None,
         };
-        #[cfg(target_os = "macos")]
+        renderer.apply_preferences(settings);
+        #[cfg(not(target_os = "windows"))]
         renderer.load_url(&url)?;
+
         Ok(renderer)
+    }
+}
+
+fn require_https(settings: &AppSettings) -> bool {
+    settings.always_https || settings.safe_browsing == SafeBrowsingMode::Enhanced
+}
+
+fn secure_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw).ok()?;
+    if url.scheme() != "http" {
+        return None;
+    }
+    match url.host()? {
+        url::Host::Domain(host) if host == "localhost" || host.ends_with(".localhost") => return None,
+        url::Host::Ipv4(ip) if ip.is_loopback() => return None,
+        url::Host::Ipv6(ip) if ip.is_loopback() => return None,
+        _ => {}
+    }
+    url.set_scheme("https").ok()?;
+    Some(url.into())
+}
+
+fn document_preferences(font: FontSizeSetting, do_not_track: bool) -> String {
+    let px = match font {
+        FontSizeSetting::Small => 13,
+        FontSizeSetting::Medium => 0,
+        FontSizeSetting::Large => 19,
+        FontSizeSetting::VeryLarge => 22,
+    };
+    format!(r#"(() => {{
+        const apply = () => {{
+            const id = 'imagine-font-size';
+            let style = document.getElementById(id);
+            if ({px} === 0) {{ style?.remove(); return; }}
+            if (!style) {{
+                style = document.createElement('style');
+                style.id = id;
+                document.documentElement.append(style);
+            }}
+            style.textContent = 'html {{ font-size: {px}px !important }}';
+        }};
+        if (document.documentElement) apply();
+        else document.addEventListener('DOMContentLoaded', apply, {{once: true}});
+        Object.defineProperty(navigator, 'doNotTrack', {{value: {dnt}, configurable: true}});
+    }})();"#, dnt = if do_not_track { "'1'" } else { "null" })
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct CookieRules {
+    enabled: Cell<bool>,
+    compiling: Cell<bool>,
+    rule: std::cell::RefCell<Option<objc2::rc::Retained<objc2_web_kit::WKContentRuleList>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl CookieRules {
+    fn apply(self: &Rc<Self>, webview: &WebView, enabled: bool) {
+        use block2::RcBlock;
+        use objc2::rc::{Retained, Weak};
+        use objc2::MainThreadMarker;
+        use objc2_foundation::{NSError, NSString};
+        use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore};
+        use wry::WebViewExtMacOS;
+
+        if self.enabled.replace(enabled) == enabled {
+            return;
+        }
+        let manager = webview.manager();
+        if let Some(rule) = self.rule.borrow().as_ref() {
+            // SAFETY: Le contrôleur et la liste sont retenus, sur le thread principal.
+            unsafe {
+                if enabled { manager.addContentRuleList(rule) } else { manager.removeContentRuleList(rule) }
+            }
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new().filter(|_| enabled && !self.compiling.replace(true)) else { return };
+        let weak_rules = Rc::downgrade(self);
+        let manager = Weak::from_retained(&manager);
+        let callback = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
+            let (Some(rules), Some(manager)) = (weak_rules.upgrade(), manager.load()) else { return };
+            rules.compiling.set(false);
+            // SAFETY: WebKit fournit la liste et l'erreur pour la durée du callback.
+            unsafe {
+                if let Some(rule) = Retained::retain(list) {
+                    if rules.enabled.get() { manager.addContentRuleList(&rule); }
+                    rules.rule.replace(Some(rule));
+                } else if let Some(error) = error.as_ref() {
+                    tracing::warn!("règles cookies WebKit : {}", error.localizedDescription());
+                }
+            }
+        });
+        // SAFETY: Cette API WebKit s'exécute sur le thread principal et retient le bloc.
+        unsafe {
+            if let Some(store) = WKContentRuleListStore::defaultStore(mtm) {
+                store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                    Some(&NSString::from_str("imagine-third-party-cookies")),
+                    Some(&NSString::from_str(r#"[{"trigger":{"url-filter":".*","load-type":["third-party"]},"action":{"type":"block-cookies"}}]"#)),
+                    Some(&callback),
+                );
+            } else {
+                self.compiling.set(false);
+            }
+        }
     }
 }
 
@@ -393,6 +560,13 @@ const EXIT_FULLSCREEN_SCRIPT: &str = r#"(function() {
 
 pub struct WebViewTabRenderer {
     webview: WebView,
+    #[cfg(target_os = "windows")]
+    private: bool,
+    https_only: Rc<Cell<bool>>,
+    font_size: FontSizeSetting,
+    do_not_track: bool,
+    #[cfg(target_os = "macos")]
+    cookie_rules: Rc<CookieRules>,
     bounds: Rect,
     bounds_dirty: bool,
     visible: bool,
@@ -407,6 +581,37 @@ pub struct WebViewTabRenderer {
 }
 
 impl WebViewTabRenderer {
+    pub fn apply_preferences(&mut self, settings: &AppSettings) {
+        self.https_only.set(require_https(settings));
+        let changed = self.font_size != settings.font_size || self.do_not_track != settings.do_not_track;
+        self.font_size = settings.font_size;
+        self.do_not_track = settings.do_not_track;
+        if changed {
+            if let Err(e) = self.eval(&document_preferences(self.font_size, self.do_not_track)) {
+                tracing::warn!("préférences de page : {e}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use wry::WebViewExtMacOS;
+            // SAFETY: Les préférences sont celles de la WebView, sur le thread principal.
+            unsafe {
+                self.webview.webview().configuration().preferences()
+                    .setFraudulentWebsiteWarningEnabled(settings.safe_browsing != SafeBrowsingMode::Off);
+            }
+            self.cookie_rules.apply(&self.webview, settings.block_third_party_cookies);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn is_private(&self) -> bool {
+        self.private
+    }
+
+    pub fn native_view(&self) -> &WebView {
+        &self.webview
+    }
+
     pub fn is_throttled(&self) -> bool {
         self.throttled
     }
@@ -471,6 +676,7 @@ impl WebViewTabRenderer {
 
     /// À appeler quand la page a fini de charger : applique le scroll en attente.
     pub fn on_load_finished(&mut self) -> EngineResult<()> {
+        self.eval(&document_preferences(self.font_size, self.do_not_track))?;
         self.loading = false;
         if let Some(y) = self.pending_scroll.take() {
             self.restore_scroll(y)?;
@@ -483,6 +689,15 @@ impl WebViewTabRenderer {
     }
 
     fn load_url(&self, url: &str) -> EngineResult<()> {
+        let secure = self.https_only.get().then(|| secure_url(url)).flatten();
+        let url = secure.as_deref().unwrap_or(url);
+        #[cfg(target_os = "macos")]
+        if self.do_not_track && (url.starts_with("https://") || url.starts_with("http://")) {
+            self.pending_navigation.cancel();
+            let mut headers = wry::http::HeaderMap::new();
+            headers.insert("dnt", wry::http::HeaderValue::from_static("1"));
+            return self.webview.load_url_with_headers(url, headers).map_err(other);
+        }
         #[cfg(target_os = "macos")]
         if self.pending_navigation.defer(url)? {
             return Ok(());
@@ -516,6 +731,10 @@ impl TabRenderer for WebViewTabRenderer {
 
     fn reload(&mut self) -> EngineResult<()> {
         self.eval("window.location.reload();")
+    }
+
+    fn print_page(&mut self) -> EngineResult<()> {
+        self.eval("window.print();")
     }
 
     fn stop(&mut self) -> EngineResult<()> {
@@ -680,6 +899,26 @@ mod tests {
             false
         ));
         assert!(!should_allow_popup("mailto:someone@example.com", false));
+    }
+
+    #[test]
+    fn https_upgrade_handles_web_urls_and_preserves_local_development() {
+        assert_eq!(secure_url("http://example.org/a?b=c#d").as_deref(), Some("https://example.org/a?b=c#d"));
+        assert_eq!(secure_url("http://example.org:8080/a").as_deref(), Some("https://example.org:8080/a"));
+        for url in ["https://example.org", "http://localhost:3000", "http://127.0.0.1",
+            "http://[::1]:8080", "about:blank", "data:text/plain,bonjour"] {
+            assert_eq!(secure_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn privacy_and_font_preferences_control_the_document() {
+        let config = document_preferences(FontSizeSetting::Large, true);
+        assert!(config.contains("font-size: 19px !important"));
+        assert!(config.contains("value: '1'"));
+        let defaults = document_preferences(FontSizeSetting::Medium, false);
+        assert!(defaults.contains("style?.remove()"));
+        assert!(defaults.contains("value: null"));
     }
 
     #[test]

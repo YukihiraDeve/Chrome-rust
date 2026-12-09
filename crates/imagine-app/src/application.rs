@@ -25,7 +25,7 @@ use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
     TICK_IDLE,
 };
-use crate::tabs::{event_tab_id, restore_browser_with_id_base, session_from_browser, TabManager};
+use crate::tabs::{event_tab_id, open_tab, restore_browser_with_id_base, session_from_browser, TabManager};
 use crate::Args;
 
 pub struct App {
@@ -68,12 +68,12 @@ impl App {
             })
         }
         .map_err(|e| format!("stockage : {e}"))?;
-        let saved = if smoke {
+        let settings = storage.load_settings();
+        let saved = if smoke || settings.startup_behavior == imagine_core::StartupBehavior::NewTab {
             None
         } else {
             storage.load_windows_session()
         };
-        let settings = storage.load_settings();
         let shortcuts = storage.load_shortcuts();
         let mut sessions = saved.clone().map_or_else(Vec::new, |s| s.windows);
         let focused = saved
@@ -103,6 +103,7 @@ impl App {
         let (tx, rx) = crossbeam_channel::unbounded();
         let now = Instant::now();
         let imported_cookies_count = storage.count_imported_cookies();
+        let (page_tools_tx, page_tools_rx) = crossbeam_channel::unbounded();
         self.shared = Some(Shared {
             tabs: TabManager::new(hub, tx, rx),
             owner: HashMap::new(),
@@ -112,6 +113,9 @@ impl App {
             shortcuts,
             preferences_changed: false,
             bookmarks_changed: false,
+            history_changed: false,
+            bookmarks: Vec::new(),
+            bookmark_folders: Vec::new(),
             omnibox: OmniboxWorker::spawn(),
             memory: sample_memory(),
             quit: false,
@@ -125,9 +129,12 @@ impl App {
             last_import_report: None,
             imported_cookies_count,
             next_download_id: 1,
+            page_tools_tx,
+            page_tools_rx,
             pointer_drag: None,
             native_url_drag: None,
         });
+        self.shared.as_mut().expect("application initialisée").reload_bookmarks();
         self.register_window(WinState::new(1, window, surface, browser));
 
         let mut focus_key = 1;
@@ -229,6 +236,11 @@ impl App {
     fn bring_to_front(&mut self, index: usize) {
         for (i, win) in self.windows.iter_mut().enumerate() {
             if i != index {
+                if win.ui.bookmark_popover.is_some() {
+                    if let Some(shared) = self.shared.as_mut() {
+                        WindowContext::new(win, shared).dismiss_popups();
+                    }
+                }
                 win.close_popups();
                 win.destroy_overlay();
                 if win.dirty {
@@ -260,10 +272,17 @@ impl App {
             return;
         };
         match command {
-            WindowCommand::Open(url) => match self.make_window(el, None, None, url.is_some()) {
+            WindowCommand::Open { urls, private } => match self.make_window(el, None, None, !urls.is_empty()) {
                 Ok(mut win) => {
-                    if let Some(url) = url {
-                        win.browser.open_url_in_new_tab(&url, now_ms());
+                    win.is_private = private;
+                    if private {
+                        win.window.set_title("Imagine — Navigation privée");
+                    }
+                    for url in urls {
+                        open_tab(&mut win.browser, &url, now_ms());
+                    }
+                    if let Some(first) = win.browser.tabs.first() {
+                        win.browser.activate_tab(first.id, now_ms());
                     }
                     self.register_window(win);
                     self.show_window(self.windows.len() - 1);
@@ -350,8 +369,13 @@ impl App {
         if self.windows[index].browser.tab(tab).is_none() {
             return;
         }
+        let private = self.windows[index].is_private;
         match self.make_window(el, position, None, true) {
-            Ok(win) => {
+            Ok(mut win) => {
+                win.is_private = private;
+                if private {
+                    win.window.set_title("Imagine — Navigation privée");
+                }
                 let target = win.key;
                 self.windows.push(win);
                 if !self.move_tab_to_window(source, target, tab, None) {
@@ -372,7 +396,10 @@ impl App {
         let (Some(from), Some(to)) = (self.window_index(source), self.window_index(target)) else {
             return false;
         };
-        if from == to || self.windows[from].browser.tab(tab).is_none() {
+        if from == to
+            || self.windows[from].is_private != self.windows[to].is_private
+            || self.windows[from].browser.tab(tab).is_none()
+        {
             return false;
         }
         let shared = self.shared.as_mut().expect("application initialisée");
@@ -415,16 +442,10 @@ impl App {
         if shared.smoke || self.windows.is_empty() {
             return;
         }
-        let session = SavedWindows {
-            version: 1,
-            windows: self
-                .windows
-                .iter()
-                .map(|win| session_from_browser(&win.browser))
-                .chain(shared.unrestored_sessions.iter().cloned())
-                .collect(),
-            focused: self.windows.len() - 1,
-        };
+        let session = persistent_windows(
+            self.windows.iter().map(|win| (win.is_private, &win.browser)),
+            &shared.unrestored_sessions,
+        );
         if !force && shared.last_saved_session.as_ref() == Some(&session) {
             return;
         }
@@ -470,18 +491,22 @@ impl App {
         };
         let preferences_changed = std::mem::take(&mut shared.preferences_changed);
         let bookmarks_changed = std::mem::take(&mut shared.bookmarks_changed);
-        if !preferences_changed && !bookmarks_changed {
+        let history_changed = std::mem::take(&mut shared.history_changed);
+        if !preferences_changed && !bookmarks_changed && !history_changed {
             return;
         }
         for win in &mut self.windows {
             let update_preferences = preferences_changed
                 && (win.browser.settings != shared.settings || win.browser.shortcuts != shared.shortcuts);
             if update_preferences {
-                win.browser.settings.clone_from(&shared.settings);
+                shared.tabs.apply_settings(&mut win.browser, &shared.settings);
                 win.browser.shortcuts.clone_from(&shared.shortcuts);
             }
             if bookmarks_changed {
                 WindowContext::new(win, shared).refresh_bookmark_data();
+            }
+            if history_changed && win.browser.active_tab_meta().is_some_and(|t| t.url == InternalPage::History.url()) {
+                WindowContext::new(win, shared).refresh_page_data();
             }
             if update_preferences || bookmarks_changed {
                 win.dirty = true;
@@ -505,7 +530,19 @@ impl App {
                     .ui
                     .omnibox_selected
                     .min(update.suggestions.len().saturating_sub(1));
+                let engine = win.browser.settings.search_engine;
                 win.ui.omnibox_suggestions = update.suggestions;
+                for suggestion in &mut win.ui.omnibox_suggestions {
+                    use imagine_search::SuggestionKind;
+                    match suggestion.kind {
+                        SuggestionKind::SearchGoogle => {
+                            suggestion.target_url = engine.search_url(&suggestion.primary);
+                            suggestion.secondary = Some(format!("Recherche {}", engine.label()));
+                        }
+                        SuggestionKind::Autocomplete => suggestion.target_url = engine.search_url(&suggestion.primary),
+                        _ => {}
+                    }
+                }
                 win.dirty = true;
                 win.window.request_redraw();
             }
@@ -540,6 +577,7 @@ impl App {
                 &cx.shared.storage,
                 event,
                 now_ms(),
+                !cx.win.is_private,
             );
             if changed
                 && leaves_fullscreen
@@ -571,7 +609,25 @@ impl App {
         }
     }
 
+    fn poll_page_tools(&mut self) {
+        use super::page_tools::PageToolResult;
+        let Some(shared) = self.shared.as_mut() else { return };
+        while let Ok(result) = shared.page_tools_rx.try_recv() {
+            let key = match &result {
+                PageToolResult::Source { window, .. } | PageToolResult::Message { window, .. } => *window,
+            };
+            if let Some(win) = self.windows.iter_mut().find(|win| win.key == key) {
+                let mut cx = WindowContext::new(win, shared);
+                match result {
+                    PageToolResult::Source { html, .. } => cx.show_page_source(&html),
+                    PageToolResult::Message { text, .. } => cx.show_toast(text),
+                }
+            }
+        }
+    }
+
     fn tick(&mut self, el: &ActiveEventLoop) {
+        self.poll_page_tools();
         self.route_engine_events(el);
         self.sync_windows();
         self.poll_omnibox();
@@ -676,7 +732,7 @@ impl App {
             if key != source.key {
                 let target = &self.windows[self.window_index(key)?];
                 let frame = target.last_frame.as_ref()?;
-                if !target.ui.content_fullscreen {
+                if !target.ui.content_fullscreen && source.is_private == target.is_private {
                     return Some(TabDrop::Transfer {
                         window_key: key,
                         index: target.drop_index(frame, point, None),
@@ -890,7 +946,7 @@ impl ApplicationHandler for App {
             self.windows
                 .iter()
                 .rev()
-                .filter(|win| win.key != key)
+                .filter(|win| win.key != key && win.is_private == self.windows[index].is_private)
                 .map(|win| (win.key, win.display_title()))
                 .collect()
         } else {
@@ -992,6 +1048,17 @@ impl Drop for App {
     }
 }
 
+fn persistent_windows<'a>(
+    windows: impl Iterator<Item = (bool, &'a BrowserState)>,
+    unrestored: &[SavedSession],
+) -> SavedWindows {
+    let mut windows: Vec<_> = windows.filter(|(private, _)| !private)
+        .map(|(_, browser)| session_from_browser(browser)).collect();
+    let focused = windows.len().saturating_sub(1);
+    windows.extend_from_slice(unrestored);
+    SavedWindows { version: 1, windows, focused }
+}
+
 fn tab_id_base(key: u32) -> u64 {
     (u64::from(key) << 32) | 1
 }
@@ -1029,12 +1096,14 @@ impl WinState {
     fn new(key: u32, window: Arc<Window>, surface: GpuSurface, browser: BrowserState) -> Self {
         Self {
             key,
+            is_private: false,
             overlay: None,
             surface,
             window,
             browser,
             ui: UiState::default(),
             modifiers: Default::default(),
+            select_all_field: false,
             cursor: (0.0, 0.0),
             overlay_cursor: (0.0, 0.0),
             last_overlay_pos: None,
@@ -1049,7 +1118,6 @@ impl WinState {
             active_bookmarked: false,
             matching_passwords: Vec::new(),
             history_cache: Vec::new(),
-            bookmarks_cache: Vec::new(),
             passwords_cache: Vec::new(),
             detected_browsers: Vec::new(),
             detected_scanned: false,
@@ -1074,5 +1142,29 @@ impl WinState {
         // La barre horizontale touche le haut de la fenêtre. La liste verticale commence sous les raccourcis.
         let vertical = frame.tab_bar_rect.y > 0.0;
         drop_index(&self.browser, &frame.tab_rects, point, vertical, dragged)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sessions_keep_only_public_windows_in_focus_order() {
+        let make = |url| {
+            let mut browser = BrowserState::new_with_defaults(0);
+            browser.navigate_active(url, 0);
+            browser
+        };
+        let public = make("https://example.org/");
+        let private = make("https://private.example/");
+        let pending = session_from_browser(&make("https://pending.example/"));
+        let session = persistent_windows([(false, &public), (true, &private)].into_iter(),
+            std::slice::from_ref(&pending));
+        assert_eq!(session.windows, [session_from_browser(&public), pending]);
+        assert_eq!(session.focused, 0);
+        let session = persistent_windows([(true, &private)].into_iter(), &[]);
+        assert!(session.windows.is_empty());
+        assert_eq!(session.focused, 0);
     }
 }

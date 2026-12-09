@@ -9,9 +9,13 @@ use imagine_core::{
 };
 use imagine_engine::{EngineEvent, EngineResult, NavRequest, ReaderDocument, Rect, TabRenderer};
 use imagine_engine_reader::ReaderTabRenderer;
-use imagine_engine_webview::{WebViewHub, WebViewTabRenderer};
+use imagine_engine_webview::{WebViewHub, WebViewOptions, WebViewTabRenderer};
 use imagine_storage::{SavedSession, SavedTab, Storage};
 use winit::window::Window;
+
+#[cfg(target_os = "windows")]
+#[path = "web_preferences.rs"]
+mod web_preferences;
 
 pub enum LiveTab {
     WebView(WebViewTabRenderer),
@@ -74,6 +78,7 @@ pub fn event_tab_id(event: &EngineEvent) -> TabId {
         | EngineEvent::FindResults { tab, .. }
         | EngineEvent::Crashed { tab, .. }
         | EngineEvent::NewWindowRequested { tab, .. }
+        | EngineEvent::SecureNavigationRequested { tab, .. }
         | EngineEvent::CredentialsSubmitted { tab, .. }
         | EngineEvent::DownloadStarted { tab, .. }
         | EngineEvent::DownloadCompleted { tab, .. }
@@ -146,6 +151,64 @@ impl TabManager {
         true
     }
 
+    pub fn active_webview(&self, browser: &BrowserState) -> Option<&WebViewTabRenderer> {
+        match self.live.get(&browser.active_tab?)? {
+            LiveTab::WebView(view) => Some(view),
+            LiveTab::Reader(_) => None,
+        }
+    }
+
+    pub fn apply_settings(&mut self, browser: &mut BrowserState, settings: &AppSettings) {
+        let old_zoom = default_zoom(&browser.settings);
+        let new_zoom = default_zoom(settings);
+        let rebuild_adblock = browser.settings.adblock_enabled != settings.adblock_enabled;
+        for tab in &mut browser.tabs {
+            if rebuild_adblock && tab.engine == EngineKind::WebView {
+                self.drop_tab(tab.id);
+            }
+            if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab.id) {
+                view.apply_preferences(settings);
+                #[cfg(target_os = "windows")]
+                if browser.settings.do_not_track != settings.do_not_track
+                    || browser.settings.block_third_party_cookies != settings.block_third_party_cookies
+                    || browser.settings.safe_browsing != settings.safe_browsing
+                {
+                    web_preferences::apply(view.native_view(), settings);
+                }
+            }
+            if old_zoom != new_zoom && tab.zoom_factor == old_zoom {
+                tab.zoom_factor = new_zoom;
+                self.with_tab(tab.id, |r| r.set_zoom(new_zoom));
+            }
+        }
+        browser.settings.clone_from(settings);
+    }
+
+    pub fn clear_browsing_data(&mut self, window: &Window) -> EngineResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = window;
+            self.hub.clear_browsing_data()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let public_view = self.live.values().find_map(|tab| match tab {
+                LiveTab::WebView(view) if !view.is_private() => Some(view.native_view()),
+                _ => None,
+            });
+            if let Some(view) = public_view {
+                return web_preferences::clear_profile_data(view);
+            }
+            let view = self.hub.temporary_profile_view(window)?;
+            web_preferences::clear_profile_data(&view)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = window;
+            Err(imagine_engine::EngineError::Unsupported("effacement des données Web"))
+        }
+    }
+
     /// Répercute une navigation de l'onglet actif sur son renderer vivant.
     pub fn apply_navigation(&mut self, b: &mut BrowserState) {
         let Some(id) = b.active_tab else { return };
@@ -193,6 +256,7 @@ impl TabManager {
         window: &Window,
         content: Rect,
         hide: bool,
+        private: bool,
         owns: impl Fn(TabId) -> bool,
     ) {
         let active = b.active_tab;
@@ -211,9 +275,16 @@ impl TabManager {
             EngineKind::Native => {}
             EngineKind::WebView => {
                 if !self.live.contains_key(&id) && !hibernated {
-                    let adblock = b.settings.adblock_enabled;
-                    match self.hub.create_tab(id, window, &meta.url, content, adblock, self.event_tx.clone()) {
+                    let options = WebViewOptions { settings: &b.settings, private };
+                    match self.hub.create_tab(id, window, &meta.url, content, options, self.event_tx.clone()) {
                         Ok(mut w) => {
+                            #[cfg(target_os = "windows")]
+                            {
+                                web_preferences::apply(w.native_view(), &b.settings);
+                                if let Err(e) = w.navigate(NavRequest { url: meta.url.clone() }) {
+                                    tracing::warn!("navigation WebView : {e}");
+                                }
+                            }
                             if meta.scroll_y > 1.0 {
                                 let _ = w.restore_scroll(meta.scroll_y);
                             }
@@ -254,7 +325,7 @@ impl TabManager {
     }
 
     /// Intègre un événement moteur ; `true` si l'interface doit être redessinée.
-    pub fn handle_event(&mut self, b: &mut BrowserState, storage: &Storage, ev: EngineEvent, now: u64) -> bool {
+    pub fn handle_event(&mut self, b: &mut BrowserState, storage: &Storage, ev: EngineEvent, now: u64, record_history: bool) -> bool {
         let tab_id = event_tab_id(&ev);
         // Événements tardifs d'un renderer déjà détruit : ignorés.
         if !self.live.contains_key(&tab_id) {
@@ -264,13 +335,13 @@ impl TabManager {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return false;
             }
-            let id = b.open_url_in_new_tab(url, now);
+            let id = open_tab(b, url, now);
             self.pending_effects.push(TabSideEffect::TabCreated(id));
             return true;
         }
         if let EngineEvent::Crashed { reason, .. } = &ev {
             tracing::error!("onglet {tab_id:?} planté : {reason}");
-            self.live.remove(&tab_id);
+            self.drop_tab(tab_id);
             mark_hibernated_forced(b, tab_id);
             return true;
         }
@@ -291,14 +362,18 @@ impl TabManager {
                 }
                 t.monogram = extract_monogram(&url, &t.title);
                 t.url = url;
-                if let Err(e) = storage.record_visit(&t.url, &t.title, now) {
-                    tracing::warn!("historique : {e}");
+                if record_history {
+                    if let Err(e) = storage.record_visit(&t.url, &t.title, now) {
+                        tracing::warn!("historique : {e}");
+                    }
                 }
             }
             EngineEvent::TitleChanged { title, .. } => {
                 t.title = title;
-                if let Err(e) = storage.record_visit(&t.url, &t.title, now) {
-                    tracing::warn!("historique : {e}");
+                if record_history {
+                    if let Err(e) = storage.record_visit(&t.url, &t.title, now) {
+                        tracing::warn!("historique : {e}");
+                    }
                 }
             }
             EngineEvent::LoadStateChanged { loading, .. } => {
@@ -352,6 +427,11 @@ impl TabManager {
                     return false;
                 }
                 self.pending_effects.push(TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable });
+            }
+            EngineEvent::SecureNavigationRequested { url, .. } => {
+                if t.url != url {
+                    self.with_tab(tab_id, |r| r.navigate(NavRequest { url }));
+                }
             }
             EngineEvent::NewWindowRequested { .. } | EngineEvent::Crashed { .. } => return false,
         }
@@ -422,10 +502,21 @@ fn mark_hibernated_forced(b: &mut BrowserState, id: TabId) {
 
 // ---------- Session ----------
 
+pub fn default_zoom(settings: &AppSettings) -> f64 {
+    f64::from(settings.default_zoom.clamp(50, 250)) / 100.0
+}
+
+pub fn open_tab(browser: &mut BrowserState, url: &str, now: u64) -> TabId {
+    let zoom = default_zoom(&browser.settings);
+    let id = browser.open_url_in_new_tab(url, now);
+    browser.set_active_zoom(zoom);
+    id
+}
+
 pub fn session_from_browser(b: &BrowserState) -> SavedSession {
-    let tabs: Vec<SavedTab> = b
-        .tabs
-        .iter()
+    let saved = b.tabs.iter().filter(|tab| !tab.url.starts_with("data:text/plain,"));
+    let active_index = saved.clone().position(|tab| Some(tab.id) == b.active_tab).unwrap_or(0);
+    let tabs: Vec<SavedTab> = saved
         .map(|t| SavedTab {
             url: t.url.clone(),
             title: t.title.clone(),
@@ -434,7 +525,6 @@ pub fn session_from_browser(b: &BrowserState) -> SavedSession {
             scroll_y: t.scroll_y,
         })
         .collect();
-    let active_index = b.active_tab.and_then(|id| b.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
     SavedSession { tabs, active_index }
 }
 
@@ -447,15 +537,15 @@ pub fn restore_browser_with_id_base(
     now: u64,
 ) -> BrowserState {
     let session = session.filter(|s| !s.tabs.is_empty());
-    let mut b = if session.is_some() {
-        BrowserState::new_empty_with_id_base(base)
-    } else {
-        BrowserState::with_id_base(base, now)
-    };
+    let mut b = BrowserState::new_empty_with_id_base(base);
     b.settings = settings;
     b.shortcuts = shortcuts;
-    let Some(s) = session else { return b };
+    let Some(s) = session else {
+        open_tab(&mut b, InternalPage::NewTab.url(), now);
+        return b;
+    };
     let active_index = s.active_index.min(s.tabs.len() - 1);
+    let zoom_factor = default_zoom(&b.settings);
     for (i, st) in s.tabs.into_iter().enumerate() {
         let id = TabId(b.next_tab_id);
         b.next_tab_id += 1;
@@ -483,7 +573,7 @@ pub fn restore_browser_with_id_base(
             created_at_ms: now,
             approx_ram_bytes: 0,
             snapshot_path: None,
-            zoom_factor: 1.0,
+            zoom_factor,
         });
         if is_active {
             b.active_tab = Some(id);
@@ -520,7 +610,7 @@ mod tests {
             username: "u".into(),
             password: "p".into(),
         };
-        assert!(!m.handle_event(&mut b, &st, ev, 1));
+        assert!(!m.handle_event(&mut b, &st, ev, 1, true));
         assert_eq!(
             m.pending_effects,
             vec![TabSideEffect::CredentialsSubmitted {
@@ -538,11 +628,11 @@ mod tests {
         let mut m = manager_with_reader(id);
         let st = Storage::open_in_memory().unwrap();
         let start = EngineEvent::DownloadStarted { tab: id, url: "https://a.com/f".into(), path: "/tmp/f".into() };
-        assert!(m.handle_event(&mut b, &st, start, 1));
+        assert!(m.handle_event(&mut b, &st, start, 1, true));
         assert!(b.tab(id).unwrap().protection.downloading);
         let done =
             EngineEvent::DownloadCompleted { tab: id, url: "https://a.com/f".into(), path: "/tmp/f".into(), success: true };
-        assert!(m.handle_event(&mut b, &st, done, 2));
+        assert!(m.handle_event(&mut b, &st, done, 2, true));
         assert!(!b.tab(id).unwrap().protection.downloading);
         assert_eq!(m.pending_effects.len(), 2);
         assert!(matches!(m.pending_effects[0], TabSideEffect::DownloadStarted { .. }));
@@ -564,14 +654,14 @@ mod tests {
             image_url: None,
             is_editable: true,
         };
-        assert!(m.handle_event(&mut b, &st, ev, 1));
+        assert!(m.handle_event(&mut b, &st, ev, 1, true));
         assert!(matches!(
             &m.pending_effects[0],
             TabSideEffect::ContextMenu { x, y, link_url: Some(l), is_editable: true, .. } if *x == 10.0 && *y == 20.0 && l == "https://l.com"
         ));
         m.pending_effects.clear();
         let url = b.tab(id).unwrap().url.clone();
-        assert!(m.handle_event(&mut b, &st, EngineEvent::LoadStateChanged { tab: id, loading: false }, 2));
+        assert!(m.handle_event(&mut b, &st, EngineEvent::LoadStateChanged { tab: id, loading: false }, 2, true));
         assert_eq!(m.pending_effects, vec![TabSideEffect::PageLoadFinished { tab: id, url }]);
     }
 
@@ -587,19 +677,54 @@ mod tests {
         let mut m = manager_with_reader(id);
         let st = Storage::open_in_memory().unwrap();
         let same_url = EngineEvent::UrlChanged { tab: id, url: "https://a.com/form".into() };
-        assert!(!m.handle_event(&mut b, &st, same_url, 1));
+        assert!(!m.handle_event(&mut b, &st, same_url, 1, true));
         assert!(b.tab(id).unwrap().protection.form_dirty);
         assert!(b.tab(id).unwrap().protection.audio_playing);
         let anchor = EngineEvent::UrlChanged { tab: id, url: "https://a.com/form#section".into() };
-        assert!(m.handle_event(&mut b, &st, anchor, 2));
+        assert!(m.handle_event(&mut b, &st, anchor, 2, true));
         let protection = &b.tab(id).unwrap().protection;
         assert!(protection.form_dirty && protection.audio_playing);
         m.pending_effects.clear();
         let ev = EngineEvent::UrlChanged { tab: id, url: "https://a.com/next".into() };
-        assert!(m.handle_event(&mut b, &st, ev, 3));
+        assert!(m.handle_event(&mut b, &st, ev, 3, true));
         let protection = &b.tab(id).unwrap().protection;
         assert!(!protection.form_dirty && !protection.audio_playing && protection.pinned);
         assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveUrlChanged]);
+    }
+
+    #[test]
+    fn private_engine_events_update_the_tab_without_visiting_history() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        let id = browser.open_url_in_new_tab("https://initial.example/", 1);
+        let mut manager = manager_with_reader(id);
+        let storage = Storage::open_in_memory().unwrap();
+        let private_url = "https://private.example/";
+        assert!(manager.handle_event(&mut browser, &storage,
+            EngineEvent::UrlChanged { tab: id, url: private_url.into() }, 2, false));
+        assert!(manager.handle_event(&mut browser, &storage,
+            EngineEvent::TitleChanged { tab: id, title: "Privé".into() }, 3, false));
+        assert!(storage.recent_history(10).unwrap().is_empty());
+        assert_eq!(browser.tab(id).unwrap().title, "Privé");
+        let public_url = "https://public.example/";
+        assert!(manager.handle_event(&mut browser, &storage,
+            EngineEvent::UrlChanged { tab: id, url: public_url.into() }, 4, true));
+        assert_eq!(storage.recent_history(10).unwrap()[0].url, public_url);
+    }
+
+    #[test]
+    fn default_zoom_applies_to_new_and_restored_tabs_and_preserves_custom_zoom() {
+        let before = AppSettings { default_zoom: 110, ..AppSettings::default() };
+        let mut browser = restore_browser_with_id_base(None, before, Vec::new(), 1, 0);
+        let first = browser.active_tab.unwrap();
+        assert_eq!(browser.tab(first).unwrap().zoom_factor, 1.1);
+        let second = open_tab(&mut browser, "https://example.org", 1);
+        browser.set_active_zoom(0.9);
+        let after = AppSettings { default_zoom: 125, ..AppSettings::default() };
+        manager_with_reader(second).apply_settings(&mut browser, &after);
+        assert_eq!(browser.tab(first).unwrap().zoom_factor, 1.25);
+        assert_eq!(browser.tab(second).unwrap().zoom_factor, 0.9);
+        let restored = restore_browser_with_id_base(Some(session_from_browser(&browser)), after, Vec::new(), 1, 2);
+        assert!(restored.tabs.iter().all(|tab| tab.zoom_factor == 1.25));
     }
 
     #[test]
@@ -625,11 +750,11 @@ mod tests {
         let mut m = manager_with_reader(id);
         let st = Storage::open_in_memory().unwrap();
         let results = EngineEvent::FindResults { tab: id, current: 2, total: 14 };
-        assert!(m.handle_event(&mut b, &st, results.clone(), 1));
+        assert!(m.handle_event(&mut b, &st, results.clone(), 1, true));
         assert_eq!(m.pending_effects, vec![TabSideEffect::FindResults { current: 2, total: 14 }]);
         m.pending_effects.clear();
         b.open_new_tab(2);
-        assert!(!m.handle_event(&mut b, &st, results, 3));
+        assert!(!m.handle_event(&mut b, &st, results, 3, true));
         assert!(m.pending_effects.is_empty());
     }
 
@@ -641,19 +766,19 @@ mod tests {
         let st = Storage::open_in_memory().unwrap();
         for url in ["", "about:blank", "file:///tmp/index.html"] {
             let event = EngineEvent::NewWindowRequested { tab: id, url: url.into() };
-            assert!(!m.handle_event(&mut b, &st, event, 1));
+            assert!(!m.handle_event(&mut b, &st, event, 1, true));
         }
         assert_eq!(b.tabs.len(), 1);
         for url in ["http://a.com/", "https://a.com/"] {
             let event = EngineEvent::NewWindowRequested { tab: id, url: url.into() };
-            assert!(m.handle_event(&mut b, &st, event, 2));
+            assert!(m.handle_event(&mut b, &st, event, 2, true));
             assert_eq!(b.active_tab_meta().unwrap().url, url);
             assert_eq!(m.pending_effects.pop(), b.active_tab.map(TabSideEffect::TabCreated));
         }
         assert_eq!(b.tabs.len(), 3);
         m.drop_tab(id);
         let event = EngineEvent::NewWindowRequested { tab: id, url: "https://a.com".into() };
-        assert!(!m.handle_event(&mut b, &st, event, 3));
+        assert!(!m.handle_event(&mut b, &st, event, 3, true));
         assert_eq!(b.tabs.len(), 3);
     }
 
@@ -666,7 +791,7 @@ mod tests {
         for active in [true, false] {
             let event = EngineEvent::FullscreenChanged { tab, active };
             assert_eq!(event_tab_id(&event), tab);
-            assert!(m.handle_event(&mut b, &st, event, 1));
+            assert!(m.handle_event(&mut b, &st, event, 1, true));
             assert_eq!(m.pending_effects.pop(), Some(TabSideEffect::FullscreenChanged { tab, active }));
         }
     }

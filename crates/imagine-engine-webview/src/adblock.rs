@@ -143,13 +143,21 @@ if(k==='F5'||k==='F6')h=true;
 else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
 else if(a&&!x&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
+else if(m&&a&&!s&&['KeyB','KeyI','KeyU'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
+else if(a&&s&&!x&&e.code==='KeyI'){h=true;k='i'}
+else if(m&&a&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
 else if(x&&!a){if(k==='ArrowLeft'||k==='ArrowRight')h=true;
-else if(l.length===1){if('fglktwrdybjqn,[]+=-0123456789'.indexOf(l)>=0)h=true;
+else if(s&&(k==='Backspace'||k==='Delete'))h=true;
+else if(l.length===1){if('fglktwrdybjqnps,[]+=-0123456789'.indexOf(l)>=0)h=true;
 else if(l==='h')h=c&&!m;
-else if(l==='m'||l==='p'||l==='s')h=s}}
+else if(l==='o')h=c&&!m&&s;
+else if(l==='i')h=c&&!m&&s;
+else if(l==='u')h=c&&!m&&!s;
+else if(l==='m')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
 if(x&&(l==='l'||l==='k'||l==='t')){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}catch(_){}}
 P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})}catch(x){}},true);
+window.addEventListener('pointerdown',function(){P({type:'shortcut',key:'DismissPopups'})},true);
 window.addEventListener('contextmenu',function(e){try{if(e.shiftKey)return;e.preventDefault();var t=e.target,a=t&&t.closest?t.closest('a[href]'):null,lk=a&&a.href?a.href:null,
 sl=window.getSelection?window.getSelection().toString().trim().slice(0,500):'',
 im=t&&t.tagName==='IMG'&&t.src?t.src:null,
@@ -273,9 +281,15 @@ mod tests {
     }
 
     #[test]
-    fn forwards_new_window_shortcut() {
+    fn forwards_native_browser_shortcuts() {
         let keys = BASE_SCRIPT.split_once("'.indexOf(l)").unwrap().0;
-        assert!(keys.rsplit_once('\'').unwrap().1.contains('n'));
+        let keys = keys.rsplit_once('\'').unwrap().1;
+        for key in ['n', 'p', 'b', 'd', 's'] {
+            assert!(keys.contains(key), "{key}");
+        }
+        assert!(BASE_SCRIPT.contains("l==='o')h=c&&!m&&s"));
+        assert!(BASE_SCRIPT.contains("k==='Backspace'||k==='Delete'"));
+        assert!(BASE_SCRIPT.contains("key:'DismissPopups'"));
     }
 
     #[test]
@@ -304,6 +318,6 @@ mod tests {
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
-        assert!(on.len() < 6144, "script trop gros : {}", on.len());
+        assert!(on.len() < 6_656, "script trop gros : {}", on.len());
     }
 }

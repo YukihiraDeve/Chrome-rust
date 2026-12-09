@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use imagine_core::{
-    AppSettings, Bookmark, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
-    InternalPage, Lifecycle, PasswordMeta, Shortcut, TabId,
+    AppSettings, Bookmark, BookmarkFolder, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
+    InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId,
 };
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface};
@@ -25,10 +25,14 @@ use winit::window::{CursorIcon, ResizeDirection, Window};
 
 use crate::ctxmenu;
 use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
-use crate::tabs::{TabManager, TabSideEffect};
+use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
 
 #[path = "application.rs"]
 mod application;
+#[path = "bookmarks.rs"]
+mod bookmarks;
+#[path = "page_tools.rs"]
+mod page_tools;
 #[path = "drag.rs"]
 mod drag;
 
@@ -54,6 +58,124 @@ fn origin_of(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+fn update_hover(ui: &mut UiState, hover: Option<UiAction>, over_parent_folder: bool) -> bool {
+    let previous = (ui.active_submenu, ui.open_bookmark_subfolder);
+    let hover_changed = ui.hovered_action != hover;
+    ui.set_hovered_action(hover);
+    if over_parent_folder && matches!(
+        ui.hovered_action,
+        Some(UiAction::OpenUrl(_) | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_))
+    ) {
+        ui.open_bookmark_subfolder = None;
+    }
+    hover_changed || previous != (ui.active_submenu, ui.open_bookmark_subfolder)
+}
+
+fn update_tab_zoom(browser: &mut BrowserState, action: &UiAction) -> Option<f64> {
+    match action {
+        UiAction::ZoomIn => browser.adjust_active_zoom(ZOOM_STEP),
+        UiAction::ZoomOut => browser.adjust_active_zoom(-ZOOM_STEP),
+        UiAction::ResetZoom => browser.set_active_zoom(1.0),
+        _ => None,
+    }
+}
+
+fn toggle_id(ids: &mut Vec<i64>, id: i64) {
+    if let Some(index) = ids.iter().position(|&selected| selected == id) {
+        ids.remove(index);
+    } else {
+        ids.push(id);
+    }
+}
+
+fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
+    match action {
+        UiAction::SetLayout(layout) => settings.layout = layout,
+        UiAction::SetTheme(theme) => settings.theme = theme,
+        UiAction::SetAccent(accent) => settings.accent = accent,
+        UiAction::ToggleHomeButton => settings.show_home_button = !settings.show_home_button,
+        UiAction::ToggleDownloadsButton => settings.show_downloads_button = !settings.show_downloads_button,
+        UiAction::ToggleBookmarksBar => settings.show_bookmarks_bar = !settings.show_bookmarks_bar,
+        UiAction::ToggleNewTabShortcuts => settings.show_newtab_shortcuts = !settings.show_newtab_shortcuts,
+        UiAction::ToggleNewTabTintedBg => settings.newtab_tinted_bg = !settings.newtab_tinted_bg,
+        UiAction::ResetAppearanceDefaults => settings.reset_appearance_defaults(),
+        UiAction::SetSearchEngine(engine) => {
+            settings.search_engine = engine;
+            settings.search_engine_name = engine.label().into();
+        }
+        UiAction::ToggleAutocompleteUrls => settings.autocomplete_urls = !settings.autocomplete_urls,
+        UiAction::CycleFontSize => settings.font_size = settings.font_size.next(),
+        UiAction::CycleDefaultZoom => {
+            const ZOOMS: [u16; 9] = [50, 67, 80, 90, 100, 110, 125, 150, 200];
+            settings.default_zoom = ZOOMS.into_iter().find(|&zoom| zoom > settings.default_zoom).unwrap_or(ZOOMS[0]);
+        }
+        UiAction::ToggleThirdPartyCookies => settings.block_third_party_cookies = !settings.block_third_party_cookies,
+        UiAction::CycleSafeBrowsing => settings.safe_browsing = settings.safe_browsing.next(),
+        UiAction::ToggleAlwaysHttps => settings.always_https = !settings.always_https,
+        UiAction::ToggleDoNotTrack => settings.do_not_track = !settings.do_not_track,
+        UiAction::CycleStartupBehavior => {
+            settings.startup_behavior = match settings.startup_behavior {
+                StartupBehavior::NewTab => StartupBehavior::RestoreSession,
+                StartupBehavior::RestoreSession => StartupBehavior::NewTab,
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn clear_imported_cookies(storage: &Storage) -> rusqlite::Result<()> {
+    if let Some(dir) = storage.data_dir() {
+        let conn = rusqlite::Connection::open_with_flags(
+            dir.join("history.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        conn.execute("DELETE FROM imported_cookies", [])?;
+    }
+    Ok(())
+}
+
+fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
+    match edit {
+        EditCmd::SelectAll => *selected = true,
+        EditCmd::Insert(text) => insert_text(field, selected, &text),
+        EditCmd::Paste => {
+            if let Some(text) = imagine_platform::read_clipboard_text() {
+                insert_text(field, selected, &text);
+            }
+        }
+        EditCmd::Backspace | EditCmd::Delete | EditCmd::DeleteWordBackward
+            if std::mem::take(selected) => field.clear(),
+        EditCmd::Backspace => {
+            field.pop();
+        }
+        EditCmd::Cut => {
+            if imagine_platform::write_clipboard_text(field) {
+                field.clear();
+                *selected = false;
+            }
+        }
+        EditCmd::Copy => {
+            imagine_platform::write_clipboard_text(field);
+        }
+        EditCmd::DeleteWordBackward => {
+            let trimmed = field.trim_end();
+            let end = trimmed.rsplit_once(char::is_whitespace)
+                .map_or(0, |(_, word)| trimmed.len() - word.len());
+            field.truncate(end);
+        }
+        EditCmd::Left | EditCmd::Right | EditCmd::Home | EditCmd::End => *selected = false,
+        _ => {}
+    }
+}
+
+fn insert_text(field: &mut String, selected: &mut bool, text: &str) {
+    let mut chars = text.chars().filter(|c| !c.is_control()).peekable();
+    if chars.peek().is_some() && std::mem::take(selected) {
+        field.clear();
+    }
+    field.extend(chars);
+}
+
 struct OverlayWin {
     // La surface doit être détruite avant la fenêtre.
     surface: GpuSurface,
@@ -72,6 +194,9 @@ struct Shared {
     shortcuts: Vec<Shortcut>,
     preferences_changed: bool,
     bookmarks_changed: bool,
+    history_changed: bool,
+    bookmarks: Vec<Bookmark>,
+    bookmark_folders: Vec<BookmarkFolder>,
     omnibox: OmniboxWorker,
     memory: MemorySnapshot,
     quit: bool,
@@ -85,18 +210,22 @@ struct Shared {
     last_import_report: Option<ImportReport>,
     imported_cookies_count: usize,
     next_download_id: u64,
+    page_tools_tx: crossbeam_channel::Sender<page_tools::PageToolResult>,
+    page_tools_rx: crossbeam_channel::Receiver<page_tools::PageToolResult>,
     pointer_drag: Option<PointerDrag>,
     native_url_drag: Option<u32>,
 }
 
 struct WinState {
     key: u32,
+    is_private: bool,
     overlay: Option<OverlayWin>,
     surface: GpuSurface,
     window: Arc<Window>,
     browser: BrowserState,
     ui: UiState,
     modifiers: ModifiersState,
+    select_all_field: bool,
     cursor: (f32, f32),
     overlay_cursor: (f32, f32),
     last_overlay_pos: Option<PhysicalPosition<f64>>,
@@ -114,7 +243,6 @@ struct WinState {
     active_bookmarked: bool,
     matching_passwords: Vec<PasswordMeta>,
     history_cache: Vec<HistoryEntry>,
-    bookmarks_cache: Vec<Bookmark>,
     passwords_cache: Vec<PasswordMeta>,
     detected_browsers: Vec<DetectedBrowser>,
     detected_scanned: bool,
@@ -131,7 +259,7 @@ struct ContentFullscreen {
 
 /// Les actions qui changent la liste des fenêtres sont appliquées par App après le callback.
 enum WindowCommand {
-    Open(Option<String>),
+    Open { urls: Vec<String>, private: bool },
     Close,
     CloseLastTab(TabId),
     Detach(TabId),
@@ -157,13 +285,31 @@ impl<'a> WindowContext<'a> {
     }
 
     fn refresh_bookmark_data(&mut self) {
-        self.win.active_bookmarked = self.win.browser.active_tab_meta().is_some_and(|t| {
-            (t.url.starts_with("http://") || t.url.starts_with("https://")) && self.shared.storage.is_bookmarked(&t.url)
-        });
-        if matches!(self.active_page(), Some(InternalPage::Bookmarks | InternalPage::NewTab)) {
-            self.win.bookmarks_cache = self.shared.storage.list_bookmarks().unwrap_or_default();
-        } else {
-            self.win.bookmarks_cache.clear();
+        let ui = &mut self.win.ui;
+        let bookmarks = &self.shared.bookmarks;
+        let folders = &self.shared.bookmark_folders;
+        let has_folder = |id| folders.iter().any(|folder| folder.id == id);
+        self.win.active_bookmarked = self.win.browser.active_tab_meta()
+            .is_some_and(|tab| bookmarks.iter().any(|bookmark| bookmark.url == tab.url));
+        ui.bookmarks_selected_ids.retain(|id| bookmarks.iter().any(|b| b.id == *id));
+        ui.expanded_sidebar_folders.retain(|id| has_folder(*id));
+        if ui.bookmarks_selected_folder > 0 && !has_folder(ui.bookmarks_selected_folder) {
+            ui.bookmarks_selected_folder = 0;
+            ui.page_scroll_y = 0.0;
+        }
+        if ui.open_bookmark_folder.is_some_and(|(id, _)| !has_folder(id)) {
+            ui.open_bookmark_folder = None;
+            ui.open_bookmark_subfolder = None;
+        }
+        if ui.open_bookmark_subfolder.is_some_and(|id| !has_folder(id)) {
+            ui.open_bookmark_subfolder = None;
+        }
+        if let Some(popover) = ui.bookmark_popover.as_mut() {
+            if !bookmarks.iter().any(|bookmark| bookmark.id == popover.bookmark_id) {
+                ui.bookmark_popover = None;
+            } else if !has_folder(popover.folder_id) {
+                popover.folder_id = imagine_core::BOOKMARKS_BAR_FOLDER_ID;
+            }
         }
     }
 
@@ -248,7 +394,8 @@ impl<'a> WindowContext<'a> {
                                 | ShortcutCmd::FindInPage
                                 | ShortcutCmd::NewTab
                                 | ShortcutCmd::OpenHistory
-                                | ShortcutCmd::OpenBookmarks
+                                | ShortcutCmd::OpenBookmarksManager
+                                | ShortcutCmd::ToggleBookmark
                                 | ShortcutCmd::OpenPasswords
                                 | ShortcutCmd::OpenDownloads
                                 | ShortcutCmd::OpenMemory
@@ -277,8 +424,13 @@ impl<'a> WindowContext<'a> {
                     self.win.ui.open_context_menu(ContextMenuState { x: cx + x, y: cy + y, items });
                     self.win.dirty = true;
                 }
-                TabSideEffect::PageLoadFinished { tab, url } => self.inject_imported_cookies(tab, &url),
+                TabSideEffect::PageLoadFinished { tab, url } => {
+                    if !self.win.is_private {
+                        self.inject_imported_cookies(tab, &url);
+                    }
+                }
                 TabSideEffect::CredentialsSubmitted { origin, username, password } => {
+                    if self.win.is_private { continue; }
                     let known = self.shared.storage
                         .find_passwords_for_origin(&origin)
                         .unwrap_or_default()
@@ -341,7 +493,10 @@ impl<'a> WindowContext<'a> {
     // ---------- Persistance ----------
 
     fn save_settings(&mut self) {
-        self.shared.settings = self.win.browser.settings.clone();
+        let settings = self.win.browser.settings.clone();
+        self.win.browser.settings.clone_from(&self.shared.settings);
+        self.shared.tabs.apply_settings(&mut self.win.browser, &settings);
+        self.shared.settings = settings;
         self.shared.preferences_changed = true;
         if !self.shared.smoke {
             if let Err(e) = self.shared.storage.save_settings(&self.shared.settings) {
@@ -420,6 +575,7 @@ impl<'a> WindowContext<'a> {
 
     fn reset_active_tab_ui(&mut self) {
         self.win.ui.page_scroll_y = 0.0;
+        self.clear_internal_editors();
         self.win.ui.reader_scroll_y = self.win.browser.active_tab_meta().map_or(0.0, |t| t.scroll_y as f32);
         self.win.ui.find_results = None;
         self.win.ui.load_progress = 0.0;
@@ -429,7 +585,7 @@ impl<'a> WindowContext<'a> {
 
     fn open_url_in_new_tab(&mut self, url: &str, now: u64) {
         self.leave_fullscreen(true);
-        let id = self.win.browser.open_url_in_new_tab(url, now);
+        let id = open_tab(&mut self.win.browser, url, now);
         self.register_tab(id);
     }
 
@@ -515,9 +671,15 @@ impl<'a> WindowContext<'a> {
 
     fn omnibox_refresh(&mut self) {
         let q = self.win.ui.omnibox_input.clone();
-        let hits = if q.trim().is_empty() { self.shared.storage.recent_history(8) } else { self.shared.storage.search_history(&q, 8) }
-            .unwrap_or_default();
-        let id = self.shared.omnibox.request(q, hits, self.win.browser.settings.google_suggestions_enabled);
+        let settings = &self.win.browser.settings;
+        let hits = if self.win.is_private || !settings.autocomplete_urls {
+            Vec::new()
+        } else if q.trim().is_empty() {
+            self.shared.storage.recent_history(8).unwrap_or_default()
+        } else {
+            self.shared.storage.search_history(&q, 8).unwrap_or_default()
+        };
+        let id = self.shared.omnibox.request(q, hits, settings.google_suggestions_enabled && !self.win.is_private);
         self.win.omnibox_request = Some(id);
     }
 
@@ -553,9 +715,9 @@ impl<'a> WindowContext<'a> {
                     Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
                     None => CursorIcon::Default,
                 });
-                self.set_hover(direction.is_none().then(|| self.hit_main()).flatten());
+                self.set_hover(direction.is_none().then(|| self.hit_main()).flatten(), false);
             }
-            WindowEvent::CursorLeft { .. } => self.set_hover(None),
+            WindowEvent::CursorLeft { .. } => self.set_hover(None, false),
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.on_left_press();
             }
@@ -567,7 +729,13 @@ impl<'a> WindowContext<'a> {
                     MouseScrollDelta::LineDelta(_, y) => y * 48.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32,
                 };
-                if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Reader) {
+                if let Some(panel) = self.win.last_frame.as_ref().and_then(|frame| frame.customize_panel_rect)
+                    .filter(|panel| self.win.ui.customize_open && contains(*panel, self.win.cursor))
+                {
+                    let limit = imagine_ui::customize::customize_scroll_limit(panel);
+                    self.win.ui.customize_scroll_y = (self.win.ui.customize_scroll_y - dy).clamp(0.0, limit);
+                    self.win.dirty = true;
+                } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Reader) {
                     self.win.ui.reader_scroll_y = (self.win.ui.reader_scroll_y - dy).max(0.0);
                     let y = f64::from(self.win.ui.reader_scroll_y);
                     if let Some(id) = self.win.browser.active_tab {
@@ -610,11 +778,15 @@ impl<'a> WindowContext<'a> {
         if self.shared.native_url_drag.is_some() {
             return;
         }
-        if self.win.overlay.as_ref().is_some_and(|o| !contains(o.rect, self.win.cursor)) {
-            self.win.close_popups();
-            return;
+        if self.win.overlay.is_some() {
+            let switch_folder = matches!(self.hit_main(), Some(UiAction::OpenBookmarkBarFolder { folder_id, .. })
+                if self.win.ui.open_bookmark_folder.is_some_and(|(open, _)| open != folder_id));
+            if !switch_folder {
+                self.dismiss_popups();
+                return;
+            }
         }
-        let kind = match self.hit_main() {
+        let kind = match self.left_press_action() {
             Some(action @ UiAction::ActivateTab(tab)) if self.win.browser.tab(tab).is_some() => {
                 self.dispatch(action);
                 DragKind::Tab(tab)
@@ -627,9 +799,32 @@ impl<'a> WindowContext<'a> {
                 self.dispatch(action);
                 return;
             }
-            None => return,
+            None => {
+                self.dismiss_popups();
+                self.win.ui.move_bookmarks_menu_open = false;
+                self.win.ui.bookmarks_search_focused = false;
+                self.win.ui.settings_search_focused = false;
+                self.win.dirty = true;
+                return;
+            }
         };
         self.shared.pointer_drag = Some(PointerDrag::new(self.win.key, self.win.cursor, kind));
+    }
+
+    fn left_press_action(&self) -> Option<UiAction> {
+        let hit = self.hit_main();
+        // Le fond inline reprend l'action du dossier ouvert. La barre reste directement cliquable.
+        if self.win.overlay.is_none() && self.win.ui.open_bookmark_folder.is_some()
+            && matches!(hit, Some(UiAction::OpenBookmarkBarFolder { .. }))
+        {
+            if let Some(button) = self.win.last_frame.as_ref()?.hit_boxes.iter().rev().find(|hit| {
+                matches!(hit.action, UiAction::OpenBookmarkBarFolder { .. })
+                    && contains(hit.rect, self.win.cursor)
+            }) {
+                return Some(button.action.clone());
+            }
+        }
+        hit
     }
 
     /// Clic droit sur la fenêtre principale : menu contextuel selon la zone survolée.
@@ -647,6 +842,11 @@ impl<'a> WindowContext<'a> {
             return;
         }
         let items = match hit {
+            _ if self.active_page() == Some(InternalPage::Bookmarks)
+                && !self.win.ui.bookmarks_selected_ids.is_empty() =>
+            {
+                ctxmenu::bookmarks_selection_menu(self.win.ui.bookmarks_selected_ids.len())
+            }
             Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => ctxmenu::tab_menu(&self.win.browser, id, other_windows),
             Some(UiAction::OpenOmnibox | UiAction::DragCurrentUrl) => ctxmenu::omnibox_menu(&self.win.browser),
             Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.win.browser, &url),
@@ -667,9 +867,9 @@ impl<'a> WindowContext<'a> {
                     self.win.overlay_cursor = self.logical(position, &o.window);
                 }
                 let hover = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
-                self.set_hover(hover);
+                self.set_hover(hover, true);
             }
-            WindowEvent::CursorLeft { .. } => self.set_hover(None),
+            WindowEvent::CursorLeft { .. } => self.set_hover(None, true),
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 if let Some(o) = &self.win.overlay {
                     // Le curseur peut ne pas avoir été rafraîchi avant le clic.
@@ -678,10 +878,10 @@ impl<'a> WindowContext<'a> {
                     }
                 }
                 let hit = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
-                if let Some(a) = hit {
-                    self.dispatch(a);
-                    self.win.dirty = true;
-                    self.win.window.request_redraw();
+                if let Some(action) = hit {
+                    self.dispatch(action);
+                } else {
+                    self.dismiss_popups();
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
@@ -693,11 +893,41 @@ impl<'a> WindowContext<'a> {
         }
     }
 
-    fn set_hover(&mut self, hover: Option<UiAction>) {
-        if self.win.ui.hovered_action != hover {
-            self.win.ui.hovered_action = hover;
-            self.win.dirty = true;
+    fn set_hover(&mut self, hover: Option<UiAction>, overlay: bool) {
+        let over_parent_folder = self.win.ui.open_bookmark_folder.is_some_and(|(id, _)| {
+            self.win.last_frame.as_ref().is_some_and(|frame| {
+                let (hits, point) = if overlay {
+                    (&frame.overlay_hit_boxes, self.win.overlay_cursor)
+                } else {
+                    (&frame.hit_boxes, self.win.cursor)
+                };
+                // Le bouton « Ouvrir les N favoris » appartient uniquement au panneau racine.
+                hits.iter().rposition(|hit| hit.action == UiAction::OpenFolderInTabs(id))
+                    .and_then(|button| {
+                        let rect = hits[button].rect;
+                        hits[..button].iter().rfind(|hit| hit.action == UiAction::NoOp
+                            && contains(hit.rect, (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)))
+                    })
+                    .is_some_and(|panel| contains(panel.rect, point))
+            })
+        });
+        self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder);
+    }
+
+    fn dismiss_popups(&mut self) {
+        if self.save_bookmark_popover() {
+            self.win.close_popups();
         }
+    }
+
+    fn clear_internal_editors(&mut self) {
+        let ui = &mut self.win.ui;
+        ui.history_search_focused = false;
+        ui.settings_search_focused = false;
+        ui.bookmarks_search_focused = false;
+        ui.add_bookmark_modal_open = false;
+        ui.new_folder_modal_open = false;
+        ui.move_bookmarks_menu_open = false;
     }
 
     // ---------- Clavier ----------
@@ -710,13 +940,32 @@ impl<'a> WindowContext<'a> {
             || self.win.ui.add_shortcut_open
             || self.win.ui.add_password_open
             || self.win.ui.find_open
-            || self.win.ui.history_search_focused;
+            || self.win.ui.history_search_focused
+            || self.win.ui.bookmark_popover.is_some()
+            || self.win.ui.settings_search_focused
+            || self.win.ui.bookmarks_search_focused
+            || self.win.ui.add_bookmark_modal_open
+            || self.win.ui.new_folder_modal_open;
         let edit_cmd = map_edit_event(event, self.win.modifiers);
         if editing {
             // Copier / coller / couper / tout sélectionner passent AVANT les raccourcis globaux.
             if let Some(e @ (EditCmd::Copy | EditCmd::Paste | EditCmd::Cut | EditCmd::SelectAll)) = edit_cmd.clone() {
                 self.apply_edit(e);
                 return;
+            }
+        } else if self.active_page() == Some(InternalPage::Bookmarks)
+            && !self.win.ui.bookmarks_selected_ids.is_empty()
+        {
+            match edit_cmd {
+                Some(EditCmd::Copy) => {
+                    self.dispatch(UiAction::CopySelectedBookmarksUrls);
+                    return;
+                }
+                Some(EditCmd::Delete) if self.win.modifiers.is_empty() => {
+                    self.dispatch(UiAction::DeleteSelectedBookmarks);
+                    return;
+                }
+                _ => {}
             }
         } else if edit_cmd == Some(EditCmd::Copy) {
             // Hors édition : Cmd/Ctrl+C copie l'URL de l'onglet actif.
@@ -744,7 +993,12 @@ impl<'a> WindowContext<'a> {
     }
 
     fn apply_edit(&mut self, edit: EditCmd) {
-        if self.win.ui.add_password_open {
+        if self.win.ui.bookmark_popover.is_some()
+            || self.win.ui.add_bookmark_modal_open
+            || self.win.ui.new_folder_modal_open
+        {
+            self.on_bookmark_edit(edit);
+        } else if self.win.ui.add_password_open {
             self.on_add_password_edit(edit);
         } else if self.win.ui.add_shortcut_open {
             self.on_add_shortcut_edit(edit);
@@ -754,6 +1008,12 @@ impl<'a> WindowContext<'a> {
             self.on_find_edit(edit);
         } else if self.win.ui.history_search_focused {
             self.on_history_search_edit(edit);
+        } else if self.win.ui.settings_search_focused || self.win.ui.bookmarks_search_focused {
+            let ui = &mut self.win.ui;
+            let search = if ui.settings_search_focused { &mut ui.settings_search } else { &mut ui.bookmarks_search };
+            edit_text(search, &mut self.win.select_all_field, edit);
+            ui.page_scroll_y = 0.0;
+            self.win.dirty = true;
         }
     }
 
@@ -772,14 +1032,29 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::ToggleLayout => UiAction::ToggleLayout,
             ShortcutCmd::ToggleReader => UiAction::ToggleReaderMode,
             ShortcutCmd::OpenMemory => UiAction::OpenInternalPage(InternalPage::Memory),
-            ShortcutCmd::ToggleBookmark => UiAction::ToggleBookmark,
+            ShortcutCmd::ToggleBookmark => UiAction::OpenBookmarkPopover,
             ShortcutCmd::OpenHistory => UiAction::OpenInternalPage(InternalPage::History),
-            ShortcutCmd::OpenBookmarks => UiAction::OpenInternalPage(InternalPage::Bookmarks),
+            ShortcutCmd::OpenBookmarksManager => UiAction::OpenInternalPage(InternalPage::Bookmarks),
+            ShortcutCmd::NewPrivateWindow => UiAction::NewPrivateWindow,
+            ShortcutCmd::ToggleBookmarksBar => UiAction::ToggleBookmarksBar,
+            ShortcutCmd::BookmarkAllTabs => UiAction::BookmarkAllTabs,
+            ShortcutCmd::PrintPage => UiAction::PrintPage,
+            ShortcutCmd::SavePage => UiAction::SavePage,
+            ShortcutCmd::TakeScreenshot => UiAction::TakeScreenshot,
+            ShortcutCmd::OpenDevTools => UiAction::OpenDevTools,
+            ShortcutCmd::ViewPageSource => UiAction::ViewPageSource,
+            ShortcutCmd::ReportIssue => UiAction::ReportIssue,
+            ShortcutCmd::ClearBrowsingData => UiAction::ClearBrowsingData,
+            ShortcutCmd::DismissPopups => {
+                self.dismiss_popups();
+                return;
+            }
             ShortcutCmd::OpenDownloads => UiAction::OpenInternalPage(InternalPage::Downloads),
             ShortcutCmd::FindInPage => UiAction::OpenFindInPage,
             ShortcutCmd::ReopenClosedTab => {
                 if let Some(id) = self.win.browser.reopen_closed_tab(now_ms()) {
                     self.leave_fullscreen(true);
+                    self.win.browser.set_active_zoom(default_zoom(&self.win.browser.settings));
                     self.register_tab(id);
                     self.reset_active_tab_ui();
                 }
@@ -812,18 +1087,9 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::OpenSettings => UiAction::OpenInternalPage(InternalPage::Settings),
             ShortcutCmd::OpenPasswords => UiAction::OpenInternalPage(InternalPage::Passwords),
             ShortcutCmd::HibernateAllBackground => UiAction::HibernateAllBackground,
-            ShortcutCmd::Quit => {
-                self.shared.quit = true;
-                return;
-            }
-            ShortcutCmd::ZoomIn => {
-                self.adjust_zoom(ZOOM_STEP);
-                return;
-            }
-            ShortcutCmd::ZoomOut => {
-                self.adjust_zoom(-ZOOM_STEP);
-                return;
-            }
+            ShortcutCmd::Quit => UiAction::QuitApp,
+            ShortcutCmd::ZoomIn => UiAction::ZoomIn,
+            ShortcutCmd::ZoomOut => UiAction::ZoomOut,
             ShortcutCmd::ZoomReset => UiAction::ResetZoom,
             ShortcutCmd::ActivateTab(i) => match self.win.browser.tabs.get(i) {
                 Some(t) => UiAction::ActivateTab(t.id),
@@ -836,6 +1102,12 @@ impl<'a> WindowContext<'a> {
                     self.shared.pointer_drag = None;
                 } else if self.win.ui.context_menu.is_some() {
                     self.win.ui.close_context_menu();
+                } else if self.win.ui.bookmark_popover.is_some() {
+                    self.win.close_popups();
+                } else if self.win.ui.add_bookmark_modal_open {
+                    self.dispatch(UiAction::CancelAddBookmarkModal);
+                } else if self.win.ui.new_folder_modal_open {
+                    self.dispatch(UiAction::CancelNewFolderModal);
                 } else if self.win.ui.add_password_open {
                     self.win.ui.close_add_password();
                 } else if self.win.ui.add_shortcut_open {
@@ -846,8 +1118,18 @@ impl<'a> WindowContext<'a> {
                     self.dispatch(UiAction::CloseFindInPage);
                 } else if self.win.ui.pending_password.is_some() {
                     self.win.ui.pending_password = None;
-                } else if self.win.ui.menu_open {
-                    self.win.ui.menu_open = false;
+                } else if self.win.wants_overlay() {
+                    self.win.close_popups();
+                } else if self.win.ui.move_bookmarks_menu_open {
+                    self.win.ui.move_bookmarks_menu_open = false;
+                } else if self.win.ui.settings_search_focused {
+                    self.win.ui.settings_search_focused = false;
+                    self.win.ui.settings_search.clear();
+                    self.win.ui.page_scroll_y = 0.0;
+                } else if self.win.ui.bookmarks_search_focused {
+                    self.win.ui.bookmarks_search_focused = false;
+                    self.win.ui.bookmarks_search.clear();
+                    self.win.ui.page_scroll_y = 0.0;
                 } else if self.win.ui.history_search_focused {
                     self.win.ui.history_search_focused = false;
                 }
@@ -858,15 +1140,42 @@ impl<'a> WindowContext<'a> {
         self.dispatch(action);
     }
 
-    /// Zoom de l'onglet actif (WebView uniquement), borné par `BrowserState`.
-    fn adjust_zoom(&mut self, delta: f64) {
-        if !self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::WebView) {
-            return;
+    fn update_zoom(&mut self, action: &UiAction) {
+        let zoom = update_tab_zoom(&mut self.win.browser, action);
+        if let Some(zoom) = zoom {
+            if self.shared.tabs.active_is_webview(&self.win.browser) {
+                self.shared.tabs.with_active(&self.win.browser, |r| r.set_zoom(zoom));
+            }
+            if !self.win.ui.menu_open {
+                self.show_toast(format!("Zoom {}%", (zoom * 100.0).round()));
+            }
         }
-        if let Some(z) = self.win.browser.adjust_active_zoom(delta) {
-            self.shared.tabs.with_active(&self.win.browser, |r| r.set_zoom(z));
-            self.show_toast(format!("Zoom {}%", (z * 100.0).round()));
+    }
+
+    fn on_bookmark_edit(&mut self, edit: EditCmd) {
+        let ui = &mut self.win.ui;
+        if let Some(popover) = ui.bookmark_popover.as_mut() {
+            if edit == EditCmd::Submit {
+                self.dispatch(UiAction::CloseBookmarkPopover);
+                return;
+            }
+            edit_text(&mut popover.title, &mut self.win.select_all_field, edit);
+        } else if ui.add_bookmark_modal_open {
+            match edit {
+                EditCmd::Complete => {
+                    ui.add_bookmark_field = 1 - ui.add_bookmark_field;
+                    self.win.select_all_field = false;
+                }
+                EditCmd::Submit => self.dispatch(UiAction::SubmitAddBookmarkModal),
+                edit if ui.add_bookmark_field == 0 => edit_text(&mut ui.add_bookmark_title, &mut self.win.select_all_field, edit),
+                edit => edit_text(&mut ui.add_bookmark_url, &mut self.win.select_all_field, edit),
+            }
+        } else if edit == EditCmd::Submit {
+            self.dispatch(UiAction::SubmitNewFolderModal);
+        } else {
+            edit_text(&mut ui.new_folder_name, &mut self.win.select_all_field, edit);
         }
+        self.win.dirty = true;
     }
 
     fn on_omnibox_edit(&mut self, edit: EditCmd) {
@@ -1055,6 +1364,7 @@ impl<'a> WindowContext<'a> {
     fn navigate_active(&mut self, raw: &str) {
         self.leave_fullscreen(true);
         if self.win.browser.navigate_active(raw, now_ms()).is_some() {
+            self.clear_internal_editors();
             self.win.ui.reader_scroll_y = 0.0;
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.find_results = None;
@@ -1083,12 +1393,14 @@ impl<'a> WindowContext<'a> {
             self.dispatch(UiAction::CloseFindInPage);
         }
         if self.win.browser.activate_tab(id, now) {
+            self.clear_internal_editors();
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.reader_scroll_y = self.win.browser.tab(id).map_or(0.0, |t| t.scroll_y as f32);
         }
     }
 
     fn dispatch(&mut self, action: UiAction) {
+        if action != UiAction::NoOp { self.win.select_all_field = false; }
         if matches!(
             action,
             UiAction::OpenOmnibox
@@ -1096,6 +1408,12 @@ impl<'a> WindowContext<'a> {
                 | UiAction::FindNext
                 | UiAction::FindPrev
                 | UiAction::NewTab
+                | UiAction::FocusSettingsSearch
+                | UiAction::FocusBookmarksSearch
+                | UiAction::OpenBookmarkPopover
+                | UiAction::ToggleBookmark
+                | UiAction::OpenAddBookmarkModal
+                | UiAction::OpenNewFolderModal
                 | UiAction::FocusHistorySearch
                 | UiAction::OpenAddPassword
                 | UiAction::OpenAddShortcut
@@ -1107,7 +1425,39 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.context_menu.is_some() && action != UiAction::NoOp {
             self.win.ui.close_context_menu();
         }
-        if !matches!(action, UiAction::FocusHistorySearch) {
+        let keep_menu = matches!(action, UiAction::NoOp | UiAction::ToggleMenu
+            | UiAction::HoverMainSubmenu(_) | UiAction::KeepSubmenuOpen
+            | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom);
+        let keep_folder = matches!(action, UiAction::NoOp | UiAction::KeepSubmenuOpen
+            | UiAction::OpenBookmarkBarFolder { .. } | UiAction::HoverBookmarkSubfolder(_));
+        if self.win.ui.bookmark_popover.is_some()
+            && !matches!(action, UiAction::NoOp | UiAction::CloseBookmarkPopover | UiAction::RemovePopoverBookmark
+                | UiAction::TogglePopoverFolderMenu | UiAction::SetPopoverBookmarkFolder(_) | UiAction::OpenBookmarkPopover)
+        {
+            let folder = self.win.ui.bookmark_popover.as_ref().map(|p| p.folder_id);
+            if !self.save_bookmark_popover() {
+                return;
+            }
+            if action == UiAction::OpenInternalPage(InternalPage::Bookmarks) {
+                self.select_bookmark_folder(folder.unwrap_or_default());
+            }
+        }
+        if self.win.ui.menu_open && !keep_menu {
+            self.win.ui.menu_open = false;
+            self.win.ui.active_submenu = None;
+            self.win.ui.hovered_action = None;
+        }
+        if self.win.ui.open_bookmark_folder.is_some() && !keep_folder {
+            self.win.ui.open_bookmark_folder = None;
+            self.win.ui.open_bookmark_subfolder = None;
+            self.win.ui.hovered_action = None;
+        }
+        if matches!(action, UiAction::ToggleSelectBookmark(_) | UiAction::ToggleSelectAllBookmarks
+            | UiAction::OpenAddBookmarkModal | UiAction::OpenNewFolderModal)
+        {
+            self.win.ui.bookmarks_search_focused = false;
+        }
+        if !matches!(action, UiAction::FocusHistorySearch | UiAction::NoOp) {
             self.win.ui.history_search_focused = false;
         }
         self.dispatch_inner(action);
@@ -1127,18 +1477,21 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::NewTab => {
                 self.leave_fullscreen(true);
-                let id = self.win.browser.open_new_tab(now);
+                self.clear_internal_editors();
+                let id = open_tab(&mut self.win.browser, InternalPage::NewTab.url(), now);
                 self.register_tab(id);
                 self.win.ui.reader_scroll_y = 0.0;
                 self.win.ui.page_scroll_y = 0.0;
                 self.win.ui.open_omnibox("");
                 self.omnibox_refresh();
             }
-            UiAction::NewWindow => {
+            UiAction::NewWindow | UiAction::NewPrivateWindow => {
                 self.win.close_popups();
-                self.command = Some(WindowCommand::Open(None));
+                self.command = Some(WindowCommand::Open { urls: Vec::new(), private: action == UiAction::NewPrivateWindow });
             }
-            UiAction::OpenUrlInNewWindow(url) => self.command = Some(WindowCommand::Open(Some(url))),
+            UiAction::OpenUrlInNewWindow(url) => {
+                self.command = Some(WindowCommand::Open { urls: vec![url], private: self.win.is_private });
+            }
             UiAction::DetachTabToNewWindow(tab) => self.command = Some(WindowCommand::Detach(tab)),
             UiAction::MoveTabToWindow { tab, window_key } => {
                 self.command = Some(WindowCommand::MoveTab { tab, target: window_key });
@@ -1200,28 +1553,18 @@ impl<'a> WindowContext<'a> {
                 self.win.browser.toggle_layout();
                 self.save_settings();
             }
-            UiAction::SetLayout(mode) => {
-                self.win.browser.settings.layout = mode;
-                self.save_settings();
-            }
             UiAction::ToggleMenu => {
-                if self.win.ui.menu_open {
-                    self.win.ui.menu_open = false;
-                } else {
-                    self.win.ui.close_omnibox();
-                    self.win.ui.menu_open = true;
-                }
+                let open = !self.win.ui.menu_open;
+                self.win.close_popups();
+                self.win.ui.menu_open = open;
             }
             UiAction::CycleTheme => {
                 self.win.browser.cycle_theme();
                 self.save_settings();
             }
-            UiAction::SetTheme(mode) => {
-                self.win.browser.settings.theme = mode;
-                self.save_settings();
-            }
             UiAction::OpenInternalPage(p) => {
-                self.win.ui.menu_open = false;
+                self.win.close_popups();
+                self.clear_internal_editors();
                 let on_native = self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Native);
                 if on_native {
                     self.navigate_active(p.url());
@@ -1306,16 +1649,35 @@ impl<'a> WindowContext<'a> {
             UiAction::StartWindowDrag => {
                 let _ = self.win.window.drag_window();
             }
-            UiAction::ToggleBookmark => self.toggle_bookmark(now),
+            UiAction::OpenBookmarkPopover => {
+                if self.win.ui.bookmark_popover.is_some() {
+                    self.save_bookmark_popover();
+                } else {
+                    self.open_bookmark_popover(now);
+                }
+            }
+            UiAction::ToggleBookmark => {
+                if self.win.active_bookmarked {
+                    if let Some(tab) = self.win.browser.active_tab_meta() {
+                        let result = self.shared.storage.remove_bookmark_by_url(&tab.url);
+                        self.bookmark_result(result);
+                    }
+                } else {
+                    self.open_bookmark_popover(now);
+                }
+            }
             UiAction::DeleteBookmark(id) => {
-                self.shared.bookmarks_changed |= self.shared.storage.remove_bookmark(id).unwrap_or(false);
+                let result = self.shared.storage.remove_bookmark(id);
+                self.bookmark_result(result);
             }
             UiAction::DeleteHistoryEntry(id) => {
-                let _ = self.shared.storage.delete_history_entry(id);
+                self.shared.history_changed |= self.shared.storage.delete_history_entry(id).unwrap_or(false);
             }
             UiAction::ClearHistory => {
-                let _ = self.shared.storage.clear_history();
-                self.show_toast("Historique effacé");
+                if self.shared.storage.clear_history().is_ok() {
+                    self.shared.history_changed = true;
+                    self.show_toast("Historique effacé");
+                }
             }
             UiAction::FocusHistorySearch => self.win.ui.history_search_focused = true,
             UiAction::SavePendingPassword => {
@@ -1379,13 +1741,17 @@ impl<'a> WindowContext<'a> {
                     }
                 }
             }
-            UiAction::OpenFindInPage => {
-                if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::WebView) {
+            UiAction::OpenFindInPage => match self.active_page() {
+                Some(InternalPage::Bookmarks) => self.win.ui.bookmarks_search_focused = true,
+                Some(InternalPage::Settings) => self.win.ui.settings_search_focused = true,
+                Some(InternalPage::History) => self.win.ui.history_search_focused = true,
+                _ if self.shared.tabs.active_is_webview(&self.win.browser) => {
                     self.leave_fullscreen(true);
                     self.win.ui.open_find();
                     self.win.focus_chrome_pending = true;
                 }
-            }
+                _ => {}
+            },
             UiAction::CloseFindInPage => {
                 self.win.ui.close_find();
                 self.shared.tabs.with_active(&self.win.browser, |r| r.clear_find_in_page());
@@ -1399,11 +1765,7 @@ impl<'a> WindowContext<'a> {
                 }
                 self.win.focus_chrome_pending = true;
             }
-            UiAction::ResetZoom => {
-                if self.win.browser.set_active_zoom(1.0).is_some() {
-                    self.shared.tabs.with_active(&self.win.browser, |r| r.set_zoom(1.0));
-                }
-            }
+            UiAction::ResetZoom | UiAction::ZoomIn | UiAction::ZoomOut => self.update_zoom(&action),
             UiAction::DuplicateTab(id) => {
                 if let Some(id) = self.win.browser.duplicate_tab(id, now) {
                     self.leave_fullscreen(true);
@@ -1462,7 +1824,7 @@ impl<'a> WindowContext<'a> {
                 Some(b) => {
                     let rep = imagine_storage::import_browser_profile(&self.shared.storage, &b, now);
                     // L'import peut avoir écrit des favoris avant de produire un avertissement.
-                    self.shared.bookmarks_changed |= b.bookmarks_path.is_some();
+                    self.shared.reload_bookmarks();
                     self.finish_import(rep);
                 }
                 None => self.show_toast("Navigateur introuvable"),
@@ -1484,24 +1846,170 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::LookupOsKeychain => self.lookup_os_keychain(now),
             UiAction::ImportFromOsKeychain => self.import_from_os_keychain(now),
+            UiAction::HoverMainSubmenu(submenu) => self.win.ui.set_hovered_action(Some(UiAction::HoverMainSubmenu(submenu))),
+            UiAction::KeepSubmenuOpen => {}
+            UiAction::ToggleWindowFullscreen => {
+                let mode = self.win.window.fullscreen().is_none()
+                    .then_some(winit::window::Fullscreen::Borderless(None));
+                self.win.window.set_fullscreen(mode);
+            }
+            UiAction::PrintPage => {
+                self.shared.tabs.with_active(&self.win.browser, |r| r.print_page());
+            }
+            UiAction::SavePage | UiAction::ViewPageSource | UiAction::TakeScreenshot | UiAction::OpenDevTools => {
+                self.run_page_tool(action);
+            }
+            UiAction::CreateShortcutFromActive => {
+                if let Some((title, url)) = self.win.browser.active_tab_meta()
+                    .filter(|t| bookmarks::is_web_url(&t.url))
+                    .map(|t| (t.title.clone(), t.url.clone()))
+                {
+                    if self.win.browser.add_shortcut(&title, &url).is_some() {
+                        self.save_shortcuts();
+                        self.show_toast("Raccourci ajouté à la page Nouvel onglet");
+                    } else {
+                        self.show_toast("Ce raccourci existe déjà");
+                    }
+                }
+            }
+            UiAction::OpenCustomize => {
+                self.win.ui.customize_open = true;
+                self.win.ui.customize_scroll_y = 0.0;
+            }
+            UiAction::CloseCustomize => self.win.ui.customize_open = false,
+            UiAction::OpenSettingsSection(section) => {
+                self.dispatch_inner(UiAction::OpenInternalPage(InternalPage::Settings));
+                self.win.ui.settings_section = section;
+                self.win.ui.settings_search.clear();
+                self.win.ui.page_scroll_y = 0.0;
+            }
+            UiAction::ReopenClosedTabAt(index) => {
+                if index < self.win.browser.closed_tabs.len() {
+                    let closed = self.win.browser.closed_tabs.remove(index);
+                    self.win.browser.closed_tabs.push(closed);
+                    self.run_shortcut(ShortcutCmd::ReopenClosedTab);
+                }
+            }
+            UiAction::BookmarkAllTabs => self.bookmark_all_tabs(now),
+            UiAction::OpenHelpCenter => self.open_url_in_new_tab(page_tools::HELP_URL, now),
+            UiAction::ReportIssue => self.open_url_in_new_tab(page_tools::ISSUES_URL, now),
+            UiAction::OpenWhatsNew => self.open_url_in_new_tab(page_tools::RELEASES_URL, now),
+            UiAction::QuitApp => self.shared.quit = true,
+            UiAction::SetLayout(_) | UiAction::SetTheme(_) | UiAction::SetAccent(_) | UiAction::ToggleHomeButton | UiAction::ToggleDownloadsButton
+            | UiAction::ToggleBookmarksBar | UiAction::ToggleNewTabShortcuts | UiAction::ToggleNewTabTintedBg
+            | UiAction::ResetAppearanceDefaults | UiAction::SetSearchEngine(_) | UiAction::ToggleAutocompleteUrls
+            | UiAction::CycleFontSize | UiAction::CycleDefaultZoom | UiAction::ToggleThirdPartyCookies
+            | UiAction::CycleSafeBrowsing | UiAction::ToggleAlwaysHttps | UiAction::ToggleDoNotTrack
+            | UiAction::CycleStartupBehavior => self.update_preferences(action),
+            UiAction::GoHome => self.navigate_active(InternalPage::NewTab.url()),
+            UiAction::ClearBrowsingData => self.clear_browsing_data(),
+            UiAction::FocusSettingsSearch => self.win.ui.settings_search_focused = true,
+            UiAction::CloseBookmarkPopover => {
+                self.save_bookmark_popover();
+            }
+            UiAction::RemovePopoverBookmark => self.remove_popover_bookmark(),
+            UiAction::TogglePopoverFolderMenu => {
+                if let Some(popover) = self.win.ui.bookmark_popover.as_mut() {
+                    popover.folder_menu_open = !popover.folder_menu_open;
+                }
+            }
+            UiAction::SetPopoverBookmarkFolder(id) => {
+                if let Some(popover) = self.win.ui.bookmark_popover.as_mut() {
+                    popover.folder_id = id;
+                    popover.folder_menu_open = false;
+                }
+            }
+            UiAction::OpenBookmarkBarFolder { folder_id, anchor_x } => {
+                let open = self.win.ui.open_bookmark_folder.is_none_or(|(id, _)| id != folder_id);
+                self.win.close_popups();
+                self.win.ui.open_bookmark_folder = open.then_some((folder_id, anchor_x));
+            }
+            UiAction::HoverBookmarkSubfolder(id) => self.win.ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(id))),
+            UiAction::OpenFolderInTabs(id) => self.open_folder_urls(id, false, now),
+            UiAction::OpenFolderInNewWindow(id) => self.open_folder_urls(id, true, now),
+            UiAction::ToggleSidebarFolder(id) => toggle_id(&mut self.win.ui.expanded_sidebar_folders, id),
+            UiAction::SelectBookmarkFolder(id) => self.select_bookmark_folder(id),
+            UiAction::FocusBookmarksSearch => self.win.ui.bookmarks_search_focused = true,
+            UiAction::ToggleSelectBookmark(id) => toggle_id(&mut self.win.ui.bookmarks_selected_ids, id),
+            UiAction::ToggleSelectAllBookmarks => self.toggle_select_all_bookmarks(),
+            UiAction::ClearBookmarkSelection => self.clear_bookmark_selection(),
+            UiAction::OpenSelectedBookmarksInTabs
+            | UiAction::OpenSelectedBookmarksInNewWindow
+            | UiAction::OpenSelectedBookmarksPrivate => {
+                let urls = self.selected_bookmark_urls();
+                let new_window = action != UiAction::OpenSelectedBookmarksInTabs;
+                let private = self.win.is_private || action == UiAction::OpenSelectedBookmarksPrivate;
+                self.open_bookmark_urls(urls, new_window, private, now);
+            }
+            UiAction::CopySelectedBookmarksUrls => {
+                let urls = self.selected_bookmark_urls().join("\n");
+                self.dispatch_inner(UiAction::CopyText(urls));
+            }
+            UiAction::DeleteSelectedBookmarks => {
+                let result = self.shared.storage.delete_bookmarks(&self.win.ui.bookmarks_selected_ids);
+                if self.bookmark_result(result) {
+                    self.clear_bookmark_selection();
+                }
+            }
+            UiAction::ToggleMoveBookmarksMenu => {
+                self.win.ui.move_bookmarks_menu_open = !self.win.ui.move_bookmarks_menu_open;
+                if self.win.ui.move_bookmarks_menu_open {
+                    self.win.ui.page_scroll_y = 0.0;
+                }
+            }
+            UiAction::MoveSelectedBookmarksToFolder(folder) => self.move_selected_bookmarks(folder),
+            UiAction::OpenAddBookmarkModal => {
+                self.win.ui.add_bookmark_modal_open = true;
+                self.win.ui.add_bookmark_title.clear();
+                self.win.ui.add_bookmark_url.clear();
+                self.win.ui.add_bookmark_field = 0;
+            }
+            UiAction::CancelAddBookmarkModal => self.win.ui.add_bookmark_modal_open = false,
+            UiAction::FocusAddBookmarkField(field) => self.win.ui.add_bookmark_field = field.min(1),
+            UiAction::SubmitAddBookmarkModal => self.submit_add_bookmark(now),
+            UiAction::OpenNewFolderModal => {
+                self.win.ui.new_folder_modal_open = true;
+                self.win.ui.new_folder_name.clear();
+            }
+            UiAction::CancelNewFolderModal => self.win.ui.new_folder_modal_open = false,
+            UiAction::SubmitNewFolderModal => self.submit_new_folder(now),
+            UiAction::DeleteBookmarkFolder(id) => {
+                let result = self.shared.storage.delete_bookmark_folder(id);
+                self.bookmark_result(result);
+            }
+            UiAction::OpenBookmarkFolderInManager(id) => {
+                self.dispatch_inner(UiAction::OpenInternalPage(InternalPage::Bookmarks));
+                self.select_bookmark_folder(id);
+            }
         }
         self.win.dirty = true;
     }
 
-    fn toggle_bookmark(&mut self, now: u64) {
-        let Some((url, title)) = self.win.browser.active_tab_meta().map(|t| (t.url.clone(), t.title.clone())) else { return };
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return;
+    fn update_preferences(&mut self, action: UiAction) {
+        if change_preferences(&mut self.win.browser.settings, action) {
+            self.save_settings();
         }
-        if self.shared.storage.is_bookmarked(&url) {
-            if self.shared.storage.remove_bookmark_by_url(&url).unwrap_or(false) {
-                self.shared.bookmarks_changed = true;
-                self.show_toast("Retiré des favoris");
-            }
-        } else if self.shared.storage.add_bookmark(&url, &title, None, now).is_ok() {
-            self.shared.bookmarks_changed = true;
-            self.show_toast("Ajouté aux favoris");
+    }
+
+    fn clear_browsing_data(&mut self) {
+        let history = self.shared.storage.clear_history();
+        let cookies = clear_imported_cookies(&self.shared.storage);
+        let web_data = self.shared.tabs.clear_browsing_data(&self.win.window);
+        self.shared.history_changed |= history.is_ok();
+        self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
+
+        let errors = [history.err().map(|e| e.to_string()), cookies.err().map(|e| e.to_string()),
+            web_data.err().map(|e| e.to_string())];
+        for error in errors.iter().flatten() {
+            tracing::warn!("effacement des données de navigation : {error}");
         }
+        let message = if errors.iter().all(Option::is_none) {
+            "Données de navigation effacées"
+        } else {
+            "Certaines données de navigation n’ont pas pu être effacées"
+        };
+        self.show_toast(message);
+        self.win.ui.dock_toast = true;
     }
 
     fn autofill(&mut self, id: i64) {
@@ -1678,7 +2186,8 @@ impl<'a> WindowContext<'a> {
                 active_bookmarked: self.win.active_bookmarked,
                 matching_passwords: &self.win.matching_passwords,
                 history: &self.win.history_cache,
-                bookmarks: &self.win.bookmarks_cache,
+                bookmarks: &self.shared.bookmarks,
+                bookmark_folders: &self.shared.bookmark_folders,
                 passwords: &self.win.passwords_cache,
                 downloads: &self.shared.downloads,
                 detected_browsers: &self.win.detected_browsers,
@@ -1706,8 +2215,7 @@ impl<'a> WindowContext<'a> {
 
         // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
         // l'omnibox et le menu utilisent l'overlay.
-        let wants_overlay = !self.win.ui.content_fullscreen
-            && (self.win.ui.omnibox_open || self.win.ui.menu_open || self.win.ui.context_menu.is_some());
+        let wants_overlay = !self.win.ui.content_fullscreen && self.win.wants_overlay();
         let active_is_webview = self.shared.tabs.active_is_webview(&self.win.browser);
         let use_window = wants_overlay && active_is_webview && !self.win.overlay_failed;
         let mut inline = wants_overlay && !use_window;
@@ -1744,12 +2252,13 @@ impl<'a> WindowContext<'a> {
         let key = self.win.key;
         let owner = &self.shared.owner;
         self.shared.tabs.sync_active(
-            &mut self.win.browser, &self.win.window, out.content_rect, hide, |id| owner.get(&id) == Some(&key),
+            &mut self.win.browser, &self.win.window, out.content_rect, hide, self.win.is_private,
+            |id| owner.get(&id) == Some(&key),
         );
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
         if self.win.focus_chrome_pending {
             self.win.focus_chrome_pending = false;
-            if self.win.ui.find_open && !self.win.ui.omnibox_open && !self.win.ui.menu_open {
+            if self.win.ui.find_open || self.win.ui.bookmark_popover.is_some() || !active_is_webview {
                 imagine_platform::focus_chrome(&self.win.window);
             }
         }
@@ -1759,6 +2268,9 @@ impl<'a> WindowContext<'a> {
             if let Err(e) = self.shared.gpu.render(&mut o.surface, list, scale as f32) {
                 tracing::warn!("rendu overlay : {e}");
             }
+        }
+        if let Some(panel) = out.customize_panel_rect {
+            self.win.ui.customize_scroll_y = self.win.ui.customize_scroll_y.clamp(0.0, imagine_ui::customize::customize_scroll_limit(panel));
         }
         if self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
             self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
@@ -1853,11 +2365,16 @@ impl WinState {
         imagine_platform::resize_direction(self.cursor.0, self.cursor.1, size.width, size.height, inset, 12.0)
     }
 
+    fn wants_overlay(&self) -> bool {
+        self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
+            || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
+    }
+
     fn close_popups(&mut self) {
-        if self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some() {
+        if self.wants_overlay() {
             self.ui.close_omnibox();
-            self.ui.menu_open = false;
-            self.ui.close_context_menu();
+            self.ui.close_all_menus();
+            self.ui.hovered_action = None;
             self.dirty = true;
         }
     }
@@ -1867,5 +2384,109 @@ impl WinState {
             detach_overlay_window(&self.window, &o.window);
             self.last_overlay_pos = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn submenu_hover_retains_each_side_panel_until_a_main_action_is_hovered() {
+        use imagine_ui::MainSubmenu;
+        let mut ui = UiState { menu_open: true, ..UiState::default() };
+        for (submenu, row) in [
+            (MainSubmenu::Bookmarks, UiAction::OpenBookmarkPopover),
+            (MainSubmenu::History, UiAction::ReopenClosedTabAt(0)),
+            (MainSubmenu::Passwords, UiAction::OpenInternalPage(InternalPage::Passwords)),
+            (MainSubmenu::MoreTools, UiAction::SavePage),
+            (MainSubmenu::Help, UiAction::OpenHelpCenter),
+        ] {
+            assert!(update_hover(&mut ui, Some(UiAction::HoverMainSubmenu(submenu)), false));
+            update_hover(&mut ui, None, false);
+            update_hover(&mut ui, Some(UiAction::KeepSubmenuOpen), false);
+            update_hover(&mut ui, Some(row), false);
+            assert_eq!(ui.active_submenu, Some(submenu));
+            assert!(update_hover(&mut ui, Some(UiAction::NewWindow), false));
+            assert_eq!(ui.active_submenu, None);
+        }
+    }
+
+    #[test]
+    fn a_bookmark_row_only_closes_subfolders_when_hovered_in_the_parent() {
+        let mut ui = UiState { open_bookmark_folder: Some((3, 10.0)), ..UiState::default() };
+        assert!(update_hover(&mut ui, Some(UiAction::HoverBookmarkSubfolder(4)), true));
+        let link = UiAction::OpenUrl("https://example.org".into());
+        update_hover(&mut ui, Some(link.clone()), false);
+        assert_eq!(ui.open_bookmark_subfolder, Some(4));
+        update_hover(&mut ui, Some(link), true);
+        assert_eq!(ui.open_bookmark_subfolder, None);
+    }
+
+    #[test]
+    fn zoom_actions_work_on_a_native_tab() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        assert_eq!(browser.active_tab_meta().unwrap().engine, EngineKind::Native);
+        assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomIn), Some(1.1));
+        assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomOut), Some(1.0));
+        assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomOut), Some(0.9));
+        assert_eq!(update_tab_zoom(&mut browser, &UiAction::ResetZoom), Some(1.0));
+    }
+
+    #[test]
+    fn appearance_controls_change_only_appearance_and_reset_to_defaults() {
+        let mut settings = AppSettings { default_zoom: 125, ..AppSettings::default() };
+        for action in [
+            UiAction::SetTheme(ThemeMode::Dark), UiAction::SetLayout(LayoutMode::Vertical),
+            UiAction::ToggleHomeButton, UiAction::ToggleDownloadsButton, UiAction::ToggleBookmarksBar,
+            UiAction::ToggleNewTabShortcuts, UiAction::ToggleNewTabTintedBg,
+        ] {
+            let previous = settings.clone();
+            assert!(change_preferences(&mut settings, action));
+            assert_ne!(settings, previous);
+        }
+        for accent in AccentColor::ALL {
+            assert!(change_preferences(&mut settings, UiAction::SetAccent(accent)));
+            assert_eq!(settings.accent, accent);
+        }
+        let defaults = AppSettings { default_zoom: 125, ..AppSettings::default() };
+        assert!(change_preferences(&mut settings, UiAction::ResetAppearanceDefaults));
+        assert_eq!(settings, defaults);
+    }
+
+    #[test]
+    fn settings_controls_feed_the_saved_browser_preferences() {
+        let mut settings = AppSettings::default();
+        for action in [
+            UiAction::SetSearchEngine(SearchEngineId::Qwant), UiAction::ToggleAutocompleteUrls,
+            UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::ToggleThirdPartyCookies,
+            UiAction::CycleSafeBrowsing, UiAction::ToggleAlwaysHttps, UiAction::ToggleDoNotTrack,
+            UiAction::CycleStartupBehavior,
+        ] {
+            assert!(change_preferences(&mut settings, action));
+        }
+        assert_eq!(settings.search_engine_name, "Qwant");
+        assert_eq!(settings.font_size, FontSizeSetting::Large);
+        assert_eq!(settings.default_zoom, 110);
+        assert_eq!(settings.safe_browsing, SafeBrowsingMode::Enhanced);
+        assert_eq!(settings.startup_behavior, StartupBehavior::NewTab);
+        assert!(settings.do_not_track);
+        assert!(!settings.autocomplete_urls);
+        assert!(!settings.block_third_party_cookies);
+        assert!(!settings.always_https);
+    }
+
+    #[test]
+    fn edits_replace_selected_text_and_ignore_control_characters() {
+        let mut title = "Ancien favori".to_owned();
+        let mut selected = false;
+        edit_text(&mut title, &mut selected, EditCmd::SelectAll);
+        edit_text(&mut title, &mut selected, EditCmd::Insert("Rust\n é".into()));
+        assert_eq!(title, "Rust é");
+        edit_text(&mut title, &mut selected, EditCmd::Backspace);
+        assert_eq!(title, "Rust ");
+        edit_text(&mut title, &mut selected, EditCmd::DeleteWordBackward);
+        assert!(title.is_empty());
     }
 }

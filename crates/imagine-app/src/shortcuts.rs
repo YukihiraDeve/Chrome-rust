@@ -26,7 +26,18 @@ pub enum ShortcutCmd {
     OpenMemory,
     ToggleBookmark,
     OpenHistory,
-    OpenBookmarks,
+    OpenBookmarksManager,
+    NewPrivateWindow,
+    ToggleBookmarksBar,
+    BookmarkAllTabs,
+    PrintPage,
+    SavePage,
+    TakeScreenshot,
+    OpenDevTools,
+    ViewPageSource,
+    ReportIssue,
+    ClearBrowsingData,
+    DismissPopups,
     OpenDownloads,
     FindInPage,
     ZoomIn,
@@ -117,6 +128,11 @@ pub fn normalize_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState)
 }
 
 pub fn map_shortcut_event(event: &KeyEvent, mods: ModifiersState) -> Option<ShortcutCmd> {
+    if mods == ModifiersState::ALT | ModifiersState::SHIFT
+        && event.physical_key == PhysicalKey::Code(KeyCode::KeyI)
+    {
+        return Some(ShortcutCmd::ReportIssue);
+    }
     map_shortcut(&normalize_key(&event.logical_key, event.physical_key, mods), mods)
 }
 
@@ -153,10 +169,21 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
     }
     if super_primary && mods.contains(primary) && mods.alt_key() {
         match key {
+            Key::Character(c) if !shift => match c.to_ascii_lowercase().as_str() {
+                "b" => return Some(ShortcutCmd::OpenBookmarksManager),
+                "i" => return Some(ShortcutCmd::OpenDevTools),
+                "u" => return Some(ShortcutCmd::ViewPageSource),
+                _ => {}
+            },
             Key::Named(NamedKey::ArrowRight) => return Some(ShortcutCmd::NextTab),
             Key::Named(NamedKey::ArrowLeft) => return Some(ShortcutCmd::PrevTab),
             _ => {}
         }
+    }
+    if mods.alt_key() && shift && !(mods.control_key() || mods.super_key())
+        && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("i"))
+    {
+        return Some(ShortcutCmd::ReportIssue);
     }
     if mods.alt_key() && !mods.contains(primary) {
         return match key {
@@ -179,6 +206,9 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         // Préserve AltGr (Ctrl+Alt) sous Windows.
         return None;
     }
+    if shift && matches!(key, Key::Named(NamedKey::Backspace | NamedKey::Delete)) {
+        return Some(ShortcutCmd::ClearBrowsingData);
+    }
     let Key::Character(s) = key else {
         return None;
     };
@@ -188,11 +218,17 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         ("k", true) => Some(ShortcutCmd::HibernateAllBackground),
         ("t", false) => Some(ShortcutCmd::NewTab),
         ("n", false) => Some(ShortcutCmd::NewWindow),
+        ("n", true) => Some(ShortcutCmd::NewPrivateWindow),
         ("t", true) => Some(ShortcutCmd::ReopenClosedTab),
         ("g", false) => Some(ShortcutCmd::FindNext),
         ("g", true) => Some(ShortcutCmd::FindPrev),
         (",", false) => Some(ShortcutCmd::OpenSettings),
+        ("p", false) => Some(ShortcutCmd::PrintPage),
         ("p", true) => Some(ShortcutCmd::OpenPasswords),
+        ("s", false) => Some(ShortcutCmd::SavePage),
+        ("s", true) if super_primary => Some(ShortcutCmd::TakeScreenshot),
+        ("i", true) if !super_primary => Some(ShortcutCmd::OpenDevTools),
+        ("u", false) if !super_primary => Some(ShortcutCmd::ViewPageSource),
         ("q", false) if super_primary => Some(ShortcutCmd::Quit),
         ("9", false) => Some(ShortcutCmd::LastTab),
         ("w", false) => Some(ShortcutCmd::CloseTab),
@@ -205,7 +241,9 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         ("d", false) => Some(ShortcutCmd::ToggleBookmark),
         ("y", false) => Some(ShortcutCmd::OpenHistory),
         ("h", false) if primary == ModifiersState::CONTROL => Some(ShortcutCmd::OpenHistory),
-        ("b", true) => Some(ShortcutCmd::OpenBookmarks),
+        ("b", true) => Some(ShortcutCmd::ToggleBookmarksBar),
+        ("d", true) => Some(ShortcutCmd::BookmarkAllTabs),
+        ("o", true) if !super_primary => Some(ShortcutCmd::OpenBookmarksManager),
         ("j", true) => Some(ShortcutCmd::OpenDownloads),
         ("f", false) => Some(ShortcutCmd::FindInPage),
         ("+" | "=", _) => Some(ShortcutCmd::ZoomIn),
@@ -256,6 +294,9 @@ pub fn map_webview_shortcut_for(
     primary: ModifiersState,
 ) -> Option<ShortcutCmd> {
     let k = match key {
+        "DismissPopups" if !(meta || ctrl || shift || alt) => return Some(ShortcutCmd::DismissPopups),
+        "Backspace" => Key::Named(NamedKey::Backspace),
+        "Delete" => Key::Named(NamedKey::Delete),
         "Escape" => Key::Named(NamedKey::Escape),
         "Tab" => Key::Named(NamedKey::Tab),
         "ArrowLeft" => Key::Named(NamedKey::ArrowLeft),
@@ -334,9 +375,8 @@ mod tests {
     fn new_window_on_macos_and_windows() {
         for primary in [ModifiersState::SUPER, ModifiersState::CONTROL] {
             assert_eq!(map_shortcut_for(&ch("n"), primary, primary), Some(ShortcutCmd::NewWindow));
-            for extra in [ModifiersState::SHIFT, ModifiersState::ALT] {
-                assert_eq!(map_shortcut_for(&ch("n"), primary | extra, primary), None);
-            }
+            assert_eq!(map_shortcut_for(&ch("n"), primary | ModifiersState::SHIFT, primary), Some(ShortcutCmd::NewPrivateWindow));
+            assert_eq!(map_shortcut_for(&ch("n"), primary | ModifiersState::ALT, primary), None);
         }
     }
 
@@ -345,7 +385,7 @@ mod tests {
         let primary = primary_modifier();
         let (meta, ctrl) = (primary.super_key(), primary.control_key());
         assert_eq!(map_webview_shortcut("n", meta, ctrl, false, false), Some(ShortcutCmd::NewWindow));
-        assert_eq!(map_webview_shortcut("n", meta, ctrl, true, false), None);
+        assert_eq!(map_webview_shortcut("n", meta, ctrl, true, false), Some(ShortcutCmd::NewPrivateWindow));
         assert_eq!(map_webview_shortcut("n", meta, ctrl, false, true), None);
     }
 
@@ -373,7 +413,7 @@ mod tests {
         let cs = CMD | ModifiersState::SHIFT;
         assert_eq!(map_shortcut_for(&ch("R"), cs, CMD), Some(ShortcutCmd::ToggleReader));
         assert_eq!(map_shortcut_for(&ch("M"), cs, CMD), Some(ShortcutCmd::OpenMemory));
-        assert_eq!(map_shortcut_for(&ch("S"), cs, CMD), Some(ShortcutCmd::ToggleLayout));
+        assert_eq!(map_shortcut_for(&ch("S"), cs, CMD), Some(ShortcutCmd::TakeScreenshot));
         assert_eq!(map_shortcut_for(&ch("b"), CMD, CMD), Some(ShortcutCmd::ToggleLayout));
     }
 
@@ -422,7 +462,7 @@ mod tests {
         assert_eq!(map_shortcut_for(&ch("h"), CTRL, CTRL), Some(ShortcutCmd::OpenHistory));
         assert_eq!(map_shortcut_for(&ch("y"), CTRL, CTRL), Some(ShortcutCmd::OpenHistory));
         assert_eq!(map_shortcut_for(&ch("h"), CMD, CMD), None);
-        assert_eq!(map_shortcut_for(&ch("B"), cs, CMD), Some(ShortcutCmd::OpenBookmarks));
+        assert_eq!(map_shortcut_for(&ch("B"), cs, CMD), Some(ShortcutCmd::ToggleBookmarksBar));
         assert_eq!(map_shortcut_for(&ch("J"), ctrl_shift, CTRL), Some(ShortcutCmd::OpenDownloads));
         assert_eq!(map_shortcut_for(&ch("f"), CMD, CMD), Some(ShortcutCmd::FindInPage));
         assert_eq!(map_shortcut_for(&ch("f"), CTRL, CTRL), Some(ShortcutCmd::FindInPage));
@@ -480,6 +520,43 @@ mod tests {
         assert_eq!(map_webview_shortcut_for("f", false, true, false, false, CMD), Some(ShortcutCmd::FindInPage));
         assert_eq!(map_webview_shortcut_for("a", false, false, false, false, CMD), None);
         assert_eq!(map_webview_shortcut_for("Enter", true, false, false, false, CMD), None);
+    }
+
+    #[test]
+    fn new_browser_shortcuts_match_native_and_webview() {
+        for primary in [CMD, CTRL] {
+            for (key, shift, action) in [
+                ("n", true, ShortcutCmd::NewPrivateWindow),
+                ("b", true, ShortcutCmd::ToggleBookmarksBar),
+                ("d", true, ShortcutCmd::BookmarkAllTabs),
+                ("p", false, ShortcutCmd::PrintPage),
+                ("p", true, ShortcutCmd::OpenPasswords),
+                ("s", false, ShortcutCmd::SavePage),
+            ] {
+                let mods = if shift { primary | ModifiersState::SHIFT } else { primary };
+                assert_eq!(map_shortcut_for(&ch(key), mods, primary), Some(action.clone()));
+                assert_eq!(map_webview_shortcut_for(key, primary == CMD, primary == CTRL, shift, false, primary), Some(action));
+            }
+            for (name, key) in [("Backspace", NamedKey::Backspace), ("Delete", NamedKey::Delete)] {
+                assert_eq!(map_shortcut_for(&Key::Named(key), primary | ModifiersState::SHIFT, primary), Some(ShortcutCmd::ClearBrowsingData));
+                assert_eq!(map_webview_shortcut_for(name, primary == CMD, primary == CTRL, true, false, primary), Some(ShortcutCmd::ClearBrowsingData));
+                assert_eq!(map_shortcut_for(&Key::Named(key), primary, primary), None);
+            }
+        }
+        let cmd_alt = CMD | ModifiersState::ALT;
+        let ctrl_shift = CTRL | ModifiersState::SHIFT;
+        for (key, action) in [
+            ("b", ShortcutCmd::OpenBookmarksManager),
+            ("i", ShortcutCmd::OpenDevTools),
+            ("u", ShortcutCmd::ViewPageSource),
+        ] {
+            assert_eq!(map_shortcut_for(&ch(key), cmd_alt, CMD), Some(action.clone()));
+            assert_eq!(map_webview_shortcut_for(key, true, false, false, true, CMD), Some(action));
+        }
+        assert_eq!(map_shortcut_for(&ch("o"), ctrl_shift, CTRL), Some(ShortcutCmd::OpenBookmarksManager));
+        assert_eq!(map_webview_shortcut_for("o", false, true, true, false, CTRL), Some(ShortcutCmd::OpenBookmarksManager));
+        assert_eq!(map_shortcut_for(&ch("o"), CMD | ModifiersState::SHIFT, CMD), None);
+        assert_eq!(map_shortcut_for(&ch("b"), CTRL | ModifiersState::ALT, CTRL), None);
     }
 
     #[test]

@@ -44,6 +44,7 @@ pub enum EngineEvent {
     ScrollChanged { tab: TabId, scroll_y: f64 },
     FindResults { tab: TabId, current: usize, total: usize },
     NewWindowRequested { tab: TabId, url: String },
+    SecureNavigationRequested { tab: TabId, url: String },
     Crashed { tab: TabId, reason: String },
     CredentialsSubmitted { tab: TabId, origin: String, username: String, password: String },
     DownloadStarted { tab: TabId, url: String, path: String },
@@ -117,6 +118,9 @@ pub trait TabRenderer {
     fn go_forward(&mut self) -> EngineResult<()>;
     fn reload(&mut self) -> EngineResult<()>;
     fn stop(&mut self) -> EngineResult<()>;
+    fn print_page(&mut self) -> EngineResult<()> {
+        Ok(())
+    }
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()>;
     fn set_visible(&mut self, visible: bool) -> EngineResult<()>;
     fn exit_fullscreen(&mut self) -> EngineResult<()> {

@@ -1,0 +1,954 @@
+//! Menus du chrome et popover de favoris, en coordonnées fenêtre.
+
+use std::borrow::Cow;
+
+use imagine_core::{
+    extract_monogram, Bookmark, InternalPage, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
+};
+use imagine_engine::Rect;
+use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+
+use crate::draw::{approx_text_width, r, truncate, Painter};
+use crate::layout::RenderInput;
+use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction};
+
+const MAIN_W: f32 = 288.0;
+const SUBMENU_W: f32 = 316.0;
+const ROW_H: f32 = 34.0;
+const ZOOM_H: f32 = 38.0;
+const PAD: f32 = 6.0;
+const SEP_H: f32 = 9.0;
+const MARGIN: f32 = 8.0;
+
+enum Icon {
+    Glyph(&'static str),
+    Folder,
+    Bookmark(String),
+}
+
+enum Row<'a> {
+    Item {
+        icon: Icon,
+        label: Cow<'a, str>,
+        end: &'static str,
+        action: UiAction,
+    },
+    Heading(&'static str),
+    Separator,
+    Zoom(f64),
+}
+
+impl Row<'_> {
+    fn height(&self) -> f32 {
+        match self {
+            Self::Item { .. } => ROW_H,
+            Self::Heading(_) => 22.0,
+            Self::Separator => SEP_H,
+            Self::Zoom(_) => ZOOM_H,
+        }
+    }
+}
+
+fn item<'a>(
+    icon: &'static str,
+    label: impl Into<Cow<'a, str>>,
+    end: &'static str,
+    action: UiAction,
+) -> Row<'a> {
+    Row::Item {
+        icon: Icon::Glyph(icon),
+        label: label.into(),
+        end,
+        action,
+    }
+}
+
+fn folder_item<'a>(name: &'a str, end: &'static str, action: UiAction) -> Row<'a> {
+    Row::Item {
+        icon: Icon::Folder,
+        label: name.into(),
+        end,
+        action,
+    }
+}
+
+pub(crate) fn bookmark_label(bookmark: &Bookmark) -> &str {
+    if bookmark.title.is_empty() {
+        &bookmark.url
+    } else {
+        &bookmark.title
+    }
+}
+
+pub(crate) fn folder_icon(p: &mut Painter, rc: Rect, color: Color) {
+    let x = rc.x + (rc.width - 12.0) / 2.0;
+    let y = rc.y + (rc.height - 9.0) / 2.0;
+    p.quad(r(x + 1.0, y, 4.0, 1.0), color, 0.5);
+    p.quad(r(x, y + 1.0, 1.0, 2.0), color, 0.5);
+    p.push_quad(
+        Quad::rounded(x, y + 2.0, 12.0, 8.0, Color::TRANSPARENT, 1.5).with_border(color, 1.0),
+    );
+}
+
+pub(crate) fn bookmarks_in(
+    folder_id: i64,
+    data: &[Bookmark],
+) -> impl DoubleEndedIterator<Item = &Bookmark> {
+    data.iter().filter(move |bookmark| {
+        bookmark.folder_id == folder_id
+            || (folder_id == BOOKMARKS_BAR_FOLDER_ID && bookmark.folder_id <= 0)
+    })
+}
+
+pub(crate) fn folder_name<'a>(input: &RenderInput<'a>, folder_id: i64) -> &'a str {
+    match folder_id {
+        BOOKMARKS_BAR_FOLDER_ID => "Barre de favoris",
+        OTHER_BOOKMARKS_FOLDER_ID => "Autres favoris",
+        id => input
+            .data
+            .bookmark_folders
+            .iter()
+            .find(|f| f.id == id)
+            .map_or("Barre de favoris", |f| f.name.as_str()),
+    }
+}
+
+fn rows_height(rows: &[Row<'_>]) -> f32 {
+    2.0 * PAD + rows.iter().map(Row::height).sum::<f32>()
+}
+
+fn surface(p: &mut Painter, panel: Rect, background_action: UiAction) {
+    let pal = p.pal;
+    p.push_quad(
+        Quad::rounded(
+            panel.x,
+            panel.y,
+            panel.width,
+            panel.height,
+            pal.overlay_bg,
+            12.0,
+        )
+        .with_border(pal.border_strong, 1.0)
+        .with_shadow(pal.shadow, 28.0, 10.0),
+    );
+    p.hit(panel, background_action);
+}
+
+fn draw_rows(
+    p: &mut Painter,
+    panel: Rect,
+    rows: &[Row<'_>],
+    active: Option<&UiAction>,
+    background_action: UiAction,
+) -> Option<Rect> {
+    surface(p, panel, background_action);
+    let scale = panel.height / rows_height(rows);
+    let inset = PAD.min(panel.width / 8.0);
+    let mut y = panel.y + PAD * scale;
+    let mut active_row = None;
+    for row in rows {
+        let rc = r(
+            panel.x + inset,
+            y,
+            panel.width - 2.0 * inset,
+            row.height() * scale,
+        );
+        y += rc.height;
+        match row {
+            Row::Item {
+                icon,
+                label,
+                end,
+                action,
+            } => {
+                let selected = active == Some(action);
+                draw_item(p, rc, icon, label, end, action, selected);
+                if selected {
+                    p.hit(
+                        r(panel.x, rc.y, inset, rc.height),
+                        UiAction::KeepSubmenuOpen,
+                    );
+                    p.hit(
+                        r(rc.x + rc.width, rc.y, inset, rc.height),
+                        UiAction::KeepSubmenuOpen,
+                    );
+                    active_row = Some(rc);
+                }
+            }
+            Row::Heading(label) if rc.height >= 14.0 => {
+                p.text_ex(
+                    r(rc.x + 10.0, rc.y, rc.width - 20.0, rc.height),
+                    label,
+                    11.5,
+                    p.pal.text_secondary,
+                    FontWeight::SemiBold,
+                    TextAlign::Left,
+                );
+            }
+            Row::Separator if rc.height >= 1.0 => {
+                p.separator_h(rc.x, rc.y + (rc.height / 2.0).floor(), rc.width);
+            }
+            Row::Zoom(zoom) => draw_zoom(p, rc, *zoom),
+            _ => {}
+        }
+    }
+    active_row
+}
+
+fn draw_item(
+    p: &mut Painter,
+    row: Rect,
+    icon: &Icon,
+    label: &str,
+    end: &str,
+    action: &UiAction,
+    selected: bool,
+) {
+    let pal = p.pal;
+    if selected || p.is_hovered(action) {
+        p.quad(
+            row,
+            if selected {
+                pal.accent_soft
+            } else {
+                pal.overlay_selected
+            },
+            7.0,
+        );
+    }
+    p.hit(row, action.clone());
+    let font = 13.0_f32.min(row.height - 3.0);
+    if font < 8.0 || row.width < 18.0 {
+        return;
+    }
+    let end_font = font.min(11.5);
+    let end_w = (approx_text_width(end, end_font) + 4.0).min(row.width * 0.4);
+    let show_icon = row.width >= 96.0;
+    let padding = if show_icon { 34.0 } else { 6.0 };
+    if show_icon {
+        let icon_rect = r(row.x + 7.0, row.y, 20.0, row.height);
+        match icon {
+            Icon::Glyph(glyph) => p.centered(
+                icon_rect,
+                glyph,
+                font + 1.0,
+                if *glyph == "✓" {
+                    pal.accent_bright
+                } else {
+                    pal.text_secondary
+                },
+                FontWeight::Medium,
+            ),
+            Icon::Folder => folder_icon(p, icon_rect, pal.text_secondary),
+            Icon::Bookmark(monogram) => p.monogram(
+                r(
+                    icon_rect.x + 2.0,
+                    row.y + (row.height - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                ),
+                monogram,
+                9.0,
+            ),
+        }
+    }
+    let label_w = row.width - padding - end_w - 8.0;
+    if label_w >= font {
+        p.label(
+            r(row.x + padding, row.y, label_w, row.height),
+            &truncate(label, (label_w / (font * 0.53)) as usize),
+            font,
+            pal.text_primary,
+        );
+    }
+    if !end.is_empty() && end_w >= 5.0 {
+        p.text_ex(
+            r(row.x + row.width - end_w - 8.0, row.y, end_w, row.height),
+            end,
+            end_font,
+            pal.text_secondary,
+            FontWeight::Regular,
+            TextAlign::Right,
+        );
+    }
+}
+
+fn draw_zoom(p: &mut Painter, row: Rect, zoom: f64) {
+    let pal = p.pal;
+    let controls_w = 152.0_f32.min(row.width);
+    if row.width >= 218.0 && row.height >= 12.0 {
+        p.centered(
+            r(row.x + 7.0, row.y, 20.0, row.height),
+            "⊕",
+            14.0,
+            pal.text_secondary,
+            FontWeight::Medium,
+        );
+        p.label(
+            r(
+                row.x + 34.0,
+                row.y,
+                row.width - controls_w - 34.0,
+                row.height,
+            ),
+            "Zoom",
+            13.0,
+            pal.text_primary,
+        );
+    }
+    let mut x = row.x + row.width - controls_w;
+    let height = 30.0_f32.min(row.height);
+    let y = row.y + (row.height - height) / 2.0;
+    for (label, fraction, action, outlined) in [
+        ("−".into(), 30.0, UiAction::ZoomOut, true),
+        (
+            format!("{} %", (zoom * 100.0).round()),
+            56.0,
+            UiAction::ResetZoom,
+            false,
+        ),
+        ("+".into(), 30.0, UiAction::ZoomIn, true),
+        ("⛶".into(), 36.0, UiAction::ToggleWindowFullscreen, false),
+    ] {
+        let width = controls_w * fraction / 152.0;
+        let rc = r(x, y, width, height);
+        let fill = if p.is_hovered(&action) {
+            pal.overlay_selected
+        } else {
+            pal.overlay_bg
+        };
+        if outlined {
+            p.bordered(rc, fill, 7.0, pal.border_strong);
+        } else if p.is_hovered(&action) {
+            p.quad(rc, fill, 7.0);
+        }
+        let font = 13.0_f32.min((height - 2.0).min(width * 0.8));
+        if font >= 8.0 {
+            p.centered(rc, &label, font, pal.text_primary, FontWeight::Medium);
+        }
+        p.hit(rc, action);
+        x += width;
+    }
+}
+
+fn shortcut(platform: PlatformChrome, mac: &'static str, windows: &'static str) -> &'static str {
+    match platform {
+        PlatformChrome::MacOs => mac,
+        PlatformChrome::Windows => windows,
+    }
+}
+
+pub(crate) fn bookmarks_bar_shortcut(platform: PlatformChrome) -> &'static str {
+    shortcut(platform, "⇧⌘B", "Ctrl+Maj+B")
+}
+
+fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
+    use MainSubmenu::{Bookmarks, Help, History, MoreTools, Passwords};
+    use UiAction::HoverMainSubmenu as hover;
+    let keys = |mac, windows| shortcut(input.platform, mac, windows);
+    let zoom = input
+        .browser
+        .active_tab_meta()
+        .map_or(1.0, |tab| tab.zoom_factor);
+    vec![
+        item("+", "Nouvel onglet", keys("⌘T", "Ctrl+T"), UiAction::NewTab),
+        item(
+            "□",
+            "Nouvelle fenêtre",
+            keys("⌘N", "Ctrl+N"),
+            UiAction::NewWindow,
+        ),
+        item(
+            "◈",
+            "Nouvelle fenêtre privée",
+            keys("⇧⌘N", "Ctrl+Maj+N"),
+            UiAction::NewPrivateWindow,
+        ),
+        Row::Separator,
+        item("⚐", "Favoris", "›", hover(Bookmarks)),
+        item("◷", "Historique", "›", hover(History)),
+        item(
+            "↓",
+            "Téléchargements",
+            keys("⌥⌘L", "Ctrl+J"),
+            UiAction::OpenInternalPage(InternalPage::Downloads),
+        ),
+        item("⚿", "Mots de passe et saisie auto", "›", hover(Passwords)),
+        Row::Separator,
+        Row::Zoom(zoom),
+        Row::Separator,
+        item("▤", "Imprimer…", keys("⌘P", "Ctrl+P"), UiAction::PrintPage),
+        item(
+            "⌕",
+            "Rechercher dans la page…",
+            keys("⌘F", "Ctrl+F"),
+            UiAction::OpenFindInPage,
+        ),
+        item("⚒", "Plus d’outils", "›", hover(MoreTools)),
+        Row::Separator,
+        item("◉", "Personnaliser Imagine", "", UiAction::OpenCustomize),
+        item(
+            "⚙",
+            "Paramètres",
+            keys("⌘,", ""),
+            UiAction::OpenInternalPage(InternalPage::Settings),
+        ),
+        item("ⓘ", "Aide", "›", hover(Help)),
+        Row::Separator,
+        item(
+            "⇥",
+            keys("Quitter Imagine", "Quitter"),
+            keys("⌘Q", ""),
+            UiAction::QuitApp,
+        ),
+    ]
+}
+
+fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a>> {
+    let keys = |mac, windows| shortcut(input.platform, mac, windows);
+    match submenu {
+        MainSubmenu::Bookmarks => {
+            let mark = if input.browser.settings.show_bookmarks_bar {
+                "✓"
+            } else {
+                ""
+            };
+            let mut rows = vec![
+                item(
+                    "☆",
+                    "Ajouter cet onglet aux favoris",
+                    keys("⌘D", "Ctrl+D"),
+                    UiAction::OpenBookmarkPopover,
+                ),
+                item(
+                    "☆",
+                    "Ajouter tous les onglets…",
+                    keys("⇧⌘D", "Ctrl+Maj+D"),
+                    UiAction::BookmarkAllTabs,
+                ),
+                Row::Separator,
+                item(
+                    mark,
+                    "Afficher la barre de favoris",
+                    bookmarks_bar_shortcut(input.platform),
+                    UiAction::ToggleBookmarksBar,
+                ),
+                item(
+                    "⚐",
+                    "Gestionnaire de favoris",
+                    keys("⌥⌘B", "Ctrl+Maj+O"),
+                    UiAction::OpenInternalPage(InternalPage::Bookmarks),
+                ),
+                Row::Separator,
+            ];
+            rows.extend(
+                input
+                    .data
+                    .bookmark_folders
+                    .iter()
+                    .filter(|f| f.parent_id == Some(BOOKMARKS_BAR_FOLDER_ID))
+                    .map(|f| folder_item(&f.name, "", UiAction::OpenBookmarkFolderInManager(f.id))),
+            );
+            rows.push(folder_item(
+                "Autres favoris",
+                "",
+                UiAction::OpenBookmarkFolderInManager(OTHER_BOOKMARKS_FOLDER_ID),
+            ));
+            rows
+        }
+        MainSubmenu::History => {
+            let mut rows = vec![
+                item(
+                    "◷",
+                    "Historique complet",
+                    keys("⌘Y", "Ctrl+H"),
+                    UiAction::OpenInternalPage(InternalPage::History),
+                ),
+                Row::Separator,
+                Row::Heading("Onglets récemment fermés"),
+            ];
+            let recent = input.browser.closed_tabs.iter().enumerate().rev().take(5);
+            for (position, (index, (url, title))) in recent.enumerate() {
+                let label = if title.is_empty() { url } else { title };
+                let end = if position == 0 {
+                    keys("⇧⌘T", "Ctrl+Maj+T")
+                } else {
+                    ""
+                };
+                rows.push(item(
+                    "◎",
+                    label.as_str(),
+                    end,
+                    UiAction::ReopenClosedTabAt(index),
+                ));
+            }
+            rows.push(Row::Separator);
+            rows.push(item(
+                "×",
+                "Effacer les données…",
+                keys("⇧⌘⌫", "Ctrl+Maj+Suppr"),
+                UiAction::OpenSettingsSection(SettingsSection::Privacy),
+            ));
+            rows
+        }
+        MainSubmenu::Passwords => {
+            let open = UiAction::OpenInternalPage(InternalPage::Passwords);
+            vec![
+                item("⚿", "Mots de passe", "", open.clone()),
+                item("▤", "Moyens de paiement", "", open.clone()),
+                item("⌂", "Adresses", "", open),
+            ]
+        }
+        MainSubmenu::MoreTools => vec![
+            item(
+                "▣",
+                "Enregistrer la page sous…",
+                keys("⌘S", "Ctrl+S"),
+                UiAction::SavePage,
+            ),
+            item(
+                "+",
+                "Créer un raccourci…",
+                "",
+                UiAction::CreateShortcutFromActive,
+            ),
+            item("◫", "Mode lecture", "", UiAction::ToggleReaderMode),
+            item(
+                "▧",
+                "Capture d’écran",
+                keys("⇧⌘S", ""),
+                UiAction::TakeScreenshot,
+            ),
+            Row::Separator,
+            item(
+                "‹›",
+                "Outils de développement",
+                keys("⌥⌘I", "Ctrl+Maj+I"),
+                UiAction::OpenDevTools,
+            ),
+            item(
+                "",
+                "Afficher le code source",
+                keys("⌥⌘U", "Ctrl+U"),
+                UiAction::ViewPageSource,
+            ),
+            item(
+                "▥",
+                "Moniteur Mémoire",
+                "",
+                UiAction::OpenInternalPage(InternalPage::Memory),
+            ),
+        ],
+        MainSubmenu::Help => vec![
+            item("ⓘ", "Centre d’aide", "", UiAction::OpenHelpCenter),
+            item(
+                "⚑",
+                "Signaler un problème…",
+                keys("⌥⇧I", "Alt+Maj+I"),
+                UiAction::ReportIssue,
+            ),
+            item("☆", "Nouveautés d’Imagine", "", UiAction::OpenWhatsNew),
+            item(
+                "ⓘ",
+                "À propos d’Imagine",
+                "",
+                UiAction::OpenSettingsSection(SettingsSection::About),
+            ),
+        ],
+    }
+}
+
+fn margin(extent: f32) -> f32 {
+    MARGIN.min(extent * 0.05)
+}
+
+fn panel_at(x: f32, y: f32, width: f32, height: f32, w: f32, h: f32) -> Rect {
+    let mx = margin(w);
+    let my = margin(h);
+    let width = width.min(w - 2.0 * mx);
+    let height = height.min(h - 2.0 * my);
+    r(
+        x.clamp(mx, (w - mx - width).max(mx)),
+        y.clamp(my, (h - my - height).max(my)),
+        width,
+        height,
+    )
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    r(
+        x,
+        y,
+        (a.x + a.width).max(b.x + b.width) - x,
+        (a.y + a.height).max(b.y + b.height) - y,
+    )
+}
+
+fn side_panel(
+    rows: &[Row<'_>],
+    group: Rect,
+    row: Rect,
+    right: bool,
+    w: f32,
+    h: f32,
+) -> Option<Rect> {
+    let edge = if right {
+        group.x + group.width
+    } else {
+        group.x
+    };
+    let available = if right {
+        w - margin(w) - edge
+    } else {
+        edge - margin(w)
+    };
+    let width = SUBMENU_W.min(available);
+    if width < 24.0 {
+        return None;
+    }
+    let x = if right { edge } else { edge - width };
+    Some(panel_at(x, row.y - PAD, width, rows_height(rows), w, h))
+}
+
+pub(crate) fn draw_menu(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    dots: Rect,
+    vertical: bool,
+    viewport: Rect,
+) -> Rect {
+    let (w, h) = (viewport.width, viewport.height);
+    let rows = main_rows(input);
+    let preferred_y = dots.y + dots.height + 4.0;
+    let height = if vertical {
+        dots.y - 6.0 - margin(h)
+    } else {
+        h - margin(h) - preferred_y
+    };
+    let height = rows_height(&rows).min(if height >= 16.0 { height } else { h });
+    let y = if vertical {
+        dots.y - 6.0 - height
+    } else {
+        preferred_y
+    };
+    let width = MAIN_W.min((w - 2.0 * margin(w)) * if w < 400.0 { 0.68 } else { 1.0 });
+    let x = if vertical {
+        dots.x
+    } else {
+        dots.x + dots.width - width
+    };
+    let panel = panel_at(x, y, width, height, w, h);
+    let submenu = match input.ui.hovered_action {
+        Some(UiAction::HoverMainSubmenu(submenu)) => Some(submenu),
+        _ => input.ui.active_submenu,
+    };
+    let active = submenu.map(UiAction::HoverMainSubmenu);
+    let anchor = draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
+    if let Some((submenu, row)) = submenu.zip(anchor) {
+        let rows = submenu_rows(input, submenu);
+        if let Some(side) = side_panel(&rows, panel, row, vertical, w, h) {
+            draw_rows(p, side, &rows, None, UiAction::KeepSubmenuOpen);
+            return union(panel, side);
+        }
+    }
+    panel
+}
+
+fn folder_rows<'a>(input: &RenderInput<'a>, folder_id: i64, is_root: bool) -> Vec<Row<'a>> {
+    let mut rows = Vec::new();
+    rows.extend(
+        input
+            .data
+            .bookmark_folders
+            .iter()
+            .filter(|folder| folder.parent_id == Some(folder_id) && folder.id != folder_id)
+            .map(|folder| {
+                folder_item(
+                    &folder.name,
+                    "›",
+                    UiAction::HoverBookmarkSubfolder(folder.id),
+                )
+            }),
+    );
+    let mut count = 0;
+    for bookmark in bookmarks_in(folder_id, input.data.bookmarks) {
+        count += 1;
+        rows.push(Row::Item {
+            icon: Icon::Bookmark(extract_monogram(&bookmark.url, &bookmark.title)),
+            label: bookmark_label(bookmark).into(),
+            end: "",
+            action: UiAction::OpenUrl(bookmark.url.clone()),
+        });
+    }
+    if is_root {
+        if !rows.is_empty() {
+            rows.push(Row::Separator);
+        }
+        rows.push(item(
+            "",
+            format!("Ouvrir les {count} favoris"),
+            "",
+            UiAction::OpenFolderInTabs(folder_id),
+        ));
+        rows.push(item(
+            "",
+            "Ouvrir dans une nouvelle fenêtre",
+            "",
+            UiAction::OpenFolderInNewWindow(folder_id),
+        ));
+    } else if rows.is_empty() {
+        rows.push(Row::Heading("Dossier vide"));
+    }
+    rows
+}
+
+/// Chemin d'un sous-dossier vers la racine ouverte. Les données importées peuvent être incomplètes.
+fn subfolder_path(input: &RenderInput<'_>, root: i64, mut id: i64) -> Vec<i64> {
+    let mut path = Vec::new();
+    while id != root && !path.contains(&id) {
+        path.push(id);
+        let Some(parent) = input
+            .data
+            .bookmark_folders
+            .iter()
+            .find(|f| f.id == id)
+            .and_then(|f| f.parent_id)
+        else {
+            break;
+        };
+        id = parent;
+    }
+    if id != root {
+        path.clear();
+    }
+    path
+}
+
+pub(crate) fn draw_bookmark_folder_dropdown(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    folder_id: i64,
+    x: f32,
+    y: f32,
+    viewport: Rect,
+) -> Rect {
+    let (w, h) = (viewport.width, viewport.height);
+    let rows = folder_rows(input, folder_id, true);
+    let width = MAIN_W.min((w - 2.0 * margin(w)) * if w < 400.0 { 0.68 } else { 1.0 });
+    let height = rows_height(&rows).min((h - y - margin(h)).max(1.0));
+    let panel = panel_at(x, y, width, height, w, h);
+    let subfolder = match input.ui.hovered_action {
+        Some(UiAction::HoverBookmarkSubfolder(id)) => Some(id),
+        _ => input.ui.open_bookmark_subfolder,
+    };
+    let path = subfolder.map_or_else(Vec::new, |id| subfolder_path(input, folder_id, id));
+    let mut children = path.into_iter().rev().peekable();
+    let active = children
+        .peek()
+        .copied()
+        .map(UiAction::HoverBookmarkSubfolder);
+    let mut anchor = draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
+    let mut group = panel;
+    let right = w - panel.x - panel.width >= panel.x;
+    while let Some((id, row)) = children.next().zip(anchor) {
+        let rows = folder_rows(input, id, false);
+        let side = side_panel(&rows, group, row, right, w, h)
+            .or_else(|| side_panel(&rows, group, row, !right, w, h));
+        let Some(side) = side else { break };
+        let active = children
+            .peek()
+            .copied()
+            .map(UiAction::HoverBookmarkSubfolder);
+        anchor = draw_rows(p, side, &rows, active.as_ref(), UiAction::KeepSubmenuOpen);
+        group = union(group, side);
+    }
+    group
+}
+
+pub(crate) fn draw_bookmark_popover(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    state: &BookmarkPopoverState,
+    star: Rect,
+    viewport: Rect,
+) -> Rect {
+    const WIDTH: f32 = 344.0;
+    const BASE_H: f32 = 254.0;
+    const PICKER_ROW_H: f32 = 28.0;
+    let mut folders = Vec::new();
+    if state.folder_menu_open {
+        folders.extend([BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID]);
+        folders.extend(
+            input
+                .data
+                .bookmark_folders
+                .iter()
+                .filter(|f| !folders_root(f.id))
+                .map(|f| f.id),
+        );
+    }
+    let (w, h) = (viewport.width, viewport.height);
+    let y = star.y + star.height + 6.0;
+    let natural = BASE_H + folders.len() as f32 * PICKER_ROW_H;
+    let available = h - margin(h) - y;
+    let height = natural.min(if available >= 24.0 { available } else { h });
+    let width = WIDTH.min(w - 2.0 * margin(w));
+    let panel = panel_at(star.x + star.width - width + 10.0, y, width, height, w, h);
+    let pal = p.pal;
+    surface(p, panel, UiAction::NoOp);
+
+    let scale = panel.height / natural;
+    let pad = 18.0_f32.min(width * 0.1);
+    let body = |y, height| {
+        r(
+            panel.x + pad,
+            panel.y + y * scale,
+            panel.width - 2.0 * pad,
+            height * scale,
+        )
+    };
+    let title = body(18.0, 26.0);
+    let tick = 24.0_f32.min(title.height).min(title.width);
+    let check = r(title.x, title.y + (title.height - tick) / 2.0, tick, tick);
+    p.quad(check, pal.accent_soft, tick / 2.0);
+    if tick >= 10.0 {
+        p.centered(check, "✓", 13.0, pal.accent_bright, FontWeight::SemiBold);
+    }
+    let heading = if state.is_new {
+        "Favori ajouté"
+    } else {
+        "Modifier le favori"
+    };
+    let label = r(
+        check.x + check.width + 8.0,
+        title.y,
+        title.width - check.width - 8.0,
+        title.height,
+    );
+    if label.width >= 12.0 && label.height >= 8.0 {
+        p.text_ex(
+            label,
+            heading,
+            15.0_f32.min(title.height),
+            pal.text_primary,
+            FontWeight::Bold,
+            TextAlign::Left,
+        );
+    }
+
+    form_label(p, body(54.0, 20.0), "Nom");
+    let name = body(77.0, 36.0);
+    p.push_quad(
+        Quad::rounded(name.x, name.y, name.width, name.height, pal.surface, 7.0)
+            .with_border(pal.accent_bright, 1.5),
+    );
+    field_label(
+        p,
+        r(name.x + 12.0, name.y, name.width - 24.0, name.height),
+        &state.title,
+    );
+
+    form_label(p, body(124.0, 20.0), "Dossier");
+    let selector = body(147.0, 36.0);
+    p.bordered(selector, pal.surface, 7.0, pal.border_strong);
+    field_label(
+        p,
+        r(
+            selector.x + 12.0,
+            selector.y,
+            selector.width - 38.0,
+            selector.height,
+        ),
+        folder_name(input, state.folder_id),
+    );
+    if selector.width > 40.0 && selector.height >= 14.0 {
+        p.centered(
+            r(
+                selector.x + selector.width - 28.0,
+                selector.y,
+                20.0,
+                selector.height,
+            ),
+            if state.folder_menu_open { "▴" } else { "▾" },
+            12.0,
+            pal.text_secondary,
+            FontWeight::Medium,
+        );
+    }
+    p.hit(selector, UiAction::TogglePopoverFolderMenu);
+    for (i, id) in folders.into_iter().enumerate() {
+        let row = body(185.0 + i as f32 * PICKER_ROW_H, PICKER_ROW_H);
+        draw_item(
+            p,
+            row,
+            &Icon::Folder,
+            folder_name(input, id),
+            if id == state.folder_id { "✓" } else { "" },
+            &UiAction::SetPopoverBookmarkFolder(id),
+            id == state.folder_id,
+        );
+    }
+
+    let footer = body(natural - 53.0, 34.0);
+    let mut x = footer.x;
+    for (label, action, fraction) in [
+        ("Supprimer", UiAction::RemovePopoverBookmark, 0.31),
+        (
+            "Plus d’options…",
+            UiAction::OpenInternalPage(InternalPage::Bookmarks),
+            0.42,
+        ),
+        ("Terminé", UiAction::CloseBookmarkPopover, 0.27),
+    ] {
+        let gap = 7.0_f32.min(footer.width * 0.04);
+        let button = r(x, footer.y, footer.width * fraction - gap, footer.height);
+        let (fill, color, border) = match action {
+            UiAction::RemovePopoverBookmark => (pal.overlay_bg, pal.danger, pal.overlay_bg),
+            UiAction::CloseBookmarkPopover => (pal.accent, pal.on_accent, pal.accent),
+            _ => (pal.surface, pal.text_primary, pal.border_strong),
+        };
+        let fill = if p.is_hovered(&action) && action != UiAction::CloseBookmarkPopover {
+            pal.overlay_selected
+        } else {
+            fill
+        };
+        p.bordered(button, fill, 7.0, border);
+        let font = 12.0_f32.min(button.height);
+        if font >= 8.0 && button.width > font {
+            p.centered(
+                button,
+                &truncate(label, (button.width / (font * 0.54)) as usize),
+                font,
+                color,
+                FontWeight::SemiBold,
+            );
+        }
+        p.hit(button, action);
+        x += footer.width * fraction;
+    }
+    panel
+}
+
+fn folders_root(id: i64) -> bool {
+    matches!(id, BOOKMARKS_BAR_FOLDER_ID | OTHER_BOOKMARKS_FOLDER_ID)
+}
+
+fn form_label(p: &mut Painter, row: Rect, text: &str) {
+    if row.height >= 8.0 && row.width >= 8.0 {
+        p.label(row, text, 11.5_f32.min(row.height), p.pal.text_secondary);
+    }
+}
+
+fn field_label(p: &mut Painter, row: Rect, text: &str) {
+    let size = 13.0_f32.min(row.height);
+    if size >= 8.0 && row.width >= size {
+        p.label(
+            row,
+            &truncate(text, (row.width / (size * 0.53)) as usize),
+            size,
+            p.pal.text_primary,
+        );
+    }
+}

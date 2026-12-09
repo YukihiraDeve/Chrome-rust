@@ -1,4 +1,4 @@
-use imagine_core::{Bookmark, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
+use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BrowserState, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::TextAlign;
 use imagine_platform::MemorySnapshot;
@@ -6,7 +6,8 @@ use imagine_search::{Suggestion, SuggestionKind};
 
 use crate::draw::contains;
 use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, TAB_BAR_H, TOOLBAR_H};
-use crate::state::{PlatformChrome, UiAction, UiState};
+use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction, UiState};
+use imagine_core::{SearchEngineId, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
 use crate::theme::ThemePalette;
 
 fn mem() -> MemorySnapshot {
@@ -88,7 +89,7 @@ fn content_rect_all_combinations() {
             let f = frame(&b0, &ui, theme, plat, true, None);
             assert_eq!((f.content_rect.x, f.content_rect.y, f.content_rect.width, f.content_rect.height), (0.0, 82.0 + BOOKMARKS_BAR_H, 1280.0, 718.0 - BOOKMARKS_BAR_H));
             let f = frame(&b1, &ui, theme, plat, true, None);
-            assert_eq!((f.content_rect.x, f.content_rect.y, f.content_rect.width, f.content_rect.height), (248.0, 8.0 + BOOKMARKS_BAR_H, 1024.0, 784.0 - BOOKMARKS_BAR_H));
+            assert_eq!((f.content_rect.x, f.content_rect.y, f.content_rect.width, f.content_rect.height), (248.0, 8.0, 1024.0, 784.0));
             // La chrome (sidebar) ne chevauche pas le contenu.
             assert!(f.content_rect.x >= 240.0);
         }
@@ -177,7 +178,7 @@ fn content_rect_reserves_the_resize_inset() {
     let frame = |browser: &BrowserState| build_frame(&RenderInput { resize_inset: 6.0, ..test_input(browser, &ui) });
     assert_eq!(frame(&b).content_rect, Rect { x: 6.0, y: 82.0 + BOOKMARKS_BAR_H, width: 1268.0, height: 712.0 - BOOKMARKS_BAR_H });
     b.settings.layout = LayoutMode::Vertical;
-    assert_eq!(frame(&b).content_rect, Rect { x: 248.0, y: 8.0 + BOOKMARKS_BAR_H, width: 1018.0, height: 778.0 - BOOKMARKS_BAR_H });
+    assert_eq!(frame(&b).content_rect, Rect { x: 248.0, y: 8.0, width: 1018.0, height: 778.0 });
 }
 
 #[test]
@@ -222,7 +223,7 @@ fn toolbar_space_thresholds_keep_the_essential_controls_available() {
             (UiAction::ToggleReaderMode, width >= 560.0),
             (UiAction::ResetZoom, width >= 560.0),
             (UiAction::DragCurrentUrl, bar.width >= 120.0),
-            (UiAction::ToggleBookmark, bar.width >= 220.0),
+            (UiAction::OpenBookmarkPopover, bar.width >= 96.0),
             (UiAction::LookupOsKeychain, bar.width >= 220.0),
         ] {
             assert_eq!(has(&f, &action), shown, "{width}px, {action:?}");
@@ -232,7 +233,7 @@ fn toolbar_space_thresholds_keep_the_essential_controls_available() {
 
 #[test]
 fn memory_monitor_is_accessible_from_menu_without_a_chrome_badge() {
-    let ui = UiState { menu_open: true, ..UiState::default() };
+    let ui = UiState { menu_open: true, active_submenu: Some(MainSubmenu::MoreTools), ..UiState::default() };
     let memory = UiAction::OpenInternalPage(InternalPage::Memory);
     for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
         let b = browser(layout);
@@ -467,8 +468,9 @@ fn internal_pages_render() {
         let f = frame(&b, &ui, ResolvedTheme::Dark, PlatformChrome::MacOs, true, None);
         assert_drawn(&f);
         assert!(f.main_list.texts.iter().any(|t| t.text.contains("Rechercher avec Google")));
-        assert!(f.main_list.quads.iter().any(|q| q.dashed_border));
-        assert!(f.hit_boxes.iter().any(|h| h.action == UiAction::OpenAddShortcut));
+        let show_shortcuts = layout == LayoutMode::Horizontal;
+        assert_eq!(f.main_list.quads.iter().any(|q| q.dashed_border), show_shortcuts);
+        assert_eq!(has(&f, &UiAction::OpenAddShortcut), show_shortcuts);
         ui.open_add_shortcut();
         let f = frame(&b, &ui, ResolvedTheme::Light, PlatformChrome::Windows, true, None);
         assert!(f.hit_boxes.iter().any(|h| h.action == UiAction::SubmitAddShortcut));
@@ -488,92 +490,138 @@ fn internal_pages_render() {
         b.navigate_active("imagine://settings", 3);
         let f = frame(&b, &UiState::default(), ResolvedTheme::Light, PlatformChrome::MacOs, true, None);
         assert_drawn(&f);
-        for a in [
-            UiAction::SetLayout(LayoutMode::Horizontal),
-            UiAction::SetLayout(LayoutMode::Vertical),
-            UiAction::SetTheme(ThemeMode::System),
-            UiAction::SetTheme(ThemeMode::Light),
-            UiAction::SetTheme(ThemeMode::Dark),
-            UiAction::ToggleEcoMode,
-            UiAction::AdjustMaxLiveWebviews(1),
-            UiAction::AdjustMaxLiveWebviews(-1),
-            UiAction::ToggleAdblock,
-            UiAction::ToggleGoogleSuggestions,
-        ] {
-            assert!(f.hit_boxes.iter().any(|h| h.action == a), "{a:?}");
-        }
+        assert!(has(&f, &UiAction::OpenSettingsSection(SettingsSection::General)));
     }
 }
 
-fn settings_actions() -> [UiAction; 18] {
+fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
+    use SettingsSection::*;
     [
-        UiAction::SetLayout(LayoutMode::Horizontal),
-        UiAction::SetLayout(LayoutMode::Vertical),
-        UiAction::SetTheme(ThemeMode::System),
-        UiAction::SetTheme(ThemeMode::Light),
-        UiAction::SetTheme(ThemeMode::Dark),
-        UiAction::ToggleEcoMode,
-        UiAction::AdjustMaxLiveWebviews(-1),
-        UiAction::AdjustMaxLiveWebviews(1),
-        UiAction::OpenInternalPage(InternalPage::Memory),
-        UiAction::ToggleAdblock,
-        UiAction::ToggleGoogleSuggestions,
-        UiAction::ToggleOsKeychainSync,
-        UiAction::OpenGooglePasswordManager,
-        UiAction::ImportPasswordsCsv,
-        UiAction::OpenInternalPage(InternalPage::Bookmarks),
-        UiAction::OpenInternalPage(InternalPage::History),
-        UiAction::OpenInternalPage(InternalPage::Passwords),
-        UiAction::OpenInternalPage(InternalPage::Import),
+        (General, "Général", vec![
+            UiAction::CycleStartupBehavior, UiAction::ToggleEcoMode, UiAction::AdjustMaxLiveWebviews(-1),
+            UiAction::AdjustMaxLiveWebviews(1), UiAction::OpenInternalPage(InternalPage::Memory), UiAction::OpenCustomize,
+        ]),
+        (SearchEngine, "Moteur de recherche", SearchEngineId::ALL.into_iter()
+            .map(UiAction::SetSearchEngine)
+            .chain([UiAction::ToggleGoogleSuggestions, UiAction::ToggleAutocompleteUrls]).collect()),
+        (Appearance, "Apparence", vec![
+            UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
+            UiAction::SetTheme(ThemeMode::System), UiAction::SetTheme(ThemeMode::Light), UiAction::SetTheme(ThemeMode::Dark),
+            UiAction::ToggleBookmarksBar, UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::OpenCustomize,
+        ]),
+        (Bookmarks, "Favoris", vec![
+            UiAction::ToggleBookmarksBar, UiAction::OpenInternalPage(InternalPage::Bookmarks), UiAction::OpenInternalPage(InternalPage::Import),
+        ]),
+        (Privacy, "Confidentialité et sécurité", vec![
+            UiAction::ClearBrowsingData, UiAction::ToggleThirdPartyCookies, UiAction::CycleSafeBrowsing,
+            UiAction::ToggleAdblock, UiAction::ToggleAlwaysHttps, UiAction::ToggleDoNotTrack,
+            UiAction::OpenInternalPage(InternalPage::Passwords), UiAction::OpenGooglePasswordManager, UiAction::ImportPasswordsCsv,
+        ]),
+        (Downloads, "Téléchargements", vec![
+            UiAction::ToggleDownloadsButton, UiAction::OpenInternalPage(InternalPage::Downloads),
+        ]),
+        (Languages, "Langues", vec![]),
+        (About, "À propos d'Imagine", vec![UiAction::OpenInternalPage(InternalPage::Memory)]),
     ]
 }
 
 #[test]
-fn settings_controls_are_directly_clickable() {
+fn settings_sections_expose_their_controls() {
     let mut b = browser(LayoutMode::Horizontal);
     b.navigate_active(InternalPage::Settings.url(), 1);
-    let ui = UiState::default();
-    let f = build_frame(&RenderInput { height: 1100.0, ..test_input(&b, &ui) });
-    for action in settings_actions() {
-        let (x, y) = center(&find(&f, &action));
-        assert_eq!(f.hit_test_main(x, y), Some(action));
+    let nav_border = 230.0;
+    for (settings_section, title, actions) in settings_sections() {
+        let ui = UiState { settings_section, ..UiState::default() };
+        let f = build_frame(&RenderInput { height: 1100.0, ..test_input(&b, &ui) });
+        let title = f.main_list.texts.iter().find(|t| t.text == title && t.x > nav_border);
+        assert!(title.is_some(), "{settings_section:?}");
+        assert!(has(&f, &UiAction::FocusSettingsSearch));
+        for (section, _, _) in settings_sections() {
+            assert!(has(&f, &UiAction::OpenSettingsSection(section)));
+        }
+        for action in actions {
+            let (x, y) = center(&find(&f, &action));
+            assert_eq!(f.hit_test_main(x, y), Some(action));
+        }
+        if settings_section == SettingsSection::Languages {
+            assert!(f.main_list.texts.iter().any(|t| t.text == b.settings.language));
+        }
+        if settings_section == SettingsSection::About {
+            assert!(f.main_list.texts.iter().any(|t| t.text == "Im" && t.x > nav_border));
+        }
+        if settings_section == SettingsSection::Appearance {
+            let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+            for action in [UiAction::SetTheme(b.settings.theme), UiAction::SetLayout(b.settings.layout)] {
+                let active = find(&f, &action);
+                assert!(f.main_list.quads.iter().any(|q| q.x == active.x && q.y == active.y
+                    && q.border_color == pal.accent && q.border_width == 2.0));
+            }
+            assert!(f.main_list.texts.iter().any(|t| t.text == "✓" && t.color == pal.accent));
+        }
     }
-    let theme = find(&f, &UiAction::SetTheme(b.settings.theme));
-    let eco = find(&f, &UiAction::ToggleEcoMode);
-    let pal = ThemePalette::for_theme(ResolvedTheme::Light);
-    assert!(f.main_list.quads.iter().any(|q| q.x == theme.x && q.y == theme.y && q.fill == pal.accent));
-    assert_eq!((eco.width, eco.height), (46.0, 26.0));
+}
+
+#[test]
+fn settings_live_search_filters_across_sections() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Settings.url(), 1);
+    let ui = UiState { settings_search: "DONNEES de navigation".into(), settings_search_focused: true, ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Résultats de recherche"));
+    assert!(has(&f, &UiAction::ClearBrowsingData));
+    assert!(!has(&f, &UiAction::ToggleDoNotTrack));
+    assert!(!has(&f, &UiAction::SetTheme(ThemeMode::System)));
+
+    let ui = UiState { settings_search: "barre de favoris".into(), ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    assert_eq!(f.hit_boxes.iter().filter(|h| h.action == UiAction::ToggleBookmarksBar).count(), 2);
+
+    let ui = UiState { settings_search: "duckduckgo.com".into(), ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(has(&f, &UiAction::SetSearchEngine(SearchEngineId::DuckDuckGo)));
+    assert!(!has(&f, &UiAction::SetSearchEngine(SearchEngineId::Google)));
+
+    let ui = UiState { settings_search: "introuvable".into(), ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Aucun paramètre trouvé"));
 }
 
 #[test]
 fn settings_scrolls_in_small_windows_without_overlapping_controls() {
-    let actions = settings_actions();
     for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
         let mut b = browser(layout);
+        b.settings.show_bookmarks_bar = false;
         b.navigate_active(InternalPage::Settings.url(), 1);
-        for width in [1.0, 120.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
-            for height in [1.0, 180.0, 240.0, 480.0] {
-                for page_scroll_y in [0.0, 41.0, 240.0, 500.0, 10_000.0] {
-                    let ui = UiState { page_scroll_y, ..UiState::default() };
-                    let f = build_frame(&RenderInput { width, height, ..test_input(&b, &ui) });
-                    let rc = f.content_rect;
-                    let controls: Vec<_> = f.hit_boxes.iter().filter(|h| actions.contains(&h.action)).collect();
-                    for (i, hit) in controls.iter().enumerate() {
-                        assert!(hit.rect.x >= rc.x && hit.rect.x + hit.rect.width <= rc.x + rc.width);
-                        assert!(hit.rect.y >= rc.y && hit.rect.y + hit.rect.height <= rc.y + rc.height);
-                        for next in &controls[i + 1..] {
-                            assert!(!overlaps(hit.rect, next.rect), "{width}×{height}, {page_scroll_y}: {hit:?} / {next:?}");
-                        }
-                    }
-                    if page_scroll_y == 10_000.0 && width >= 120.0 && height >= 180.0 {
-                        for page in [InternalPage::Bookmarks, InternalPage::History, InternalPage::Passwords, InternalPage::Import] {
-                            assert!(has(&f, &UiAction::OpenInternalPage(page)), "{width}×{height}, {page:?}");
+        for (settings_section, _, actions) in settings_sections() {
+            for width in [1.0, 120.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
+                for height in [1.0, 180.0, 240.0, 480.0] {
+                    for page_scroll_y in [0.0, 41.0, 240.0, 500.0, 10_000.0] {
+                        let ui = UiState { settings_section, page_scroll_y, ..UiState::default() };
+                        let f = build_frame(&RenderInput { width, height, ..test_input(&b, &ui) });
+                        let rc = f.content_rect;
+                        let controls: Vec<_> = f.hit_boxes.iter()
+                            .filter(|h| actions.contains(&h.action) && h.rect.y >= rc.y).collect();
+                        for (i, hit) in controls.iter().enumerate() {
+                            assert!(hit.rect.x >= rc.x && hit.rect.x + hit.rect.width <= rc.x + rc.width + 0.01);
+                            assert!(hit.rect.y + hit.rect.height <= rc.y + rc.height + 0.01);
+                            for next in &controls[i + 1..] {
+                                assert!(!overlaps(hit.rect, next.rect), "{width}×{height}, {page_scroll_y}: {hit:?} / {next:?}");
+                            }
                         }
                     }
                 }
             }
         }
     }
+    let b = {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::Settings.url(), 1);
+        b
+    };
+    let ui = UiState { page_scroll_y: 10_000.0, ..UiState::default() };
+    let f = build_frame(&RenderInput { width: 320.0, height: 480.0, ..test_input(&b, &ui) });
+    assert!(has(&f, &UiAction::OpenCustomize));
+    assert!(has(&f, &UiAction::OpenSettingsSection(SettingsSection::Appearance)));
 }
 
 #[test]
@@ -639,7 +687,7 @@ fn menu_overlay() {
     ui.open_omnibox("");
     ui.menu_open = true;
     let f = frame(&b, &ui, ResolvedTheme::Dark, PlatformChrome::MacOs, false, None);
-    assert!(f.overlay_hit_boxes.iter().all(|h| h.action != UiAction::ToggleLayout));
+    assert!(f.overlay_hit_boxes.iter().all(|h| h.action != UiAction::OpenCustomize));
 }
 
 #[test]
@@ -704,21 +752,16 @@ fn has(f: &FrameOutput, a: &UiAction) -> bool {
 }
 
 #[test]
-fn bookmarks_bar_is_exclusive_to_the_native_new_tab_outside_fullscreen() {
-    let bookmarks = [Bookmark {
-        id: 1,
-        url: "https://bookmarks.example/".into(),
-        title: "Mon favori".into(),
-        folder: String::new(),
-        created_at_ms: 0,
-    }];
+fn bookmarks_bar_follows_settings_on_native_and_web_pages() {
+    let bookmarks = [bookmark(1, "Mon favori", BOOKMARKS_BAR_FOLDER_ID)];
     let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
     let open = UiAction::OpenUrl(bookmarks[0].url.clone());
     let browse = UiAction::OpenInternalPage(InternalPage::Bookmarks);
     let ui = UiState::default();
-    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
-        let b = browser(layout);
-        let base_y = if layout == LayoutMode::Vertical { 8.0 } else { TAB_BAR_H + TOOLBAR_H };
+    let mut b = browser(LayoutMode::Horizontal);
+    let base_y = TAB_BAR_H + TOOLBAR_H;
+    for url in [InternalPage::NewTab.url(), "https://example.com", InternalPage::Settings.url()] {
+        b.navigate_active(url, 1);
         let f = frame_data(&b, &ui, false, data);
         assert_eq!(f.content_rect.y, base_y + BOOKMARKS_BAR_H);
         let chip = find(&f, &open);
@@ -727,26 +770,19 @@ fn bookmarks_bar_is_exclusive_to_the_native_new_tab_outside_fullscreen() {
         assert_eq!(f.hit_test_main(x, y), Some(open.clone()));
         assert!(has(&f, &browse));
 
-        let fullscreen = UiState { content_fullscreen: true, ..UiState::default() };
-        let f = frame_data(&b, &fullscreen, false, data);
-        assert!(!has(&f, &open) && !has(&f, &browse));
-        assert_eq!(f.content_rect.y, 0.0);
-
-        let mut b = b;
-        b.tabs[0].engine = EngineKind::WebView;
+        b.settings.show_bookmarks_bar = false;
         let f = frame_data(&b, &ui, false, data);
         assert!(!has(&f, &open) && !has(&f, &browse));
         assert_eq!(f.content_rect.y, base_y);
-        for url in ["https://example.com", InternalPage::Settings.url()] {
-            b.navigate_active(url, 1);
-            let f = frame_data(&b, &ui, false, data);
-            assert!(!has(&f, &open));
-            assert_eq!(f.content_rect.y, base_y);
-        }
+        b.settings.show_bookmarks_bar = true;
     }
 
-    let b = browser(LayoutMode::Horizontal);
-    let cutoff = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 40.0;
+    let fullscreen = UiState { content_fullscreen: true, ..UiState::default() };
+    let f = frame_data(&b, &fullscreen, false, data);
+    assert!(!has(&f, &open) && !has(&f, &browse));
+    assert_eq!(f.content_rect.y, 0.0);
+
+    let cutoff = base_y + BOOKMARKS_BAR_H + 40.0;
     for (height, show) in [(cutoff - 1.0, false), (cutoff, true)] {
         let f = build_frame(&RenderInput { height, data, ..test_input(&b, &ui) });
         assert_eq!(has(&f, &open), show);
@@ -767,6 +803,7 @@ fn bookmarks_bar_fits_empty_state_and_overflow_links() {
         url: format!("https://bookmark-{id}.example/"),
         title: format!("Favori {id} au titre très long qui ne tient pas dans la barre"),
         folder: String::new(),
+        folder_id: imagine_core::BOOKMARKS_BAR_FOLDER_ID,
         created_at_ms: 0,
     }).collect();
     let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
@@ -778,7 +815,7 @@ fn bookmarks_bar_fits_empty_state_and_overflow_links() {
     let more = f.main_list.texts.iter().find(|t| t.text == format!("+{hidden}")).unwrap();
     let browse = UiAction::OpenInternalPage(InternalPage::Bookmarks);
     assert_eq!(f.hit_test_main(more.x + more.max_width / 2.0, more.y + more.max_height / 2.0), Some(browse.clone()));
-    assert!(f.main_list.texts.iter().any(|t| t.text == "★ Favoris"));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Autres favoris"));
     for hit in f.hit_boxes.iter().filter(|h| h.action == browse || matches!(h.action, UiAction::OpenUrl(_))) {
         if hit.rect.y < f.content_rect.y {
             assert!(hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= width);
@@ -791,7 +828,7 @@ fn new_internal_pages_render_and_empty_states() {
     use imagine_core::{Bookmark, DownloadItem, DownloadStatus, PasswordMeta};
     use imagine_search::HistoryEntry;
     let hist = [HistoryEntry { id: 7, url: "https://www.rust-lang.org/".into(), title: "Rust".into(), visit_count: 3, last_visited_ms: 1 }];
-    let bms = [Bookmark { id: 4, url: "https://a.com/x".into(), title: "A".into(), folder: "Dev".into(), created_at_ms: 1 }];
+    let bms = [Bookmark { id: 4, url: "https://a.com/x".into(), title: "A".into(), folder: "".into(), folder_id: BOOKMARKS_BAR_FOLDER_ID, created_at_ms: 1 }];
     let pws = [PasswordMeta { id: 9, origin: "https://a.com".into(), username: "me".into(), updated_at_ms: 1 }];
     let dls = [DownloadItem { id: 1, url: "https://a.com/f".into(), filename: "f.zip".into(), path: "/tmp/f.zip".into(), status: DownloadStatus::InProgress, started_at_ms: 1 }];
     let data = PageData { history: &hist, bookmarks: &bms, passwords: &pws, downloads: &dls, ..PageData::default() };
@@ -834,13 +871,186 @@ fn new_internal_pages_render_and_empty_states() {
 }
 
 #[test]
+fn bookmarks_manager_renders_the_tree_table_and_empty_folder() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let folders = [
+        folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID),
+        folder(4, "Async", 3),
+        folder(5, "Lectures", BOOKMARKS_BAR_FOLDER_ID),
+    ];
+    let items = [
+        Bookmark { url: "https://doc.rust-lang.org/book/".into(), created_at_ms: 1_794_441_600_000, ..bookmark(10, "Le livre Rust", 3) },
+        bookmark(11, "Rustlings", 3),
+        bookmark(12, "Tutoriel", 4),
+    ];
+    let data = PageData { bookmarks: &items, bookmark_folders: &folders, ..PageData::default() };
+    let ui = UiState { bookmarks_selected_folder: 3, ..UiState::default() };
+    let f = frame_data(&b, &ui, true, data);
+    let texts = &f.main_list.texts;
+    for label in ["Rust", "Async", "Lectures", "Autres favoris", "2 favoris · 1 dossier", "1 élément",
+        "Nom", "Adresse", "Ajouté le", "Le livre Rust", "doc.rust-lang.org/book", "12 nov. 2026", "⌘F"] {
+        assert!(texts.iter().any(|t| t.text == label), "{label}");
+    }
+    assert!(texts.iter().any(|t| t.text == "4" && t.x < 230.0), "compteur récursif de Rust");
+    assert!(texts.iter().any(|t| t.text == "Barre de favoris ›" && t.x > 230.0));
+    assert!(find(&f, &UiAction::SelectBookmarkFolder(4)).y < find(&f, &UiAction::ToggleSelectBookmark(10)).y);
+    for action in [UiAction::FocusBookmarksSearch, UiAction::ToggleSelectAllBookmarks, UiAction::ToggleSelectBookmark(10),
+        UiAction::OpenAddBookmarkModal, UiAction::OpenNewFolderModal, UiAction::OpenInternalPage(InternalPage::Import)] {
+        let (x, y) = center(&find(&f, &action));
+        assert_eq!(f.hit_test_main(x, y), Some(action));
+    }
+
+    let ui = UiState { bookmarks_selected_folder: 5, ..UiState::default() };
+    let f = frame_data(&b, &ui, true, data);
+    for label in ["Aucun favori dans « Lectures »", "Ajouter un favori", "Importer des favoris"] {
+        assert!(f.main_list.texts.iter().any(|t| t.text == label), "{label}");
+    }
+    let add = find(&f, &UiAction::OpenAddBookmarkModal);
+    let import = find(&f, &UiAction::OpenInternalPage(InternalPage::Import));
+    assert_eq!(add.y, import.y);
+    assert!(!has(&f, &UiAction::ToggleSelectAllBookmarks));
+
+    let ui = UiState { bookmarks_search: "TUTORIEL".into(), bookmarks_search_focused: true, ..ui };
+    let f = build_frame(&RenderInput { data, platform: PlatformChrome::Windows, ..test_input(&b, &ui) });
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Ctrl+F"));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Résultats de recherche"));
+    assert!(has(&f, &UiAction::ToggleSelectBookmark(12)));
+    assert!(!has(&f, &UiAction::ToggleSelectBookmark(10)));
+}
+
+#[test]
+fn internal_page_navigation_adapts_at_the_620_pixel_breakpoint() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let ui = UiState::default();
+    let frame_at = |browser: &BrowserState, width| build_frame(&RenderInput { width, ..test_input(browser, &ui) });
+    b.navigate_active(InternalPage::Settings.url(), 1);
+    let search = UiAction::FocusSettingsSearch;
+    assert!(find(&frame_at(&b, 619.0), &search).width > 550.0);
+    assert!(find(&frame_at(&b, 620.0), &search).width < 230.0);
+
+    b.navigate_active(InternalPage::Bookmarks.url(), 2);
+    let other = UiAction::SelectBookmarkFolder(OTHER_BOOKMARKS_FOLDER_ID);
+    assert!(find(&frame_at(&b, 619.0), &other).x > 230.0);
+    assert!(find(&frame_at(&b, 620.0), &other).x < 230.0);
+}
+
+#[test]
+fn bookmarks_manager_keeps_both_roots_visible_in_a_long_tree() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let folders: Vec<_> = (3..100).map(|id| folder(id, &format!("Dossier {id}"), BOOKMARKS_BAR_FOLDER_ID)).collect();
+    let data = PageData { bookmark_folders: &folders, ..PageData::default() };
+    let ui = UiState { bookmarks_selected_folder: 97, ..UiState::default() };
+    let f = frame_data(&b, &ui, true, data);
+    for id in [BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID, 97] {
+        assert!(f.hit_boxes.iter().any(|h| h.rect.x < 230.0 && h.action == UiAction::SelectBookmarkFolder(id)));
+    }
+}
+
+#[test]
+fn bookmarks_manager_selection_and_destination_menu() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let folders = [folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID)];
+    let items = [bookmark(10, "GitHub", BOOKMARKS_BAR_FOLDER_ID), bookmark(11, "docs.rs", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData { bookmarks: &items, bookmark_folders: &folders, ..PageData::default() };
+    let ui = UiState { bookmarks_selected_ids: vec![10, 11], move_bookmarks_menu_open: true, ..UiState::default() };
+    let f = frame_data(&b, &ui, true, data);
+    assert!(f.main_list.texts.iter().any(|t| t.text == "2 favoris sélectionnés"));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Ouvrir les 2"));
+    for action in [
+        UiAction::OpenSelectedBookmarksInTabs, UiAction::ToggleMoveBookmarksMenu, UiAction::DeleteSelectedBookmarks, UiAction::ClearBookmarkSelection,
+        UiAction::MoveSelectedBookmarksToFolder(BOOKMARKS_BAR_FOLDER_ID), UiAction::MoveSelectedBookmarksToFolder(OTHER_BOOKMARKS_FOLDER_ID),
+        UiAction::MoveSelectedBookmarksToFolder(3),
+    ] {
+        let (x, y) = center(&find(&f, &action));
+        assert_eq!(f.hit_test_main(x, y), Some(action));
+    }
+}
+
+#[test]
+fn bookmarks_manager_modals_own_their_overlay_hits() {
+    let mut b = browser(LayoutMode::Vertical);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let ui = UiState {
+        add_bookmark_modal_open: true, add_bookmark_title: "Documentation Rust".into(),
+        add_bookmark_url: "https://doc.rust-lang.org".into(), add_bookmark_field: 1,
+        page_scroll_y: 80.0, ..UiState::default()
+    };
+    let f = frame_data(&b, &ui, true, PageData::default());
+    for label in ["Ajouter un favori", "Documentation Rust", "https://doc.rust-lang.org"] {
+        assert!(f.main_list.overlay_texts.iter().any(|t| t.text == label), "{label}");
+    }
+    for action in [UiAction::FocusAddBookmarkField(0), UiAction::FocusAddBookmarkField(1), UiAction::SubmitAddBookmarkModal] {
+        let (x, y) = center(&find(&f, &action));
+        assert_eq!(f.hit_test_main(x, y), Some(action));
+    }
+    let rc = f.content_rect;
+    assert_eq!(f.hit_test_main(rc.x + 1.0, rc.y + 1.0), Some(UiAction::CancelAddBookmarkModal));
+
+    let ui = UiState { new_folder_modal_open: true, new_folder_name: "Travail".into(), ..UiState::default() };
+    let f = frame_data(&b, &ui, true, PageData::default());
+    assert!(f.main_list.overlay_quads.iter().any(|q| q.fill.a < 1.0));
+    assert!(f.main_list.overlay_texts.iter().any(|t| t.text == "Travail"));
+    let (x, y) = center(&find(&f, &UiAction::SubmitNewFolderModal));
+    assert_eq!(f.hit_test_main(x, y), Some(UiAction::SubmitNewFolderModal));
+    let rc = f.content_rect;
+    assert_eq!(f.hit_test_main(rc.x + 1.0, rc.y + 1.0), Some(UiAction::CancelNewFolderModal));
+}
+
+#[test]
+fn bookmark_dates_use_the_french_gregorian_calendar() {
+    use crate::bookmarks_page::french_date;
+    for (timestamp, expected) in [(0, "—"), (1, "1 janv. 1970"), (951_782_400_000, "29 févr. 2000"),
+        (4_107_542_400_000, "1 mars 2100"), (1_794_441_600_000, "12 nov. 2026")] {
+        assert_eq!(french_date(timestamp), expected);
+    }
+    assert!(!french_date(u64::MAX).is_empty());
+}
+
+#[test]
+fn bookmarks_manager_fits_the_responsive_grid() {
+    let folders = [folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID), folder(4, "Async", 3)];
+    let items = [bookmark(10, "Le livre", BOOKMARKS_BAR_FOLDER_ID), bookmark(11, "GitHub", 3), bookmark(12, "docs.rs", 4)];
+    let scenarios = [
+        (PageData::default(), UiState::default()),
+        (PageData { bookmarks: &items, bookmark_folders: &folders, ..PageData::default() }, UiState::default()),
+        (PageData { bookmarks: &items, bookmark_folders: &folders, ..PageData::default() }, UiState {
+            bookmarks_selected_ids: vec![10], move_bookmarks_menu_open: true, ..UiState::default()
+        }),
+        (PageData::default(), UiState { add_bookmark_modal_open: true, ..UiState::default() }),
+        (PageData::default(), UiState { new_folder_modal_open: true, ..UiState::default() }),
+    ];
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.navigate_active(InternalPage::Bookmarks.url(), 1);
+        for (data, original) in &scenarios {
+            for width in [1.0, 120.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
+                for height in [1.0, 180.0, 240.0, 480.0] {
+                    for scroll in [0.0, 41.0, 240.0, 10_000.0] {
+                        let ui = UiState { page_scroll_y: scroll, ..original.clone() };
+                        let f = build_frame(&RenderInput { width, height, data: *data, ..test_input(&b, &ui) });
+                        let rc = f.content_rect;
+                        for q in &f.main_list.overlay_quads {
+                            assert!(q.x >= rc.x && q.x + q.width <= rc.x + rc.width + 0.01);
+                            assert!(q.y >= rc.y && q.y + q.height <= rc.y + rc.height + 0.01);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bookmark_star_zoom_and_autofill_button() {
     use imagine_core::PasswordMeta;
     let mut b = browser(LayoutMode::Horizontal);
     b.open_url_in_new_tab("https://example.com/", 1);
     let ui = UiState::default();
     let f = frame_data(&b, &ui, true, PageData::default());
-    assert!(has(&f, &UiAction::ToggleBookmark));
+    assert!(has(&f, &UiAction::OpenBookmarkPopover));
     assert!(!f.hit_boxes.iter().any(|h| matches!(h.action, UiAction::AutofillPassword(_))));
     assert!(!has(&f, &UiAction::ResetZoom));
     assert!(f.main_list.texts.iter().any(|t| t.text == "☆"));
@@ -848,7 +1058,7 @@ fn bookmark_star_zoom_and_autofill_button() {
     let f = frame_data(&b, &ui, true, PageData { active_bookmarked: true, matching_passwords: &pw, ..PageData::default() });
     assert!(f.main_list.texts.iter().any(|t| t.text == "★"));
     let fill = find(&f, &UiAction::AutofillPassword(5));
-    let star = find(&f, &UiAction::ToggleBookmark);
+    let star = find(&f, &UiAction::OpenBookmarkPopover);
     assert!(fill.x + fill.width <= star.x);
     b.set_active_zoom(1.1);
     let f = frame_data(&b, &ui, true, PageData::default());
@@ -857,7 +1067,7 @@ fn bookmark_star_zoom_and_autofill_button() {
     // Pas d'étoile sur une page interne.
     let mut b2 = browser(LayoutMode::Horizontal);
     b2.navigate_active("imagine://history", 2);
-    assert!(!has(&frame_data(&b2, &ui, true, PageData::default()), &UiAction::ToggleBookmark));
+    assert!(!has(&frame_data(&b2, &ui, true, PageData::default()), &UiAction::OpenBookmarkPopover));
 }
 
 #[test]
@@ -940,23 +1150,40 @@ fn opaque_overlay_has_no_margin() {
 }
 
 #[test]
-fn menu_has_twelve_items_starting_with_new_window() {
-    let b = browser(LayoutMode::Horizontal);
-    let ui = UiState { menu_open: true, ..UiState::default() };
-    let f = frame_data(&b, &ui, false, PageData::default());
-    for a in [
-        UiAction::OpenFindInPage,
-        UiAction::OpenInternalPage(imagine_core::InternalPage::History),
-        UiAction::OpenInternalPage(imagine_core::InternalPage::Bookmarks),
-        UiAction::OpenInternalPage(imagine_core::InternalPage::Passwords),
-        UiAction::OpenInternalPage(imagine_core::InternalPage::Downloads),
-    ] {
-        assert!(f.overlay_hit_boxes.iter().any(|h| h.action == a), "{a:?}");
+fn menu_has_platform_shortcuts_and_opens_away_from_its_button() {
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let ui = UiState { menu_open: true, ..UiState::default() };
+            let render = |b: &BrowserState| build_frame(&RenderInput { platform, ..test_input(b, &ui) });
+            let f = render(&b);
+            let panel = f.overlay_panel_rect.unwrap();
+            let dots = find(&f, &UiAction::ToggleMenu);
+            assert_eq!(panel.width, 288.0);
+            if layout == LayoutMode::Horizontal {
+                assert!(panel.y >= dots.y + dots.height);
+            } else {
+                assert!(panel.y + panel.height <= dots.y);
+            }
+            let texts = &f.overlay_list.as_ref().unwrap().texts;
+            assert!(texts.iter().any(|t| t.text == if platform == PlatformChrome::MacOs { "⌘T" } else { "Ctrl+T" }));
+            assert!(texts.iter().any(|t| t.text == if platform == PlatformChrome::MacOs { "⇧⌘N" } else { "Ctrl+Maj+N" }));
+            for action in [
+                UiAction::NewTab, UiAction::NewWindow, UiAction::NewPrivateWindow, UiAction::PrintPage,
+                UiAction::OpenFindInPage, UiAction::OpenCustomize, UiAction::QuitApp, UiAction::OpenInternalPage(InternalPage::Downloads),
+                UiAction::ZoomOut, UiAction::ResetZoom, UiAction::ZoomIn, UiAction::ToggleWindowFullscreen,
+            ] {
+                assert_overlay_click(&f, &action);
+            }
+            for label in ["−", "+", "100 %", "⛶"] {
+                assert!(texts.iter().any(|t| t.text == label), "{label}");
+            }
+            b.set_active_zoom(1.25);
+            let f = render(&b);
+            assert!(f.overlay_list.unwrap().texts.iter().any(|t| t.text == "125 %"));
+            b.set_active_zoom(1.0);
+        }
     }
-    assert!(f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::OpenInternalPage(imagine_core::InternalPage::Import)));
-    assert_eq!(f.overlay_hit_boxes[1].action, UiAction::NewWindow);
-    // NoOp (fond) + 12 lignes.
-    assert_eq!(f.overlay_hit_boxes.len(), 13);
 }
 
 #[test]
@@ -1195,7 +1422,342 @@ fn passwords_page_keychain_actions_and_key_button() {
     let f = frame_data(&b, &UiState::default(), true, PageData::default());
     let key = find(&f, &UiAction::LookupOsKeychain);
     assert_eq!((key.width, key.height), (34.0, 22.0));
-    assert!(key.x + key.width <= find(&f, &UiAction::ToggleBookmark).x);
+    assert!(key.x + key.width <= find(&f, &UiAction::OpenBookmarkPopover).x);
     b.settings.sync_os_keychain = false;
     assert!(!has(&frame_data(&b, &UiState::default(), true, PageData::default()), &UiAction::LookupOsKeychain));
+}
+
+fn assert_overlay_click(frame: &FrameOutput, action: &UiAction) -> Rect {
+    let hit = frame.overlay_hit_boxes.iter().find(|h| &h.action == action)
+        .unwrap_or_else(|| panic!("action absente de l’overlay {action:?}"));
+    let (x, y) = center(&hit.rect);
+    assert_eq!(frame.hit_test_overlay(x, y).as_ref(), Some(action));
+    let rect = frame.overlay_rect.unwrap();
+    Rect { x: hit.rect.x + rect.x, y: hit.rect.y + rect.y, ..hit.rect }
+}
+
+fn bookmark(id: i64, title: &str, folder_id: i64) -> Bookmark {
+    Bookmark {
+        id,
+        url: format!("https://bookmark-{id}.example/"),
+        title: title.into(),
+        folder: String::new(),
+        folder_id,
+        created_at_ms: 0,
+    }
+}
+
+fn folder(id: i64, name: &str, parent_id: i64) -> BookmarkFolder {
+    BookmarkFolder { id, parent_id: Some(parent_id), name: name.into(), created_at_ms: 0 }
+}
+
+#[test]
+fn accent_palettes_are_distinct_and_color_the_new_tab() {
+    use imagine_gpu::Color;
+    for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+        let mut palettes = Vec::new();
+        let mut swatches = Vec::new();
+        for accent in AccentColor::ALL {
+            let pal = ThemePalette::for_theme_and_accent(theme, accent);
+            let swatch = ThemePalette::accent_swatch(theme, accent);
+            for color in [pal.accent, pal.accent_bright, pal.accent_soft, pal.newtab_tint_bg, pal.danger, pal.on_accent, swatch] {
+                assert!([color.r, color.g, color.b, color.a].into_iter().all(|c| (0.0..=1.0).contains(&c)));
+            }
+            assert_ne!(pal.accent, pal.on_accent);
+            assert_ne!(pal.newtab_tint_bg, pal.content_bg);
+            assert!(!palettes.iter().any(|p: &ThemePalette| p.accent == pal.accent || p.newtab_tint_bg == pal.newtab_tint_bg));
+            assert!(!swatches.contains(&swatch));
+            palettes.push(pal);
+            swatches.push(swatch);
+            let mut b = browser(LayoutMode::Horizontal);
+            b.settings.accent = accent;
+            b.settings.newtab_tinted_bg = true;
+            b.settings.search_engine = SearchEngineId::DuckDuckGo;
+            b.settings.show_newtab_shortcuts = false;
+            let f = frame(&b, &UiState::default(), theme, PlatformChrome::MacOs, false, None);
+            assert!(f.main_list.quads.iter().any(|q| q.fill == pal.newtab_tint_bg && q.width == f.content_rect.width));
+            assert!(f.main_list.quads.iter().any(|q| q.fill == pal.accent));
+            assert!(f.main_list.texts.iter().any(|t| t.text == "DuckDuckGo"));
+            assert!(!has(&f, &UiAction::OpenAddShortcut));
+        }
+        assert_eq!(ThemePalette::for_theme(theme), palettes[0]);
+    }
+    assert_eq!(ThemePalette::for_theme_and_accent(ResolvedTheme::Dark, AccentColor::Graphite).on_accent,
+        Color::from_hex(0x18181B));
+}
+
+#[test]
+fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
+    use crate::customize::{customize_scroll_limit, CUSTOMIZE_PANEL_W};
+    let toolbar_actions = [UiAction::ToggleHomeButton, UiAction::ToggleDownloadsButton,
+        UiAction::ToggleBookmarksBar, UiAction::ToggleNewTabShortcuts];
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.navigate_active("https://example.com", 1);
+        let base = build_frame(&test_input(&b, &UiState::default())).content_rect;
+        let mut ui = UiState { customize_open: true, ..UiState::default() };
+        let f = build_frame(&test_input(&b, &ui));
+        let panel = f.customize_panel_rect.unwrap();
+        assert_eq!(panel.width, CUSTOMIZE_PANEL_W);
+        assert_eq!((panel.x + panel.width, panel.y, panel.height), (base.x + base.width, base.y, base.height));
+        assert_eq!(f.content_rect.width, base.width - CUSTOMIZE_PANEL_W);
+        assert_eq!(f.content_rect.x + f.content_rect.width, panel.x);
+        assert!(f.overlay_list.is_none());
+        for action in AccentColor::ALL.map(UiAction::SetAccent).into_iter().chain([
+            UiAction::CloseCustomize, UiAction::SetTheme(ThemeMode::System), UiAction::SetTheme(ThemeMode::Light),
+            UiAction::SetTheme(ThemeMode::Dark), UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
+        ]) {
+            let (x, y) = center(&find(&f, &action));
+            assert_eq!(f.hit_test_main(x, y), Some(action));
+        }
+        ui.customize_scroll_y = customize_scroll_limit(panel);
+        let f = build_frame(&test_input(&b, &ui));
+        for action in &toolbar_actions {
+            assert_eq!(has(&f, action), layout == LayoutMode::Horizontal, "{action:?}");
+        }
+        if layout == LayoutMode::Vertical {
+            assert!(f.main_list.texts.iter().any(|t| t.text == "Disponible en disposition horizontale"));
+            assert!(f.main_list.texts.iter().any(|t| t.text.starts_with("Remplacés par les favoris")));
+        }
+        for action in [UiAction::ToggleNewTabTintedBg, UiAction::ResetAppearanceDefaults] {
+            let hit = find(&f, &action);
+            let (x, y) = center(&hit);
+            assert!(contains(&panel, x, y));
+            assert_eq!(f.hit_test_main(x, y), Some(action));
+        }
+        ui.content_fullscreen = true;
+        let f = build_frame(&test_input(&b, &ui));
+        assert!(f.customize_panel_rect.is_none());
+        assert_eq!(f.content_rect.width, 1280.0);
+    }
+}
+
+#[test]
+fn home_and_downloads_fit_between_navigation_address_bar_and_menu() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://example.com", 1);
+    b.tabs[0].is_loading = false;
+    b.settings.show_downloads_button = true;
+    b.settings.show_home_button = true;
+    let ui = UiState::default();
+    let downloads = UiAction::OpenInternalPage(InternalPage::Downloads);
+    for width in [439.0, 440.0, 479.0, 480.0, 720.0, 1280.0] {
+        let f = build_frame(&RenderInput { width, ..test_input(&b, &ui) });
+        let address = find(&f, &UiAction::OpenOmnibox);
+        assert_eq!(has(&f, &UiAction::GoHome), width >= 440.0);
+        assert_eq!(has(&f, &downloads), width >= 480.0);
+        if width >= 440.0 {
+            let reload = find(&f, &UiAction::Reload);
+            let home = find(&f, &UiAction::GoHome);
+            assert!(reload.x + reload.width <= home.x && home.x + home.width <= address.x);
+        }
+        if width >= 480.0 {
+            let downloads = find(&f, &downloads);
+            let dots = find(&f, &UiAction::ToggleMenu);
+            assert!(address.x + address.width <= downloads.x && downloads.x + downloads.width <= dots.x);
+        }
+    }
+    b.settings.layout = LayoutMode::Vertical;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(!has(&f, &UiAction::GoHome) && !has(&f, &downloads));
+}
+
+#[test]
+fn hover_opens_each_main_submenu_and_exposes_its_actions() {
+    let folders = [folder(3, "Travail", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData { bookmark_folders: &folders, ..PageData::default() };
+    let cases = [
+        (MainSubmenu::Bookmarks, vec![
+            UiAction::OpenBookmarkPopover, UiAction::BookmarkAllTabs, UiAction::ToggleBookmarksBar,
+            UiAction::OpenInternalPage(InternalPage::Bookmarks), UiAction::OpenBookmarkFolderInManager(3),
+            UiAction::OpenBookmarkFolderInManager(OTHER_BOOKMARKS_FOLDER_ID),
+        ]),
+        (MainSubmenu::History, vec![
+            UiAction::OpenInternalPage(InternalPage::History), UiAction::ReopenClosedTabAt(6),
+            UiAction::ReopenClosedTabAt(2), UiAction::OpenSettingsSection(SettingsSection::Privacy),
+        ]),
+        (MainSubmenu::Passwords, vec![UiAction::OpenInternalPage(InternalPage::Passwords)]),
+        (MainSubmenu::MoreTools, vec![
+            UiAction::SavePage, UiAction::CreateShortcutFromActive, UiAction::ToggleReaderMode, UiAction::TakeScreenshot,
+            UiAction::OpenDevTools, UiAction::ViewPageSource, UiAction::OpenInternalPage(InternalPage::Memory),
+        ]),
+        (MainSubmenu::Help, vec![
+            UiAction::OpenHelpCenter, UiAction::ReportIssue, UiAction::OpenWhatsNew, UiAction::OpenSettingsSection(SettingsSection::About),
+        ]),
+    ];
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.closed_tabs = (0..7).map(|i| (format!("https://tab-{i}.example"), format!("Onglet {i}"))).collect();
+        for (submenu, actions) in &cases {
+            let mut ui = UiState { menu_open: true, ..UiState::default() };
+            let base = frame_data(&b, &ui, false, data);
+            let panel = base.overlay_panel_rect.unwrap();
+            let row = assert_overlay_click(&base, &UiAction::HoverMainSubmenu(*submenu));
+            ui.set_hovered_action(Some(UiAction::HoverMainSubmenu(*submenu)));
+            let f = frame_data(&b, &ui, false, data);
+            let parent_hit = assert_overlay_click(&f, &UiAction::HoverMainSubmenu(*submenu));
+            assert!((parent_hit.x - row.x).abs() < 0.01 && (parent_hit.y - row.y).abs() < 0.01);
+            for action in actions {
+                let rc = assert_overlay_click(&f, action);
+                if layout == LayoutMode::Horizontal {
+                    assert!(rc.x + rc.width <= panel.x);
+                } else {
+                    assert!(rc.x >= panel.x + panel.width);
+                }
+            }
+            ui.set_hovered_action(Some(UiAction::KeepSubmenuOpen));
+            let f = frame_data(&b, &ui, false, data);
+            assert_overlay_click(&f, &actions[0]);
+            if *submenu == MainSubmenu::History {
+                assert!(!f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::ReopenClosedTabAt(1)));
+                let list = &f.overlay_list.as_ref().unwrap().texts;
+                assert!(list.iter().any(|t| t.text == "⇧⌘T"));
+                assert!(list.iter().any(|t| t.text == "Onglets récemment fermés"));
+            }
+            ui.set_hovered_action(Some(UiAction::NewTab));
+            assert!(ui.active_submenu.is_none());
+        }
+    }
+}
+
+#[test]
+fn bookmark_folders_open_nested_menus_and_expand_in_the_sidebar() {
+    let folders = [
+        folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID),
+        folder(4, "Async", 3),
+        folder(5, "Tokio", 4),
+        folder(6, "Divers", OTHER_BOOKMARKS_FOLDER_ID),
+    ];
+    let bookmarks = [
+        bookmark(1, "GitHub", BOOKMARKS_BAR_FOLDER_ID), bookmark(2, "Le livre", 3),
+        bookmark(3, "Tutoriel", 4), bookmark(4, "Recettes", 5),
+    ];
+    let data = PageData { bookmarks: &bookmarks, bookmark_folders: &folders, ..PageData::default() };
+    let mut b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState::default();
+    let f = frame_data(&b, &ui, false, data);
+    let open = |folder_id| f.hit_boxes.iter().find_map(|h| match h.action {
+        UiAction::OpenBookmarkBarFolder { folder_id: id, anchor_x } if id == folder_id => Some((id, anchor_x)),
+        _ => None,
+    }).unwrap();
+    ui.open_bookmark_folder = Some(open(3));
+    assert_eq!(open(OTHER_BOOKMARKS_FOLDER_ID).0, OTHER_BOOKMARKS_FOLDER_ID);
+    assert!(has(&f, &UiAction::OpenUrl(bookmarks[0].url.clone())));
+    let f = frame_data(&b, &ui, false, data);
+    for action in [UiAction::OpenUrl(bookmarks[1].url.clone()), UiAction::HoverBookmarkSubfolder(4),
+        UiAction::OpenFolderInTabs(3), UiAction::OpenFolderInNewWindow(3)] {
+        assert_overlay_click(&f, &action);
+    }
+    assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Ouvrir les 1 favoris"));
+    ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(4)));
+    let f = frame_data(&b, &ui, false, data);
+    assert_overlay_click(&f, &UiAction::OpenUrl(bookmarks[2].url.clone()));
+    assert_overlay_click(&f, &UiAction::HoverBookmarkSubfolder(5));
+    ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(5)));
+    let f = frame_data(&b, &ui, false, data);
+    assert_overlay_click(&f, &UiAction::OpenUrl(bookmarks[3].url.clone()));
+
+    ui.close_all_menus();
+    b.settings.layout = LayoutMode::Vertical;
+    let f = frame_data(&b, &ui, false, data);
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Dossiers"));
+    assert!(has(&f, &UiAction::ToggleSidebarFolder(3)));
+    assert!(!has(&f, &UiAction::ToggleSidebarFolder(4)));
+    ui.expanded_sidebar_folders = vec![3, 4, 5];
+    let f = frame_data(&b, &ui, false, data);
+    let root = find(&f, &UiAction::ToggleSidebarFolder(3));
+    let child = find(&f, &UiAction::ToggleSidebarFolder(4));
+    let nested = find(&f, &UiAction::OpenUrl(bookmarks[3].url.clone()));
+    let tab = find(&f, &UiAction::ActivateTab(TabId(1)));
+    assert!(root.y < child.y && child.y < nested.y && nested.y < tab.y);
+    assert!(f.main_list.texts.iter().any(|t| t.text == "▾"));
+}
+
+fn popover_state() -> BookmarkPopoverState {
+    BookmarkPopoverState {
+        bookmark_id: 1, title: "Documentation Rust".into(), folder_id: BOOKMARKS_BAR_FOLDER_ID,
+        is_new: true, folder_menu_open: false,
+    }
+}
+
+#[test]
+fn bookmark_popover_is_anchored_and_owns_its_editing_actions() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://example.com", 1);
+    b.settings.accent = AccentColor::Purple;
+    let folders = [folder(3, "Travail", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData { bookmark_folders: &folders, active_bookmarked: true, ..PageData::default() };
+    let mut ui = UiState {
+        bookmark_popover: Some(popover_state()), menu_open: true, open_bookmark_folder: Some((3, 8.0)),
+        ..UiState::default()
+    };
+    let f = frame_data(&b, &ui, false, data);
+    let star = find(&f, &UiAction::OpenBookmarkPopover);
+    let panel = f.overlay_panel_rect.unwrap();
+    assert!(panel.y >= star.y + star.height && panel.x < star.x);
+    assert!(f.main_list.texts.iter().any(|t| t.text == "★"
+        && t.color == ThemePalette::for_theme_and_accent(ResolvedTheme::Light, AccentColor::Purple).accent));
+    assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Favori ajouté"));
+    for action in [UiAction::RemovePopoverBookmark, UiAction::TogglePopoverFolderMenu,
+        UiAction::OpenInternalPage(InternalPage::Bookmarks), UiAction::CloseBookmarkPopover] {
+        assert_overlay_click(&f, &action);
+    }
+    assert!(!f.overlay_hit_boxes.iter().any(|h| matches!(h.action, UiAction::NewTab | UiAction::OpenFolderInTabs(_))));
+    let popover = ui.bookmark_popover.as_mut().unwrap();
+    popover.clear();
+    popover.insert("Été\n🙂");
+    popover.backspace();
+    assert_eq!(popover.title, "Été");
+    popover.folder_menu_open = true;
+    let f = frame_data(&b, &ui, false, data);
+    assert_overlay_click(&f, &UiAction::SetPopoverBookmarkFolder(3));
+    assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Été"));
+
+    let f = frame_data(&b, &ui, true, data);
+    assert_eq!(f.hit_test_main(2.0, 700.0), Some(UiAction::CloseBookmarkPopover));
+    ui.omnibox_open = true;
+    let f = frame_data(&b, &ui, true, data);
+    assert_eq!(f.hit_test_main(2.0, 700.0), Some(UiAction::CloseOmnibox));
+    ui.context_menu = Some(ctx_menu(20.0, 30.0));
+    let f = frame_data(&b, &ui, true, data);
+    assert_eq!(f.hit_test_main(2.0, 700.0), Some(UiAction::CloseContextMenu));
+    ui.close_all_menus();
+    assert!(ui.bookmark_popover.is_none() && ui.context_menu.is_none() && ui.open_bookmark_folder.is_none());
+    assert!(!ui.menu_open && ui.active_submenu.is_none() && ui.open_bookmark_subfolder.is_none());
+}
+
+#[test]
+fn customize_and_new_menus_fit_the_responsive_grid() {
+    let folders = [folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID), folder(4, "Async", 3)];
+    let bookmarks = [bookmark(1, "GitHub", BOOKMARKS_BAR_FOLDER_ID), bookmark(2, "Tutoriel", 4)];
+    let data = PageData { bookmarks: &bookmarks, bookmark_folders: &folders, ..PageData::default() };
+    let base = UiState { customize_open: true, expanded_sidebar_folders: vec![3, 4], ..UiState::default() };
+    let menu = UiState { menu_open: true, active_submenu: Some(MainSubmenu::Bookmarks), ..base.clone() };
+    let folder = UiState { open_bookmark_folder: Some((3, 8.0)), open_bookmark_subfolder: Some(4), ..menu.clone() };
+    let popover = UiState {
+        bookmark_popover: Some(BookmarkPopoverState { folder_menu_open: true, ..popover_state() }),
+        ..folder.clone()
+    };
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.settings.show_home_button = true;
+        b.settings.show_downloads_button = true;
+        for width in [1.0, 120.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
+            for height in [1.0, 180.0, 240.0, 480.0] {
+                for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+                    for ui in [&base, &menu, &folder, &popover] {
+                        for inline_overlay in [true, false] {
+                            let f = build_frame(&RenderInput { width, height, platform, inline_overlay, data, ..test_input(&b, ui) });
+                            assert!(f.content_rect.width >= 0.0 && f.content_rect.height >= 0.0);
+                            for rect in [f.overlay_rect, f.customize_panel_rect].into_iter().flatten() {
+                                assert!(rect.width > 0.0 && rect.height > 0.0);
+                                assert!(rect.x >= 0.0 && rect.x + rect.width <= width + 0.01);
+                                assert!(rect.y >= 0.0 && rect.y + rect.height <= height + 0.01);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

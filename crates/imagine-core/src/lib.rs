@@ -5,7 +5,9 @@ pub mod memory;
 pub mod state;
 pub mod types;
 
-pub use input::{classify_input, extract_monogram, extract_origin, InputIntent};
+pub use input::{
+    classify_input, classify_input_with_engine, extract_monogram, extract_origin, InputIntent,
+};
 pub use memory::{evaluate_memory_policy, MemoryAction, MemoryPolicy, MemoryPressure};
 pub use state::{AppSettings, BrowserState};
 pub use types::*;
