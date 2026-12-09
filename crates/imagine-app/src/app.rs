@@ -9,7 +9,7 @@ use imagine_core::{
     InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId,
 };
 use imagine_engine::Rect;
-use imagine_gpu::{FontWeight, GpuContext, GpuSurface};
+use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
     attach_overlay_window, detach_overlay_window, detect_system_theme, format_bytes, now_ms,
     sample_memory, theme_from_winit, MemorySnapshot,
@@ -49,6 +49,7 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK_IDLE: Duration = Duration::from_millis(500);
 const TOAST_DURATION: Duration = Duration::from_millis(2400);
 const ZOOM_STEP: f64 = 0.10;
+const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/mascot-256.png");
 
 fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
     let Some(rate) = mhz.filter(|&rate| rate >= 30_000).map(u64::from) else {
@@ -234,7 +235,6 @@ struct Shared {
     tabs: TabManager,
     owner: HashMap<TabId, u32>,
     gpu: GpuContext,
-    onboarding_windows: usize,
     storage: Storage,
     settings: AppSettings,
     shortcuts: Vec<Shortcut>,
@@ -260,6 +260,16 @@ struct Shared {
     page_tools_rx: crossbeam_channel::Receiver<page_tools::PageToolResult>,
     pointer_drag: Option<PointerDrag>,
     native_url_drag: Option<u32>,
+}
+
+impl Shared {
+    fn ensure_mascot_texture(&mut self) -> Result<(), String> {
+        if !self.gpu.has_image(ImageId::Mascot) {
+            self.gpu.upload_image_png(ImageId::Mascot, MASCOT_PNG)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
 }
 
 struct WinState {
@@ -2598,6 +2608,12 @@ impl<'a> WindowContext<'a> {
             }
         }
 
+        if std::iter::once(&out.main_list)
+            .chain(out.overlay_list.as_ref())
+            .any(|list| list.images.iter().any(|image| image.id == ImageId::Mascot))
+        {
+            self.shared.ensure_mascot_texture()?;
+        }
         let main_res = self.shared.gpu.render(&mut self.win.surface, &out.main_list, scale as f32);
         if let (Some(o), Some(list)) = (self.win.overlay.as_mut(), out.overlay_list.as_ref()) {
             if let Err(e) = self.shared.gpu.render(&mut o.surface, list, scale as f32) {

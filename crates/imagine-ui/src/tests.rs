@@ -1,6 +1,6 @@
 use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
-use imagine_gpu::TextAlign;
+use imagine_gpu::{ImageId, TextAlign};
 use imagine_platform::MemorySnapshot;
 use imagine_search::{Suggestion, SuggestionKind};
 
@@ -1561,7 +1561,6 @@ fn accent_palettes_are_distinct_and_color_the_new_tab() {
             b.settings.show_newtab_shortcuts = false;
             let f = frame(&b, &UiState::default(), theme, PlatformChrome::MacOs, false, None);
             assert!(f.main_list.quads.iter().any(|q| q.fill == pal.newtab_tint_bg && q.width == f.content_rect.width));
-            assert!(f.main_list.quads.iter().any(|q| q.fill == pal.accent));
             assert!(f.main_list.texts.iter().any(|t| t.text == "DuckDuckGo"));
             assert!(!has(&f, &UiAction::OpenAddShortcut));
         }
@@ -1569,6 +1568,45 @@ fn accent_palettes_are_distinct_and_color_the_new_tab() {
     }
     assert_eq!(ThemePalette::for_theme_and_accent(ResolvedTheme::Dark, AccentColor::Graphite).on_accent,
         Color::from_hex(0x18181B));
+}
+
+#[test]
+fn new_tab_centers_the_mascot_above_search() {
+    let ui = UiState::default();
+    for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+        let pal = ThemePalette::for_theme(theme);
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+                let b = browser(layout);
+                for (width, height) in [(1280.0, 800.0), (380.0, 300.0), (240.0, 180.0)] {
+                    let f = build_frame(&RenderInput { width, height, theme, platform, ..test_input(&b, &ui) });
+                    let content = f.content_rect;
+                    let bar = find(&f, &UiAction::OpenOmnibox);
+                    assert!(bar.y >= content.y && bar.y + bar.height <= content.y + content.height);
+                    assert!(!f.main_list.texts.iter().any(|t| t.text == "Im" && t.y >= content.y && t.x >= content.x));
+                    if height == 180.0 {
+                        assert!(f.main_list.images.is_empty());
+                        continue;
+                    }
+                    let [mascot] = f.main_list.images.as_slice() else {
+                        panic!("Une mascotte doit être dessinée dans le Nouvel onglet");
+                    };
+                    assert_eq!((mascot.id, mascot.opacity), (ImageId::Mascot, 1.0));
+                    assert_eq!(mascot.w, mascot.h);
+                    if height == 800.0 {
+                        assert!((76.0..=84.0).contains(&mascot.w));
+                    }
+                    let logo = Rect { x: mascot.x, y: mascot.y, width: mascot.w, height: mascot.h };
+                    assert!((center(&logo).0 - center(&content).0).abs() < 0.01);
+                    assert!((center(&logo).0 - center(&bar).0).abs() < 0.01);
+                    assert!(logo.y >= content.y && logo.width <= content.width);
+                    assert!((22.0..=26.0).contains(&(bar.y - logo.y - logo.height)));
+                    assert!(!f.main_list.quads.iter().any(|q| q.fill == pal.accent
+                        && overlaps(logo, Rect { x: q.x, y: q.y, width: q.width, height: q.height })));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -2152,7 +2190,6 @@ fn customize_and_new_menus_fit_the_responsive_grid() {
 #[test]
 fn onboarding_steps_fill_the_window_without_web_content() {
     use crate::{OnboardingImportSource, OnboardingState, OnboardingStep};
-    use imagine_gpu::ImageId;
     use OnboardingStep::*;
     use UiAction::*;
 

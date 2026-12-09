@@ -4,7 +4,7 @@ use imagine_core::{
     DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, ResolvedTheme, TabMeta,
 };
 use imagine_engine::{ReaderBlock, Rect};
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign, TextSpan};
+use imagine_gpu::{Color, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
 use imagine_platform::format_bytes;
 
 use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
@@ -32,6 +32,10 @@ pub(crate) fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta,
 // ───────────────────────────── Nouvel onglet ─────────────────────────────
 
 fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    const LOGO_GAP: f32 = 24.0;
+    const COMPACT_SHORTCUT_HEIGHT: f32 = 54.0;
+    const COMPACT_SHORTCUT_GAP: f32 = 6.0;
+
     let pal = p.pal;
     let settings = &input.browser.settings;
     if settings.newtab_tinted_bg {
@@ -42,13 +46,32 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     }
     let cx = rc.x + rc.width / 2.0;
     let compact = rc.height < 220.0;
-    let (bar_y, bar_h) = if compact {
+    let show_shortcuts = settings.show_newtab_shortcuts && !crate::layout::uses_vertical_layout(input);
+    let (top, bar_h) = if compact {
         let top = 4.0_f32.min(rc.height - 30.0);
-        (rc.y + top, 32.0_f32.min(rc.height - top))
+        (top, 32.0_f32.min(rc.height - top))
     } else {
-        let top = rc.y + (rc.height * 0.2).max(24.0);
-        p.logo(r(cx - 27.0, top, 54.0, 54.0), 14.0, 20.0);
-        (top + 82.0, 46.0)
+        ((rc.height * 0.2).max(24.0), 46.0)
+    };
+    let shortcut_space = if compact && show_shortcuts {
+        COMPACT_SHORTCUT_GAP + COMPACT_SHORTCUT_HEIGHT
+    } else {
+        0.0
+    };
+    let logo_size = 80.0_f32.min(rc.width).min(rc.height - top - bar_h - LOGO_GAP - shortcut_space);
+    let logo_y = rc.y + top;
+    let bar_y = if logo_size >= 24.0 {
+        p.list.images.push(ImageQuad {
+            id: ImageId::Mascot,
+            x: cx - logo_size / 2.0,
+            y: logo_y,
+            w: logo_size,
+            h: logo_size,
+            opacity: 1.0,
+        });
+        logo_y + logo_size + LOGO_GAP
+    } else {
+        logo_y
     };
 
     let bw = 560.0_f32.min(rc.width - 48.0).max(200.0).min(rc.width);
@@ -72,13 +95,13 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     }
     p.hit(bar, UiAction::OpenOmnibox);
 
-    if settings.show_newtab_shortcuts && !crate::layout::uses_vertical_layout(input) {
+    if show_shortcuts {
         // Rangée de raccourcis + tuile « Ajouter ».
-        let (tw, th, gap) = if compact { (32.0, 54.0, 12.0) } else { (56.0, 88.0, 24.0) };
+        let (tw, th, gap) = if compact { (32.0, COMPACT_SHORTCUT_HEIGHT, 12.0) } else { (56.0, 88.0, 24.0) };
         let count = input.browser.shortcuts.len() + 1;
         let margin = if compact { 16.0 } else { 48.0 };
         let per_row = (((rc.width - margin + gap) / (tw + gap)).floor() as usize).max(1);
-        let mut y = bar.y + bar.height + if compact { 6.0 } else { 40.0 };
+        let mut y = bar.y + bar.height + if compact { COMPACT_SHORTCUT_GAP } else { 40.0 };
         for start in (0..count).step_by(per_row) {
             if y + th > rc.y + rc.height {
                 break;

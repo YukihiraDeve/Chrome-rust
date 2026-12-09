@@ -4,10 +4,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use imagine_core::{AppSettings, BrowserState, InternalPage, MemoryAction, MemoryPressure, TabId};
+use imagine_core::{
+    AppSettings, BrowserState, EngineKind, InternalPage, MemoryAction, MemoryPressure, TabId,
+};
 use imagine_engine::EngineEvent;
 use imagine_engine_webview::WebViewHub;
-use imagine_gpu::{GpuContext, GpuSurface};
+use imagine_gpu::{GpuContext, GpuSurface, ImageId};
 use imagine_platform::{configure_main_window, now_ms, sample_memory, UrlDragOutcome};
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
@@ -110,7 +112,6 @@ impl App {
             tabs: TabManager::new(hub, tx, rx),
             owner: HashMap::new(),
             gpu,
-            onboarding_windows: 0,
             storage,
             settings,
             shortcuts,
@@ -181,6 +182,7 @@ impl App {
             cx.reset_active_tab_ui();
         }
 
+        self.sync_mascot_texture();
         for win in &self.windows {
             win.window.set_visible(true);
             win.window.request_redraw();
@@ -368,9 +370,7 @@ impl App {
         let win = &mut self.windows[index];
         win.destroy_overlay();
         let shared = self.shared.as_mut().expect("application initialisée");
-        let mut cx = WindowContext::new(win, shared);
-        cx.leave_fullscreen(true);
-        cx.close_onboarding();
+        WindowContext::new(win, shared).leave_fullscreen(true);
         for tab in &win.browser.tabs {
             shared.tabs.drop_tab(tab.id);
             shared.owner.remove(&tab.id);
@@ -570,6 +570,7 @@ impl App {
             shared.owner.clear();
         }
         self.windows.clear();
+        self.sync_mascot_texture();
     }
 
     fn exit_if_requested(&mut self, el: &ActiveEventLoop) {
@@ -607,6 +608,30 @@ impl App {
                 win.dirty = true;
                 win.window.request_redraw();
             }
+        }
+    }
+
+    fn sync_mascot_texture(&mut self) {
+        let Some(shared) = self.shared.as_mut() else {
+            return;
+        };
+        let needed = self.windows.iter().any(|win| {
+            mascot_needed(win.ui.onboarding.is_some(), &win.browser)
+        });
+        if needed {
+            if let Err(e) = shared.ensure_mascot_texture() {
+                tracing::warn!("chargement de la mascotte : {e}");
+            }
+        } else if shared.gpu.has_image(ImageId::Mascot) {
+            shared.gpu.unload_image(ImageId::Mascot);
+            let mut surfaces = Vec::new();
+            for win in &mut self.windows {
+                surfaces.push(&mut win.surface);
+                if let Some(overlay) = &mut win.overlay {
+                    surfaces.push(&mut overlay.surface);
+                }
+            }
+            shared.gpu.trim_memory(&mut surfaces);
         }
     }
 
@@ -1338,6 +1363,7 @@ impl ApplicationHandler for App {
         }
         self.sync_windows();
         self.poll_omnibox();
+        self.sync_mascot_texture();
         self.exit_if_requested(el);
     }
 
@@ -1345,6 +1371,7 @@ impl ApplicationHandler for App {
         if self.shared.as_ref().is_some_and(|s| !s.smoke) {
             self.tick(el);
         }
+        self.sync_mascot_texture();
         self.exit_if_requested(el);
     }
 
@@ -1357,6 +1384,17 @@ impl Drop for App {
     fn drop(&mut self) {
         self.destroy_windows();
     }
+}
+
+fn mascot_needed(onboarding: bool, browser: &BrowserState) -> bool {
+    onboarding || browser.active_tab_meta().is_some_and(|tab| {
+        // Les pages natives sans écran dédié utilisent aussi le rendu du Nouvel onglet.
+        tab.engine == EngineKind::Native
+            && matches!(
+                InternalPage::from_url(&tab.url),
+                None | Some(InternalPage::NewTab | InternalPage::Welcome)
+            )
+    })
 }
 
 fn persistent_windows<'a>(
@@ -1500,6 +1538,25 @@ mod tests {
     use super::*;
     use crate::app::onboarding::save_onboarding_completion;
     use imagine_core::ThemeMode;
+
+    #[test]
+    fn mascot_texture_is_needed_only_for_onboarding_or_the_active_new_tab() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        let new_tab = browser.active_tab.unwrap();
+        assert!(mascot_needed(false, &browser));
+
+        let web_tab = browser.open_url_in_new_tab("https://example.org/", 1);
+        assert!(!mascot_needed(false, &browser));
+
+        browser.activate_tab(new_tab, 2);
+        assert!(mascot_needed(false, &browser));
+        browser.activate_tab(web_tab, 3);
+        assert!(browser.close_tab(new_tab, 4));
+        assert!(!mascot_needed(false, &browser));
+        assert!(mascot_needed(true, &browser));
+        browser.navigate_active(InternalPage::Settings.url(), 5);
+        assert!(!mascot_needed(false, &browser));
+    }
 
     #[test]
     fn new_profile_reopens_onboarding_after_saving_a_theme_until_completion() {

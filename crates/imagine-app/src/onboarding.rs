@@ -3,13 +3,10 @@
 use std::path::PathBuf;
 
 use imagine_core::{AppSettings, ImportReport, InternalPage, Lifecycle};
-use imagine_gpu::ImageId;
 use imagine_storage::{ImportSelection, Storage, StorageError, StorageResult};
 use imagine_ui::{OnboardingImportSource, OnboardingState, OnboardingStep, UiAction};
 
 use super::{now_ms, PlatformChrome, WindowContext};
-
-const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/mascot-256.png");
 
 pub(super) fn save_onboarding_completion(
     storage: &Storage,
@@ -26,12 +23,7 @@ impl WindowContext<'_> {
         if self.win.ui.onboarding.is_some() {
             return Ok(());
         }
-        if !self.shared.gpu.has_image(ImageId::Mascot) {
-            self.shared
-                .gpu
-                .upload_image_png(ImageId::Mascot, MASCOT_PNG)
-                .map_err(|e| e.to_string())?;
-        }
+        self.shared.ensure_mascot_texture()?;
 
         self.leave_fullscreen(true);
         self.win.close_popups();
@@ -66,22 +58,9 @@ impl WindowContext<'_> {
             selected_source: source.unwrap_or_default(),
             ..OnboardingState::default()
         });
-        self.shared.onboarding_windows += 1;
         self.win.apply_chrome_translucency();
         self.invalidate_onboarding_frame();
         Ok(())
-    }
-
-    pub(super) fn close_onboarding(&mut self) {
-        if self.win.ui.onboarding.take().is_none() {
-            return;
-        }
-        self.shared.onboarding_windows -= 1;
-        if self.shared.onboarding_windows == 0 {
-            self.shared.gpu.unload_image(ImageId::Mascot);
-        }
-        self.trim_gpu();
-        self.invalidate_onboarding_frame();
     }
 
     fn invalidate_onboarding_frame(&mut self) {
@@ -156,7 +135,8 @@ impl WindowContext<'_> {
             };
 
         self.win.browser.settings = settings;
-        self.close_onboarding();
+        self.win.ui.onboarding = None;
+        self.invalidate_onboarding_frame();
         self.publish_settings();
         self.win.ui.toast = None;
         self.win.toast_until = None;
