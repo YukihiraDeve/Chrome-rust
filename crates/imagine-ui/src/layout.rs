@@ -49,6 +49,8 @@ pub struct RenderInput<'a> {
     pub browser: &'a BrowserState,
     pub ui: &'a UiState,
     pub theme: ResolvedTheme,
+    /// La surface et le fond natif permettent de rendre la chrome translucide.
+    pub chrome_translucent_effective: bool,
     pub platform: PlatformChrome,
     pub memory: MemorySnapshot,
     pub reader_doc: Option<&'a ReaderDocument>,
@@ -76,6 +78,8 @@ pub struct FrameOutput {
     pub overlay_rect: Option<Rect>,
     /// Rectangle englobant les panneaux d'overlay, sans marge d'ombre, en coordonnées fenêtre.
     pub overlay_panel_rect: Option<Rect>,
+    /// Panneau principal du menu ⋯, en coordonnées fenêtre.
+    pub main_menu_rect: Option<Rect>,
     /// Rectangles et rayons de chaque panneau dans le repère local de l’overlay.
     pub overlay_panels: Vec<(Rect, f32)>,
     pub bookmark_dropdown_panels: Vec<BookmarkDropdownPanel>,
@@ -158,7 +162,7 @@ pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let settings = &input.browser.settings;
     let pal = ThemePalette::for_theme_and_accent(input.theme, settings.accent)
-        .with_chrome_translucency(settings.chrome_translucent, settings.chrome_opacity);
+        .with_chrome_translucency(input.chrome_translucent_effective, settings.chrome_opacity);
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
     let content_rect = r(0.0, 0.0, w, h);
     let mut out = FrameOutput {
@@ -166,6 +170,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         overlay_list: None,
         overlay_rect: None,
         overlay_panel_rect: None,
+        main_menu_rect: None,
         overlay_panels: Vec::new(),
         bookmark_dropdown_panels: Vec::new(),
         password_picker_scroll: None,
@@ -188,7 +193,12 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     }
 
     // Chaque zone de chrome est peinte une fois pour conserver son alpha.
-    let mut p = Painter::new(pal.chrome_bg.with_alpha(0.0), pal, input.ui.hovered_action.clone());
+    let clear = if input.chrome_translucent_effective {
+        imagine_gpu::Color::TRANSPARENT
+    } else {
+        pal.chrome_bg
+    };
+    let mut p = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let inset = input.resize_inset.max(0.0);
     let vertical = uses_vertical_layout(input);
 
@@ -503,11 +513,11 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let mut panels = Vec::new();
-    let (panel, dismiss) = if let Some(menu) = &input.ui.context_menu {
+    let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
         draw_context_menu(&mut op, menu, panel);
         panels.push((panel, 12.0));
-        (panel, UiAction::CloseContextMenu)
+        (panel, panel, UiAction::CloseContextMenu)
     } else if input.ui.omnibox_open {
         let height = omnibox::panel_height(input.ui).min(h);
         let (x, y, width) = match anchor {
@@ -523,7 +533,7 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
         let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
         omnibox::draw_omnibox(&mut op, input, panel);
         panels.push((panel, 14.0));
-        (panel, UiAction::CloseOmnibox)
+        (panel, panel, UiAction::CloseOmnibox)
     } else if let Some(popover) = &input.ui.bookmark_popover {
         let bar = match anchor {
             Anchor::Horizontal(bar) => bar,
@@ -531,7 +541,7 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
         };
         let panel = menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
         panels.push((panel, 12.0));
-        (panel, UiAction::CloseBookmarkPopover)
+        (panel, panel, UiAction::CloseBookmarkPopover)
     } else if input.ui.password_picker_open && !input.data.matching_passwords.is_empty() {
         let bar = match anchor {
             Anchor::Horizontal(bar) => bar,
@@ -540,18 +550,19 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
         let (panel, scroll) = menu::draw_password_picker(&mut op, input, bar, viewport);
         out.password_picker_scroll = Some((panel, scroll));
         panels.push((panel, 12.0));
-        (panel, UiAction::TogglePasswordPicker)
+        (panel, panel, UiAction::TogglePasswordPicker)
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
         let dropdowns = &mut out.bookmark_dropdown_panels;
         let y = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
-        let panel = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, (anchor_x, y), viewport, dropdowns);
+        let (panel, bounds) = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, (anchor_x, y), viewport, dropdowns);
         panels.extend(dropdowns.iter().map(|p| (p.rect, 12.0)));
-        (panel, UiAction::OpenBookmarkBarFolder { folder_id, anchor_x })
+        (panel, bounds, UiAction::OpenBookmarkBarFolder { folder_id, anchor_x })
     } else if input.ui.menu_open {
         let vertical = matches!(anchor, Anchor::Vertical);
         let dots = if vertical { sidebar_menu_rect(h) } else { toolbar_menu_rect(w) };
-        let panel = menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
-        (panel, UiAction::ToggleMenu)
+        let (panel, bounds) = menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
+        out.main_menu_rect = panels.first().map(|(rect, _)| *rect);
+        (panel, bounds, UiAction::ToggleMenu)
     } else if let Some(drag) = &input.ui.bookmark_drag {
         let panel = drag.rect();
         op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
@@ -562,14 +573,14 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
             return None;
         }
         panels.push((panel, 12.0));
-        (panel, UiAction::NoOp)
+        (panel, panel, UiAction::NoOp)
     } else {
         return None;
     };
-    let x0 = (panel.x - pad).max(0.0);
-    let y0 = (panel.y - pad).max(0.0);
-    let x1 = (panel.x + panel.width + pad).min(w);
-    let y1 = (panel.y + panel.height + pad).min(h);
+    let x0 = (bounds.x - pad).max(0.0);
+    let y0 = (bounds.y - pad).max(0.0);
+    let x1 = (bounds.x + bounds.width + pad).min(w);
+    let y1 = (bounds.y + bounds.height + pad).min(h);
     Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
 }
 

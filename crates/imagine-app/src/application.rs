@@ -1324,7 +1324,7 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(240.0, 180.0))
         .with_decorations(cfg!(target_os = "macos"))
-        .with_transparent(true)
+        .with_transparent(cfg!(target_os = "macos"))
         .with_visible(false);
     // AppKit la mettrait au premier plan avec le focus si on appelait set_visible ensuite.
     let attrs = if active {
@@ -1335,7 +1335,7 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
     #[cfg(target_os = "windows")]
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attrs.with_undecorated_shadow(true)
+        attrs.with_undecorated_shadow(true).with_no_redirection_bitmap(true)
     };
     let attrs = if let Some(position) = position {
         attrs.with_position(position)
@@ -1352,11 +1352,12 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
 
 impl WinState {
     fn new(key: u32, window: Arc<Window>, surface: GpuSurface, browser: BrowserState) -> Self {
-        let win = Self {
+        let mut win = Self {
             key,
             is_private: false,
             overlay: None,
             surface,
+            chrome_backdrop_supported: false,
             window,
             browser,
             ui: UiState::default(),

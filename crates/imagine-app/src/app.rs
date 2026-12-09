@@ -66,10 +66,15 @@ fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> f32 {
     }
 }
 
-fn update_hover(ui: &mut UiState, hover: Option<UiAction>, over_parent_folder: bool) -> bool {
+fn update_hover(
+    ui: &mut UiState, hover: Option<UiAction>, over_parent_folder: bool, over_main_menu: bool,
+) -> bool {
     let previous = (ui.active_submenu, ui.open_bookmark_subfolder);
     let hover_changed = ui.hovered_action != hover;
     ui.set_hovered_action(hover);
+    if !over_main_menu {
+        ui.active_submenu = previous.0;
+    }
     if over_parent_folder && matches!(
         ui.hovered_action,
         Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_) | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_))
@@ -248,6 +253,7 @@ struct WinState {
     is_private: bool,
     overlay: Option<OverlayWin>,
     surface: GpuSurface,
+    chrome_backdrop_supported: bool,
     window: Arc<Window>,
     browser: BrowserState,
     ui: UiState,
@@ -1061,6 +1067,7 @@ impl<'a> WindowContext<'a> {
                 } else if let Some(action) = hit {
                     self.dispatch(action);
                 } else {
+                    // La surface fixe peut recevoir un clic dans sa marge transparente.
                     self.dismiss_popups();
                 }
             }
@@ -1095,7 +1102,13 @@ impl<'a> WindowContext<'a> {
         let previous = self.win.ui.open_bookmark_subfolder;
         let root = self.win.ui.open_bookmark_folder.map(|(id, _)| id);
         let over_parent_folder = panel_id.is_some() && panel_id == root;
-        self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder);
+        let over_main_menu = self.win.overlay_opaque
+            || (!matches!(hover, Some(UiAction::NoOp | UiAction::ToggleMenu))
+                && self.win.last_frame.as_ref().is_some_and(|frame| {
+                    (overlay || frame.overlay_rect.is_none())
+                        && frame.main_menu_rect.is_some_and(|panel| contains(panel, point))
+                }));
+        self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder, over_main_menu);
         if matches!(self.win.ui.hovered_action,
             Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_)
                 | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_)))
@@ -2408,6 +2421,9 @@ impl<'a> WindowContext<'a> {
             browser: &self.win.browser,
             ui: &self.win.ui,
             theme: self.win.resolved_theme(),
+            chrome_translucent_effective: self.win.browser.settings.chrome_translucent
+                && self.win.chrome_backdrop_supported
+                && self.win.surface.transparent,
             platform: PlatformChrome::current(),
             memory: self.shared.memory,
             reader_doc: self.shared.tabs.reader_doc(self.win.browser.active_tab),
@@ -2572,6 +2588,7 @@ impl<'a> WindowContext<'a> {
             attrs.with_skip_taskbar(true)
                 .with_owner_window(raw.hwnd.get())
                 .with_undecorated_shadow(false)
+                .with_no_redirection_bitmap(true)
         };
         let win = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -2675,8 +2692,8 @@ impl WinState {
         }
     }
 
-    fn apply_chrome_translucency(&self) {
-        imagine_platform::set_window_translucent(
+    fn apply_chrome_translucency(&mut self) {
+        self.chrome_backdrop_supported = imagine_platform::set_window_translucent(
             &self.window,
             self.browser.settings.chrome_translucent,
             self.resolved_theme() == imagine_core::ResolvedTheme::Dark,
@@ -2723,12 +2740,14 @@ mod tests {
             (MainSubmenu::MoreTools, UiAction::SavePage),
             (MainSubmenu::Help, UiAction::OpenHelpCenter),
         ] {
-            assert!(update_hover(&mut ui, Some(UiAction::HoverMainSubmenu(submenu)), false));
-            update_hover(&mut ui, None, false);
-            update_hover(&mut ui, Some(UiAction::KeepSubmenuOpen), false);
-            update_hover(&mut ui, Some(row), false);
+            assert!(update_hover(&mut ui, Some(UiAction::HoverMainSubmenu(submenu)), false, true));
+            for hover in [None, Some(UiAction::KeepSubmenuOpen), Some(row), Some(UiAction::NewTab)] {
+                update_hover(&mut ui, hover, false, false);
+                assert_eq!(ui.active_submenu, Some(submenu));
+            }
+            update_hover(&mut ui, None, false, true);
             assert_eq!(ui.active_submenu, Some(submenu));
-            assert!(update_hover(&mut ui, Some(UiAction::NewWindow), false));
+            assert!(update_hover(&mut ui, Some(UiAction::NewWindow), false, true));
             assert_eq!(ui.active_submenu, None);
         }
     }
@@ -2736,11 +2755,11 @@ mod tests {
     #[test]
     fn a_bookmark_row_only_closes_subfolders_when_hovered_in_the_parent() {
         let mut ui = UiState { open_bookmark_folder: Some((3, 10.0)), ..UiState::default() };
-        assert!(update_hover(&mut ui, Some(UiAction::HoverBookmarkSubfolder(4)), true));
+        assert!(update_hover(&mut ui, Some(UiAction::HoverBookmarkSubfolder(4)), true, false));
         let link = UiAction::OpenBookmark { id: 1, url: "https://example.org".into() };
-        update_hover(&mut ui, Some(link.clone()), false);
+        update_hover(&mut ui, Some(link.clone()), false, false);
         assert_eq!(ui.open_bookmark_subfolder, Some(4));
-        update_hover(&mut ui, Some(link), true);
+        update_hover(&mut ui, Some(link), true, false);
         assert_eq!(ui.open_bookmark_subfolder, None);
     }
 

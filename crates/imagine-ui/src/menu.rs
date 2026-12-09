@@ -1,6 +1,7 @@
 //! Menus du chrome et popover de favoris, en coordonnées fenêtre.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use imagine_core::{
     extract_monogram, Bookmark, BookmarksBarMode, InternalPage, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
@@ -15,6 +16,7 @@ use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSe
 
 const MAIN_W: f32 = 288.0;
 const SUBMENU_W: f32 = 354.0;
+const SUBMENU_GAP: f32 = 6.0;
 const ROW_H: f32 = 34.0;
 const ZOOM_H: f32 = 38.0;
 const PAD: f32 = 6.0;
@@ -143,26 +145,30 @@ fn surface(p: &mut Painter, panel: Rect, background_action: UiAction) {
     p.hit(panel, background_action);
 }
 
+fn positioned_rows<'rows, 'data>(
+    panel: Rect,
+    rows: &'rows [Row<'data>],
+) -> impl Iterator<Item = (Rect, &'rows Row<'data>)> {
+    let scale = panel.height / rows_height(rows);
+    let inset = PAD.min(panel.width / 8.0);
+    let mut y = panel.y + PAD * scale;
+    rows.iter().map(move |row| {
+        let rc = r(panel.x + inset, y, panel.width - 2.0 * inset, row.height() * scale);
+        y += rc.height;
+        (rc, row)
+    })
+}
+
 fn draw_rows(
     p: &mut Painter,
     panel: Rect,
     rows: &[Row<'_>],
     active: Option<&UiAction>,
     background_action: UiAction,
-) -> Option<Rect> {
+) {
     surface(p, panel, background_action);
-    let scale = panel.height / rows_height(rows);
     let inset = PAD.min(panel.width / 8.0);
-    let mut y = panel.y + PAD * scale;
-    let mut active_row = None;
-    for row in rows {
-        let rc = r(
-            panel.x + inset,
-            y,
-            panel.width - 2.0 * inset,
-            row.height() * scale,
-        );
-        y += rc.height;
+    for (rc, row) in positioned_rows(panel, rows) {
         match row {
             Row::Item {
                 icon,
@@ -181,7 +187,6 @@ fn draw_rows(
                         r(rc.x + rc.width, rc.y, inset, rc.height),
                         UiAction::KeepSubmenuOpen,
                     );
-                    active_row = Some(rc);
                 }
             }
             Row::Heading(label) if rc.height >= 14.0 => {
@@ -201,7 +206,6 @@ fn draw_rows(
             _ => {}
         }
     }
-    active_row
 }
 
 fn draw_item(
@@ -603,11 +607,12 @@ fn side_panel(
     right: bool,
     w: f32,
     h: f32,
+    gap: f32,
 ) -> Option<Rect> {
     let edge = if right {
-        group.x + group.width
+        group.x + group.width + gap
     } else {
-        group.x
+        group.x - gap
     };
     let available = if right {
         w - margin(w) - edge
@@ -622,6 +627,17 @@ fn side_panel(
     Some(panel_at(x, row.y - PAD, width, height, w, h))
 }
 
+fn submenu_bridge(p: &mut Painter, group: Rect, row: Rect, side: Rect) {
+    let (left, right) = if side.x >= group.x + group.width {
+        (group.x + group.width, side.x)
+    } else {
+        (side.x + side.width, group.x)
+    };
+    let top = row.y.min(side.y);
+    let bottom = (row.y + row.height).max(side.y + side.height);
+    p.hit(r(left, top, right - left, bottom - top), UiAction::KeepSubmenuOpen);
+}
+
 pub(crate) fn draw_menu(
     p: &mut Painter,
     input: &RenderInput<'_>,
@@ -629,7 +645,7 @@ pub(crate) fn draw_menu(
     vertical: bool,
     viewport: Rect,
     panels: &mut Vec<(Rect, f32)>,
-) -> Rect {
+) -> (Rect, Rect) {
     let (w, h) = (viewport.width, viewport.height);
     let rows = main_rows(input);
     let preferred_y = dots.y + dots.height + 4.0;
@@ -657,16 +673,30 @@ pub(crate) fn draw_menu(
     };
     let active = submenu.map(UiAction::HoverMainSubmenu);
     panels.push((panel, 12.0));
-    let anchor = draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
-    if let Some((submenu, row)) = submenu.zip(anchor) {
-        let rows = submenu_rows(input, submenu);
-        if let Some(side) = side_panel(rows_height(&rows), panel, row, vertical, w, h) {
-            draw_rows(p, side, &rows, None, UiAction::KeepSubmenuOpen);
-            panels.push((side, 12.0));
-            return union(panel, side);
+    draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
+    let gap = if input.overlay_opaque { 0.0 } else { SUBMENU_GAP };
+    let mut drawn = panel;
+    let mut bounds = panel;
+    for (row, item) in positioned_rows(panel, &rows) {
+        let Row::Item { action: UiAction::HoverMainSubmenu(submenu), .. } = item else { continue };
+        let selected = active == Some(UiAction::HoverMainSubmenu(*submenu));
+        if input.overlay_opaque && !selected {
+            continue;
+        }
+        let rows = submenu_rows(input, *submenu);
+        if let Some(side) = side_panel(rows_height(&rows), panel, row, vertical, w, h, gap) {
+            bounds = union(bounds, side);
+            if selected {
+                if !input.overlay_opaque {
+                    submenu_bridge(p, panel, row, side);
+                }
+                draw_rows(p, side, &rows, None, UiAction::KeepSubmenuOpen);
+                panels.push((side, 12.0));
+                drawn = union(panel, side);
+            }
         }
     }
-    panel
+    (drawn, bounds)
 }
 
 fn folder_rows<'a>(input: &RenderInput<'a>, folder_id: i64, is_root: bool) -> Vec<Row<'a>> {
@@ -835,7 +865,7 @@ pub(crate) fn draw_bookmark_folder_dropdown(
     (x, y): (f32, f32),
     viewport: Rect,
     panels: &mut Vec<BookmarkDropdownPanel>,
-) -> Rect {
+) -> (Rect, Rect) {
     let (w, h) = (viewport.width, viewport.height);
     let rows = folder_rows(input, folder_id, true);
     let width = MAIN_W.min((w - 2.0 * margin(w)) * if w < 400.0 { 0.68 } else { 1.0 });
@@ -853,19 +883,56 @@ pub(crate) fn draw_bookmark_folder_dropdown(
     panels.push(root);
     let mut group = panel;
     let right = w - panel.x - panel.width >= panel.x;
+    let gap = if input.overlay_opaque { 0.0 } else { SUBMENU_GAP };
     while let Some((id, row)) = children.next().zip(anchor) {
         let rows = folder_rows(input, id, false);
         let height = folder_rows_height(&rows);
-        let side = side_panel(height, group, row, right, w, h)
-            .or_else(|| side_panel(height, group, row, !right, w, h));
-        let Some(side) = side else { break };
+        let Some(side) = folder_side_panel(height, group, row, right, viewport, gap) else { break };
+        if !input.overlay_opaque {
+            submenu_bridge(p, group, row, side);
+        }
         let scroll = input.ui.bookmark_subfolder_scroll_y.get(&id).copied().unwrap_or_default();
         let child = dropdown_panel(id, side, &rows);
         anchor = draw_folder_rows(p, input, &child, &rows, children.peek().copied(), scroll);
         panels.push(child);
         group = union(group, side);
     }
-    group
+    let bounds = if input.overlay_opaque {
+        group
+    } else {
+        bookmark_dropdown_bounds(input, folder_id, panel, right, viewport)
+    };
+    (group, bounds)
+}
+
+fn folder_side_panel(
+    height: f32, group: Rect, row: Rect, right: bool, viewport: Rect, gap: f32,
+) -> Option<Rect> {
+    let (w, h) = (viewport.width, viewport.height);
+    side_panel(height, group, row, right, w, h, gap)
+        .or_else(|| side_panel(height, group, row, !right, w, h, gap))
+}
+
+fn bookmark_dropdown_bounds(
+    input: &RenderInput<'_>, root: i64, panel: Rect, right: bool, viewport: Rect,
+) -> Rect {
+    // Chaque niveau utilise la même colonne, quel que soit le dossier survolé.
+    // Réserver la hauteur disponible permet aussi aux dossiers défilants de changer d'ancre.
+    let mut bounds = panel;
+    let mut parents = HashSet::from([root]);
+    while let Some(side) = folder_side_panel(viewport.height, bounds, panel, right, viewport, SUBMENU_GAP) {
+        let children: HashSet<_> = input.data.bookmark_folders.iter()
+            .filter(|folder| folder.id != root
+                && folder.parent_id.is_some_and(|id| id != folder.id && parents.contains(&id)))
+            .map(|folder| folder.id)
+            .collect();
+        if children.is_empty() {
+            break;
+        }
+        bounds = union(bounds, side);
+        parents = children;
+    }
+    bounds
 }
 
 fn dropdown_panel(folder_id: i64, rect: Rect, rows: &[Row<'_>]) -> BookmarkDropdownPanel {

@@ -43,6 +43,7 @@ fn test_input<'a>(b: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
         browser: b,
         ui,
         theme: ResolvedTheme::Light,
+        chrome_translucent_effective: b.settings.chrome_translucent,
         platform: PlatformChrome::MacOs,
         memory: mem(),
         reader_doc: None,
@@ -735,6 +736,7 @@ fn frame_data(b: &BrowserState, ui: &UiState, inline: bool, data: PageData<'_>) 
         browser: b,
         ui,
         theme: ResolvedTheme::Light,
+        chrome_translucent_effective: b.settings.chrome_translucent,
         platform: PlatformChrome::MacOs,
         memory: mem(),
         reader_doc: None,
@@ -1214,6 +1216,7 @@ fn opaque_overlay_has_no_margin() {
         browser: &b,
         ui: &ui,
         theme: ResolvedTheme::Light,
+        chrome_translucent_effective: true,
         platform: PlatformChrome::Windows,
         memory: mem(),
         reader_doc: None,
@@ -1585,6 +1588,14 @@ fn chrome_translucency_preserves_the_content_and_foreground_palette() {
     assert_eq!(f.main_list.clear_color.a, 0.0);
     assert!(f.main_list.quads.iter().any(|q| q.y == TAB_BAR_H && q.fill == alpha.toolbar_bg));
     assert!(f.main_list.quads.iter().any(|q| q.y == f.content_rect.y && q.fill == alpha.content_bg));
+    let opaque = build_frame(&RenderInput {
+        theme: ResolvedTheme::Dark,
+        chrome_translucent_effective: false,
+        ..test_input(&b, &ui)
+    });
+    assert_eq!(opaque.main_list.clear_color, base.chrome_bg);
+    assert!(opaque.main_list.quads.iter().any(|q| q.y == 0.0 && q.fill == base.chrome_bg));
+    assert!(opaque.main_list.quads.iter().any(|q| q.y == TAB_BAR_H && q.fill == base.toolbar_bg));
 }
 
 #[test]
@@ -1761,6 +1772,93 @@ fn hover_opens_each_main_submenu_and_exposes_its_actions() {
             }
             ui.set_hovered_action(Some(UiAction::NewTab));
             assert!(ui.active_submenu.is_none());
+        }
+    }
+}
+
+fn assert_submenu_bridge(frame: &FrameOutput, parent: Rect, side: Rect, anchor: UiAction) {
+    let row = frame.overlay_hit_boxes.iter().find(|hit| hit.action == anchor).unwrap().rect;
+    let (left, right) = if side.x > parent.x {
+        (parent.x + parent.width, side.x)
+    } else {
+        (side.x + side.width, parent.x)
+    };
+    assert_eq!(right - left, 6.0);
+    let x = (left + right) / 2.0;
+    for y in [
+        row.y.min(side.y) + 0.5,
+        row.y + row.height / 2.0,
+        (row.y + row.height).max(side.y + side.height) - 0.5,
+    ] {
+        assert_eq!(frame.hit_test_overlay(x, y), Some(UiAction::KeepSubmenuOpen));
+    }
+}
+
+#[test]
+fn transparent_main_menu_bounds_are_invariant_across_submenus() {
+    let folders: Vec<_> = (3..48)
+        .map(|id| folder(id, "Dossier de favoris", BOOKMARKS_BAR_FOLDER_ID))
+        .collect();
+    let data = PageData { bookmark_folders: &folders, ..PageData::default() };
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let b = browser(layout);
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            for (width, height) in [(1280.0, 800.0), (680.0, 380.0)] {
+                let mut ui = UiState { menu_open: true, ..UiState::default() };
+                let render = |ui: &UiState| build_frame(&RenderInput {
+                    platform, width, height, data, overlay_opaque: false,
+                    ..test_input(&b, ui)
+                });
+                let base = render(&ui);
+                let bounds = base.overlay_rect.unwrap();
+                assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
+                assert!(bounds.y >= 0.0 && bounds.y + bounds.height <= height);
+                for submenu in [
+                    MainSubmenu::Bookmarks, MainSubmenu::History, MainSubmenu::Passwords,
+                    MainSubmenu::MoreTools, MainSubmenu::Help,
+                ] {
+                    ui.active_submenu = Some(submenu);
+                    let f = render(&ui);
+                    assert_eq!(f.overlay_rect, base.overlay_rect, "{layout:?} {platform:?} {submenu:?}");
+                    let [(main, _), (side, _)] = f.overlay_panels.as_slice() else {
+                        panic!("Deux panneaux attendus pour {submenu:?}");
+                    };
+                    assert_eq!(base.overlay_panels.as_slice(), &[(*main, 12.0)]);
+                    assert!(side.x >= 0.0 && side.x + side.width <= bounds.width);
+                    assert!(side.y >= 0.0 && side.y + side.height <= bounds.height);
+                    assert_eq!(base.hit_test_overlay(center(side).0, center(side).1), None);
+                    assert_submenu_bridge(&f, *main, *side, UiAction::HoverMainSubmenu(submenu));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_bookmark_dropdown_bounds_are_invariant_through_nested_folders() {
+    let b = browser(LayoutMode::Horizontal);
+    let folders = [folder(4, "Async", 3), folder(5, "Tokio", 4)];
+    let bookmarks: Vec<_> = (6..35).map(|id| bookmark(id, "Documentation", 5)).collect();
+    let data = PageData { bookmarks: &bookmarks, bookmark_folders: &folders, ..PageData::default() };
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        for anchor_x in [32.0, 998.0] {
+            let mut ui = UiState { open_bookmark_folder: Some((3, anchor_x)), ..UiState::default() };
+            let render = |ui: &UiState| build_frame(&RenderInput { platform, data, ..test_input(&b, ui) });
+            let base = render(&ui);
+            let bounds = base.overlay_rect.unwrap();
+            for (index, id) in [4, 5].into_iter().enumerate() {
+                let anchor = UiAction::HoverBookmarkSubfolder(id);
+                ui.set_hovered_action(Some(anchor.clone()));
+                let f = render(&ui);
+                assert_eq!(f.overlay_rect, base.overlay_rect, "{platform:?} {anchor_x} {id}");
+                assert_eq!(f.overlay_panels.len(), index + 2);
+                let parent = f.overlay_panels[index].0;
+                let side = f.overlay_panels[index + 1].0;
+                assert!(side.x >= 0.0 && side.x + side.width <= bounds.width);
+                assert!(side.y >= 0.0 && side.y + side.height <= bounds.height);
+                assert_eq!(base.hit_test_overlay(center(&side).0, center(&side).1), None);
+                assert_submenu_bridge(&f, parent, side, anchor);
+            }
         }
     }
 }

@@ -4,12 +4,14 @@ use imagine_core::MemoryPressure;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
 };
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_HWNDPARENT, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -33,18 +35,24 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use winit::window::Window;
 
-pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
+pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
     let Some(hwnd) = window_hwnd(window) else {
-        return;
+        return false;
     };
     let dark = i32::from(dark);
-    let backdrop = if enabled {
-        DWMSBT_TRANSIENTWINDOW
-    } else {
-        DWMSBT_NONE
+    let glass = MARGINS {
+        cxLeftWidth: -1,
+        cxRightWidth: -1,
+        cyTopHeight: -1,
+        cyBottomHeight: -1,
+    };
+    let shadow = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 1,
+        cyBottomHeight: 0,
     };
     // SAFETY: handle winit valide, valeurs de la taille attendue par chaque attribut.
-    // Les versions de Windows qui ignorent ces attributs conservent le fond système.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -52,13 +60,26 @@ pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
             std::ptr::from_ref(&dark).cast(),
             std::mem::size_of_val(&dark) as u32,
         );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            std::ptr::from_ref(&backdrop).cast(),
-            std::mem::size_of_val(&backdrop) as u32,
-        );
+        let set_backdrop = |backdrop: DWM_SYSTEMBACKDROP_TYPE| {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                std::ptr::from_ref(&backdrop).cast(),
+                std::mem::size_of_val(&backdrop) as u32,
+            )
+        };
+        if enabled
+            && DwmExtendFrameIntoClientArea(hwnd, &glass).is_ok()
+            && set_backdrop(DWMSBT_TABBEDWINDOW)
+                .or_else(|_| set_backdrop(DWMSBT_MAINWINDOW))
+                .is_ok()
+        {
+            return true;
+        }
+        let _ = set_backdrop(DWMSBT_NONE);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow);
     }
+    false
 }
 
 /// Mémoire privée (ou working set à défaut) d'un handle de processus.

@@ -228,20 +228,20 @@ pub fn configure_main_window(window: &Window) {
     w.setStyleMask(mask);
 }
 
-pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
+pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
-        return;
+        return false;
     };
-    let Some(w) = ns_window(window) else { return };
+    let Some(w) = ns_window(window) else { return false };
     let Some(content) = w.contentView() else {
-        return;
+        return false;
     };
 
     // winit conserve sa vue Metal dans contentView. Le fond est placé juste en dessous,
     // dans le même parent AppKit, pour que la couche Metal se compose au-dessus de l'effet.
     // SAFETY: `content` est une vue AppKit vivante, consultée sur le thread principal.
     let Some(parent) = (unsafe { content.superview() }) else {
-        return;
+        return false;
     };
     let id = NSString::from_str("imagine.window.visual-effect");
     let effect = parent.subviews().iter().find_map(|view| {
@@ -256,7 +256,7 @@ pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
             effect.removeFromSuperview();
         }
         w.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
-        return;
+        return false;
     }
 
     w.setBackgroundColor(Some(&NSColor::clearColor()));
@@ -284,6 +284,7 @@ pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
         }
     };
     effect.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
+    enabled
 }
 
 /// Fait de la vue racine winit le first responder (retire le clavier à la `WKWebView`).
