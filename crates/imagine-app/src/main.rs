@@ -4,6 +4,7 @@ mod app;
 mod ctxmenu;
 mod shortcuts;
 mod tabs;
+mod updater;
 
 use imagine_core::InternalPage;
 use winit::event_loop::EventLoop;
@@ -12,14 +13,19 @@ use winit::event_loop::EventLoop;
 pub struct Args {
     pub smoke_test: bool,
     pub onboarding: bool,
+    pub restore_session: bool,
     pub url: Option<String>,
 }
 
 impl Args {
     pub fn opens_onboarding(&self, has_settings: bool, onboarding_completed: bool) -> bool {
         self.onboarding
-            || self.url.as_deref().and_then(InternalPage::from_url) == Some(InternalPage::Welcome)
-            || (!self.smoke_test && self.url.is_none() && (!has_settings || !onboarding_completed))
+            || (!self.restore_session
+                && (self.url.as_deref().and_then(InternalPage::from_url)
+                    == Some(InternalPage::Welcome)
+                    || (!self.smoke_test
+                        && self.url.is_none()
+                        && (!has_settings || !onboarding_completed))))
     }
 }
 
@@ -31,6 +37,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(it: I) -> Args {
             args.smoke_test = true;
         } else if a == "--onboarding" {
             args.onboarding = true;
+        } else if a == "--restore-session" {
+            args.restore_session = true;
         } else if a == "--url" {
             args.url = it
                 .next_if(|u| !u.starts_with("--"))
@@ -88,6 +96,9 @@ fn main() {
     std::panic::set_hook(Box::new(|info| eprintln!("Imagine : {info}")));
     init_tracing();
     let args = parse_args(std::env::args().skip(1));
+    if !args.smoke_test {
+        updater::cleanup_stale_staging_dirs();
+    }
     let event_loop = match EventLoop::new() {
         Ok(l) => l,
         Err(e) => {
@@ -138,6 +149,16 @@ mod tests {
     }
 
     #[test]
+    fn restore_session_only_opens_onboarding_when_explicitly_requested() {
+        let args = p(&["--url", "--restore-session"]);
+        assert!(args.restore_session);
+        assert_eq!(args.url, None);
+        assert!(!args.opens_onboarding(false, false));
+        assert!(!p(&["--restore-session", "imagine://welcome"]).opens_onboarding(true, true));
+        assert!(p(&["--restore-session", "--onboarding"]).opens_onboarding(true, true));
+    }
+
+    #[test]
     fn parses_flags() {
         assert_eq!(p(&[]), Args::default());
         assert!(p(&["--smoke-test"]).smoke_test);
@@ -150,6 +171,7 @@ mod tests {
             Args {
                 smoke_test: true,
                 onboarding: false,
+                restore_session: false,
                 url: Some("b.com".into())
             }
         );

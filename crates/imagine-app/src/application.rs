@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use imagine_core::{
-    AppSettings, BrowserState, EngineKind, InternalPage, MemoryAction, MemoryPressure, TabId,
+    AppSettings, BrowserState, EngineKind, InternalPage, MemoryAction, MemoryPressure,
+    StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::EngineEvent;
 use imagine_engine_webview::WebViewHub;
@@ -30,6 +31,9 @@ use super::{
     TICK_IDLE,
 };
 use crate::tabs::{event_tab_id, restore_browser_with_id_base, session_from_browser, TabManager};
+use crate::updater::{
+    clean_staging, spawn_apply_and_relaunch, StagedUpdate, UpdateEvent, UpdateWorker,
+};
 use crate::Args;
 
 pub struct App {
@@ -73,11 +77,7 @@ impl App {
         }
         .map_err(|e| format!("stockage : {e}"))?;
         let (settings, onboarding) = startup_settings(&storage, &self.args);
-        let saved = if smoke || settings.startup_behavior == imagine_core::StartupBehavior::NewTab {
-            None
-        } else {
-            storage.load_windows_session()
-        };
+        let saved = startup_session(&storage, &settings, &self.args);
         let shortcuts = storage.load_shortcuts();
         let mut sessions = saved.clone().map_or_else(Vec::new, |s| s.windows);
         let focused = saved
@@ -122,6 +122,10 @@ impl App {
             bookmark_folders: Vec::new(),
             omnibox: OmniboxWorker::spawn(),
             memory: sample_memory(),
+            updater: UpdateWorker::new(),
+            update_status: UpdateStatus::Idle,
+            silent_update_check: false,
+            pending_update: None,
             quit: false,
             smoke,
             next_window_key: 2,
@@ -192,6 +196,11 @@ impl App {
             .expect("première fenêtre")
             .window
             .focus_window();
+        if !self.args.smoke_test {
+            let shared = self.shared.as_mut().expect("application initialisée");
+            shared.silent_update_check = true;
+            shared.updater.check_async(false);
+        }
         Ok(())
     }
 
@@ -239,6 +248,7 @@ impl App {
 
     fn register_window(&mut self, mut win: WinState) {
         let shared = self.shared.as_mut().expect("application initialisée");
+        win.ui.update_status.clone_from(&shared.update_status);
         shared
             .owner
             .extend(win.browser.tabs.iter().map(|tab| (tab.id, win.key)));
@@ -550,12 +560,23 @@ impl App {
         }
     }
 
-    fn shutdown(&mut self) {
+    fn persist_state(&mut self) {
         self.save_session(true);
         if let Some(shared) = self.shared.as_ref().filter(|s| !s.smoke) {
             if let Err(e) = shared.storage.save_settings(&shared.settings) {
                 tracing::warn!("sauvegarde des réglages : {e}");
             }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        // Lors d’une mise à jour, la sauvegarde précède le lancement du script.
+        if self
+            .shared
+            .as_ref()
+            .is_some_and(|shared| shared.pending_update.is_none())
+        {
+            self.persist_state();
         }
         self.destroy_windows();
         self.shared = None;
@@ -587,10 +608,8 @@ impl App {
         let preferences_changed = std::mem::take(&mut shared.preferences_changed);
         let bookmarks_changed = std::mem::take(&mut shared.bookmarks_changed);
         let history_changed = std::mem::take(&mut shared.history_changed);
-        if !preferences_changed && !bookmarks_changed && !history_changed {
-            return;
-        }
         for win in &mut self.windows {
+            win.sync_update_status(&shared.update_status);
             let update_preferences = preferences_changed
                 && (win.browser.settings != shared.settings || win.browser.shortcuts != shared.shortcuts);
             if update_preferences {
@@ -746,9 +765,45 @@ impl App {
         }
     }
 
+    fn poll_updater(&mut self) {
+        while let Some(event) = self
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.updater.try_recv())
+        {
+            if matches!(event, UpdateEvent::ReadyToApply(_)) {
+                self.persist_state();
+            }
+            let shared = self.shared.as_mut().expect("application initialisée");
+            if matches!(event, UpdateEvent::CheckFinished { manual: false, .. }) {
+                shared.silent_update_check = false;
+                if shared.update_status == UpdateStatus::Checking {
+                    // Une demande manuelle a été reçue pendant la vérification de démarrage.
+                    shared.updater.check_async(true);
+                    continue;
+                }
+            }
+            let toast = apply_update_event(
+                event,
+                &mut shared.update_status,
+                &mut shared.pending_update,
+                &mut shared.quit,
+                spawn_apply_and_relaunch,
+            );
+            if let (Some(message), Some(win)) = (toast, self.windows.last_mut()) {
+                WindowContext::new(win, shared).show_toast(message);
+                win.window.request_redraw();
+            }
+            if shared.quit {
+                break;
+            }
+        }
+    }
+
     fn tick(&mut self, el: &ActiveEventLoop) {
         self.poll_page_tools();
         self.route_engine_events(el);
+        self.poll_updater();
         self.sync_windows();
         self.poll_omnibox();
         self.poll_url_drag();
@@ -814,7 +869,9 @@ impl App {
                 imagine_engine_webview::purge_memory_caches();
             }
         }
-        let mut delay = if shared.native_url_drag.is_some() {
+        let mut delay = if shared.native_url_drag.is_some()
+            || matches!(shared.update_status, UpdateStatus::Checking | UpdateStatus::Downloading { .. })
+        {
             TICK_ACTIVE
         } else {
             TICK_IDLE
@@ -1386,6 +1443,51 @@ impl Drop for App {
     }
 }
 
+fn apply_update_event(
+    event: UpdateEvent,
+    status: &mut UpdateStatus,
+    pending_update: &mut Option<StagedUpdate>,
+    quit: &mut bool,
+    spawn_update: impl FnOnce(&StagedUpdate) -> Result<(), String>,
+) -> Option<String> {
+    let (next_status, toast) = match event {
+        UpdateEvent::CheckFinished { manual, result: Ok(Some(update)) } => {
+            let toast = manual.then(|| format!("Mise à jour v{} disponible", update.version));
+            (UpdateStatus::Available(update), toast)
+        }
+        UpdateEvent::CheckFinished { manual: true, result: Ok(None) } => {
+            (UpdateStatus::UpToDate, Some("Imagine est à jour.".into()))
+        }
+        UpdateEvent::CheckFinished { manual: false, result: Ok(None) } => return None,
+        UpdateEvent::CheckFinished { manual: false, result: Err(e) } => {
+            tracing::debug!("vérification mise à jour ignorée : {e}");
+            return None;
+        }
+        UpdateEvent::CheckFinished { manual: true, result: Err(e) } | UpdateEvent::InstallFailed(e) => {
+            (UpdateStatus::Error(e.clone()), Some(e))
+        }
+        UpdateEvent::DownloadProgress { version, progress_pct } => {
+            (UpdateStatus::Downloading { version, progress_pct }, None)
+        }
+        UpdateEvent::ReadyToApply(staged) => match spawn_update(&staged) {
+            Ok(()) => {
+                *status = UpdateStatus::Installing {
+                    version: staged.version.clone(),
+                };
+                *pending_update = Some(staged);
+                *quit = true;
+                return None;
+            }
+            Err(error) => {
+                clean_staging(&staged.staging_dir);
+                (UpdateStatus::Error(error.clone()), Some(error))
+            }
+        },
+    };
+    *status = next_status;
+    toast
+}
+
 fn mascot_needed(onboarding: bool, browser: &BrowserState) -> bool {
     onboarding || browser.active_tab_meta().is_some_and(|tab| {
         // Les pages natives sans écran dédié utilisent aussi le rendu du Nouvel onglet.
@@ -1525,6 +1627,16 @@ fn startup_settings(storage: &Storage, args: &Args) -> (AppSettings, bool) {
     (settings, onboarding)
 }
 
+fn startup_session(storage: &Storage, settings: &AppSettings, args: &Args) -> Option<SavedWindows> {
+    if !args.smoke_test
+        && (settings.startup_behavior == StartupBehavior::RestoreSession || args.restore_session)
+    {
+        storage.load_windows_session()
+    } else {
+        None
+    }
+}
+
 fn try_open_startup_onboarding(open: impl FnOnce() -> Result<(), String>) -> bool {
     if let Err(e) = open() {
         tracing::warn!("chargement de l’assistant : {e}");
@@ -1537,7 +1649,144 @@ fn try_open_startup_onboarding(open: impl FnOnce() -> Result<(), String>) -> boo
 mod tests {
     use super::*;
     use crate::app::onboarding::save_onboarding_completion;
-    use imagine_core::ThemeMode;
+    use imagine_core::{AvailableUpdate, ThemeMode};
+
+    #[test]
+    fn update_checks_only_report_absence_and_errors_when_manual() {
+        let update = AvailableUpdate {
+            version: "2.0.0".into(),
+            tag: "v2.0.0".into(),
+            release_url: String::new(),
+            asset_name: String::new(),
+            download_url: String::new(),
+            checksum_url: String::new(),
+            asset_size: None,
+        };
+        for manual in [false, true] {
+            let initial_status = if manual { UpdateStatus::Checking } else { UpdateStatus::Idle };
+            for (result, expected_status, expected_toast) in [
+                (
+                    Ok(Some(update.clone())),
+                    UpdateStatus::Available(update.clone()),
+                    manual.then_some("Mise à jour v2.0.0 disponible"),
+                ),
+                (
+                    Ok(None),
+                    if manual { UpdateStatus::UpToDate } else { UpdateStatus::Idle },
+                    manual.then_some("Imagine est à jour."),
+                ),
+                (
+                    Err("Hors ligne".into()),
+                    if manual { UpdateStatus::Error("Hors ligne".into()) } else { UpdateStatus::Idle },
+                    manual.then_some("Hors ligne"),
+                ),
+            ] {
+                let mut status = initial_status.clone();
+                let mut pending = None;
+                let mut quit = false;
+                let toast = apply_update_event(
+                    UpdateEvent::CheckFinished { manual, result },
+                    &mut status,
+                    &mut pending,
+                    &mut quit,
+                    |_| unreachable!(),
+                );
+                assert_eq!(status, expected_status);
+                assert_eq!(toast.as_deref(), expected_toast);
+                assert!(pending.is_none() && !quit);
+            }
+        }
+    }
+
+    #[test]
+    fn verified_update_requests_shutdown_after_spawning_the_helper() {
+        let version = "2.0.0".to_string();
+        let mut status = UpdateStatus::Downloading { version: version.clone(), progress_pct: Some(0) };
+        let mut pending = None;
+        let mut quit = false;
+        for progress_pct in [None, Some(42), Some(100)] {
+            let toast = apply_update_event(
+                UpdateEvent::DownloadProgress { version: version.clone(), progress_pct },
+                &mut status,
+                &mut pending,
+                &mut quit,
+                |_| unreachable!(),
+            );
+            assert_eq!(status, UpdateStatus::Downloading { version: version.clone(), progress_pct });
+            assert!(toast.is_none() && pending.is_none() && !quit);
+        }
+
+        let staging_dir = std::path::PathBuf::from("staging");
+        let payload_path = staging_dir.join("Imagine.dmg");
+        let toast = apply_update_event(
+            UpdateEvent::ReadyToApply(StagedUpdate {
+                version: version.clone(),
+                staging_dir: staging_dir.clone(),
+                payload_path: payload_path.clone(),
+            }),
+            &mut status,
+            &mut pending,
+            &mut quit,
+            |staged| {
+                assert_eq!(staged.version, version);
+                assert_eq!(staged.staging_dir, staging_dir);
+                assert_eq!(staged.payload_path, payload_path);
+                Ok(())
+            },
+        );
+        assert_eq!(status, UpdateStatus::Installing { version: version.clone() });
+        assert!(toast.is_none() && quit);
+        assert!(pending.is_some());
+    }
+
+    #[test]
+    fn failed_installation_reports_the_error_and_keeps_windows_open() {
+        let mut status = UpdateStatus::Downloading { version: "2.0.0".into(), progress_pct: Some(98) };
+        let mut pending = None;
+        let mut quit = false;
+        let error = "Empreinte SHA-256 incorrecte";
+        let toast = apply_update_event(
+            UpdateEvent::InstallFailed(error.into()),
+            &mut status,
+            &mut pending,
+            &mut quit,
+            |_| unreachable!(),
+        );
+        assert_eq!(status, UpdateStatus::Error(error.into()));
+        assert_eq!(toast.as_deref(), Some(error));
+        assert!(pending.is_none() && !quit);
+    }
+
+    #[test]
+    fn failed_helper_spawn_cleans_staging_and_keeps_windows_open() {
+        let staging_dir =
+            std::env::temp_dir().join(format!("imagine-apply-test-{}", std::process::id()));
+        std::fs::create_dir(&staging_dir).unwrap();
+        let staged = StagedUpdate {
+            version: "2.0.0".into(),
+            payload_path: staging_dir.join("Imagine.dmg"),
+            staging_dir: staging_dir.clone(),
+        };
+        std::fs::write(&staged.payload_path, "payload").unwrap();
+        let mut status = UpdateStatus::Downloading {
+            version: staged.version.clone(),
+            progress_pct: Some(100),
+        };
+        let mut pending = None;
+        let mut quit = false;
+        let error = "Démarrage du programme de mise à jour impossible";
+        let toast = apply_update_event(
+            UpdateEvent::ReadyToApply(staged),
+            &mut status,
+            &mut pending,
+            &mut quit,
+            |_| Err(error.into()),
+        );
+        assert_eq!(status, UpdateStatus::Error(error.into()));
+        assert_eq!(toast.as_deref(), Some(error));
+        assert!(pending.is_none() && !quit);
+        assert!(!staging_dir.exists());
+    }
 
     #[test]
     fn mascot_texture_is_needed_only_for_onboarding_or_the_active_new_tab() {
@@ -1599,6 +1848,39 @@ mod tests {
     fn startup_continues_without_onboarding_if_it_cannot_open() {
         assert!(!try_open_startup_onboarding(|| Err("image indisponible".into())));
         assert!(try_open_startup_onboarding(|| Ok(())));
+    }
+
+    #[test]
+    fn update_relaunch_restores_open_tabs_with_new_tab_startup() {
+        let dir = std::env::temp_dir().join(format!("imagine-restore-test-{}", std::process::id()));
+        let storage = Storage::open_at(&dir).unwrap();
+        let settings = AppSettings {
+            startup_behavior: StartupBehavior::NewTab,
+            ..AppSettings::default()
+        };
+        let mut browser = BrowserState::new_with_defaults(0);
+        browser.open_url_in_new_tab("https://example.org/", 1);
+        let session = persistent_windows([(false, &browser)].into_iter(), &[]);
+        storage.save_windows_session(&session).unwrap();
+
+        assert_eq!(startup_session(&storage, &settings, &Args::default()), None);
+        let args = crate::parse_args(["--restore-session".to_owned()]);
+        let saved = startup_session(&storage, &settings, &args).unwrap();
+        let restored = restore_browser_with_id_base(
+            saved.windows.into_iter().next(),
+            settings,
+            Vec::new(),
+            tab_id_base(1),
+            2,
+        );
+        assert_eq!(restored.tabs.len(), 2);
+        assert_eq!(
+            restored.active_tab_meta().unwrap().url,
+            "https://example.org/"
+        );
+
+        drop(storage);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

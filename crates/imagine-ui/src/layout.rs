@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use imagine_core::{
     extract_monogram, Bookmark, BookmarkFolder, BrowserState, DownloadItem, EngineKind, InternalPage,
-    LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta, BOOKMARKS_BAR_FOLDER_ID,
+    LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::{Rect, ReaderDocument};
@@ -28,6 +28,9 @@ const PROGRESS_H: f32 = 2.5;
 const DOTS_W: f32 = 30.0;
 const READER_W: f32 = 72.0;
 const ZOOM_W: f32 = 54.0;
+const UPDATE_W: f32 = 116.0;
+const UPDATE_H: f32 = 28.0;
+const UPDATE_GAP: f32 = 8.0;
 
 /// Données de pages et d'état de la page active fournies par l'application.
 #[derive(Debug, Default, Clone, Copy)]
@@ -126,11 +129,11 @@ impl FrameOutput {
 
 /// Rectangle de la barre d'adresse en mode Horizontal (centrée entre boutons gauche et contrôles droite).
 pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
-    address_bar_rect_ex(width, show_reader, false, false, false)
+    address_bar_rect_ex(width, show_reader, false, false, false, 0.0)
 }
 
-fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool, show_home: bool, show_downloads: bool) -> Rect {
-    let right = toolbar_menu_rect(width).x
+fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool, show_home: bool, show_downloads: bool, update_space: f32) -> Rect {
+    let right = toolbar_menu_rect(width).x - update_space
         - if show_downloads { 32.0 } else { 0.0 }
         - if show_zoom && width >= 560.0 { ZOOM_W + 8.0 } else { 0.0 }
         - if show_reader && width >= 560.0 { READER_W + 8.0 } else { 0.0 };
@@ -1026,6 +1029,25 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     }
 }
 
+fn draw_update_pill(p: &mut Painter, rc: Rect, status: &UpdateStatus) {
+    let label = match status {
+        UpdateStatus::Available(_) => "↑ Mettre à jour".into(),
+        UpdateStatus::Downloading { progress_pct: Some(pct), .. } => format!("MàJ {pct} %"),
+        UpdateStatus::Downloading { progress_pct: None, .. } => "MàJ…".into(),
+        UpdateStatus::Installing { .. } => "Installation…".into(),
+        _ => return,
+    };
+    let pal = p.pal;
+    let action = UiAction::InstallUpdate;
+    let clickable = matches!(status, UpdateStatus::Available(_));
+    let fill = if clickable && p.is_hovered(&action) { pal.accent_bright } else { pal.accent };
+    p.quad(rc, fill, rc.height / 2.0);
+    p.centered(rc, &label, 12.0, pal.on_accent, FontWeight::SemiBold);
+    if clickable {
+        p.hit(rc, action);
+    }
+}
+
 fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let pal = p.pal;
     p.quad(r(0.0, TAB_BAR_H, w, TOOLBAR_H), pal.toolbar_bg, 0.0);
@@ -1043,13 +1065,21 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     if show_home {
         p.icon_button(r(108.0, TAB_BAR_H + 8.0, 28.0, 28.0), "⌂", pal.text_secondary, UiAction::GoHome);
     }
-    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some(), show_home, show_downloads);
+    let update = &input.ui.update_status;
+    let show_update = update.has_actionable_update() && w >= 500.0;
+    let update_space = if show_update { UPDATE_W + UPDATE_GAP } else { 0.0 };
+    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some(), show_home, show_downloads, update_space);
     draw_address_bar(p, input, bar);
 
     // Contrôles ancrés au bord droit.
     let dots = toolbar_menu_rect(w);
     p.icon_button(dots, "⋯", pal.text_secondary, UiAction::ToggleMenu);
-    let mut left_edge = dots.x;
+    let mut left_edge = dots.x - update_space;
+    if show_update {
+        draw_update_pill(p, r(left_edge, dots.y, UPDATE_W, UPDATE_H), update);
+    } else if update.has_actionable_update() {
+        p.quad(r(dots.x + dots.width - 7.0, dots.y, 7.0, 7.0), pal.accent, 3.5);
+    }
     if show_downloads {
         let rc = r(left_edge - 32.0, dots.y, 28.0, dots.height);
         p.icon_button(rc, "↓", pal.text_secondary, UiAction::OpenInternalPage(InternalPage::Downloads));
@@ -1112,15 +1142,18 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
         p.hit(rc, UiAction::OpenUrl(s.url.clone()));
     }
     let bottom = h - 44.0;
+    let update = &input.ui.update_status;
+    let show_update = update.has_actionable_update();
+    let tab_bottom = bottom - if show_update { UPDATE_H + 2.0 * UPDATE_GAP } else { 0.0 };
     let folder_top = 90.0 + tile + 12.0;
     // Sur une hauteur réduite, réserve une ligne d'onglet et une ligne « Nouvel onglet ».
-    let folder_bottom = (bottom - 120.0).max(folder_top + 52.0).min(bottom - 84.0);
+    let folder_bottom = (tab_bottom - 120.0).max(folder_top + 52.0).min(tab_bottom - 84.0);
     let sep_y = draw_sidebar_folders(p, input, folder_top, folder_bottom);
     p.separator_h(12.0, sep_y, SIDEBAR_W - 24.0);
 
     // Liste d'onglets.
     let mut y = sep_y + 10.0;
-    let tab_bar = r(10.0, y, SIDEBAR_W - 20.0, bottom - y);
+    let tab_bar = r(10.0, y, SIDEBAR_W - 20.0, tab_bottom - y);
     let visible = visible_tabs(input.browser, ((tab_bar.height - 36.0) / 38.0) as usize);
     for tab in &input.browser.tabs[visible.clone()] {
         let rc = r(tab_bar.x, y, tab_bar.width, 34.0);
@@ -1137,6 +1170,9 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
     draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, tab_bar, tab_rects, true);
 
     // Barre inférieure.
+    if show_update {
+        draw_update_pill(p, r(12.0, tab_bottom + UPDATE_GAP, UPDATE_W, UPDATE_H), update);
+    }
     p.separator_h(0.0, bottom, SIDEBAR_W);
     let dots = sidebar_menu_rect(h);
     let by = dots.y;

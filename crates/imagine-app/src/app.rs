@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use imagine_core::{
     AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
-    InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId,
+    InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
@@ -26,6 +26,7 @@ use winit::window::{CursorIcon, ResizeDirection, Window};
 use crate::ctxmenu;
 use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
 use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
+use crate::updater::{StagedUpdate, UpdateWorker};
 
 #[path = "application.rs"]
 mod application;
@@ -245,6 +246,10 @@ struct Shared {
     bookmark_folders: Vec<BookmarkFolder>,
     omnibox: OmniboxWorker,
     memory: MemorySnapshot,
+    updater: UpdateWorker,
+    update_status: UpdateStatus,
+    silent_update_check: bool,
+    pending_update: Option<StagedUpdate>,
     quit: bool,
     smoke: bool,
     next_window_key: u32,
@@ -1786,6 +1791,29 @@ impl<'a> WindowContext<'a> {
                 self.win.close_popups();
                 self.command = Some(WindowCommand::Open { urls: Vec::new(), private: action == UiAction::NewPrivateWindow });
             }
+            UiAction::CheckForUpdates => {
+                self.win.close_popups();
+                if !self.shared.update_status.has_actionable_update()
+                    && self.shared.update_status != UpdateStatus::Checking
+                {
+                    self.shared.update_status = UpdateStatus::Checking;
+                    self.win.sync_update_status(&self.shared.update_status);
+                    if !self.shared.silent_update_check {
+                        self.shared.updater.check_async(true);
+                    }
+                }
+            }
+            UiAction::InstallUpdate => {
+                self.win.close_popups();
+                if let UpdateStatus::Available(update) = self.shared.update_status.clone() {
+                    self.shared.update_status = UpdateStatus::Downloading {
+                        version: update.version.clone(),
+                        progress_pct: Some(0),
+                    };
+                    self.win.sync_update_status(&self.shared.update_status);
+                    self.shared.updater.download_and_stage_async(update);
+                }
+            }
             UiAction::OpenUrlInNewWindow(url) => {
                 self.command = Some(WindowCommand::Open { urls: vec![url], private: self.win.is_private });
             }
@@ -2825,6 +2853,15 @@ impl WinState {
         self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
             || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
             || self.ui.password_picker_open
+    }
+
+    fn sync_update_status(&mut self, status: &UpdateStatus) {
+        if self.ui.update_status != *status {
+            self.ui.update_status.clone_from(status);
+            self.last_frame = None;
+            self.dirty = true;
+            self.window.request_redraw();
+        }
     }
 
     fn close_popups(&mut self) {

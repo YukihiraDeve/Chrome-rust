@@ -7,7 +7,7 @@ use imagine_search::{Suggestion, SuggestionKind};
 use crate::draw::contains;
 use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, TAB_BAR_H, TOOLBAR_H};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction, UiState};
-use imagine_core::{SearchEngineId, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
+use imagine_core::{AvailableUpdate, SearchEngineId, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
 use crate::theme::ThemePalette;
 
 fn mem() -> MemorySnapshot {
@@ -229,6 +229,87 @@ fn toolbar_space_thresholds_keep_the_essential_controls_available() {
         ] {
             assert_eq!(has(&f, &action), shown, "{width}px, {action:?}");
         }
+    }
+}
+
+fn available_update() -> UpdateStatus {
+    UpdateStatus::Available(AvailableUpdate {
+        version: "2.0.0".into(),
+        tag: "v2.0.0".into(),
+        release_url: String::new(),
+        asset_name: String::new(),
+        download_url: String::new(),
+        checksum_url: String::new(),
+        asset_size: None,
+    })
+}
+
+#[test]
+fn update_pill_keeps_the_toolbar_controls_apart() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://example.com", 1);
+    b.set_active_zoom(1.25);
+    b.settings.show_home_button = true;
+    b.settings.show_downloads_button = true;
+    let idle = UiState::default();
+    let ui = UiState { update_status: available_update(), ..UiState::default() };
+    let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+    for width in [240.0, 499.0, 500.0, 560.0, 1280.0] {
+        let frame = |ui| build_frame(&RenderInput { width, ..test_input(&b, ui) });
+        let base = frame(&idle);
+        let updated = frame(&ui);
+        assert!(!has(&base, &UiAction::InstallUpdate));
+        let dots = find(&updated, &UiAction::ToggleMenu);
+        let address = find(&updated, &UiAction::OpenOmnibox);
+        assert_eq!(dots, find(&base, &UiAction::ToggleMenu));
+        if width < 500.0 {
+            assert!(!has(&updated, &UiAction::InstallUpdate));
+            assert_eq!(address, find(&base, &UiAction::OpenOmnibox));
+            assert!(updated.main_list.quads.iter().any(|q| q.x == dots.x + dots.width - 7.0
+                && q.y == dots.y && q.width == 7.0 && q.height == 7.0 && q.fill == pal.accent));
+            continue;
+        }
+        let pill = find(&updated, &UiAction::InstallUpdate);
+        let (x, y) = center(&pill);
+        assert_eq!(updated.hit_test_main(x, y), Some(UiAction::InstallUpdate));
+        assert!(address.width > 0.0 && address.x + address.width <= pill.x);
+        assert!(pill.x + pill.width <= dots.x);
+        for action in [
+            UiAction::OpenInternalPage(InternalPage::Downloads),
+            UiAction::ResetZoom,
+            UiAction::ToggleReaderMode,
+        ] {
+            if has(&updated, &action) {
+                let control = find(&updated, &action);
+                assert!(address.x + address.width <= control.x && control.x + control.width <= pill.x);
+            }
+        }
+    }
+}
+
+#[test]
+fn update_pill_reserves_space_below_sidebar_tabs() {
+    let mut b = browser(LayoutMode::Vertical);
+    for i in 0..15 {
+        b.open_url_in_new_tab("https://example.com", i);
+    }
+    let folders = [folder(3, "Travail", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData { bookmark_folders: &folders, ..PageData::default() };
+    let idle = UiState::default();
+    let ui = UiState { update_status: available_update(), ..UiState::default() };
+    for height in [360.0, 480.0, 800.0] {
+        let frame = |ui| build_frame(&RenderInput { height, data, ..test_input(&b, ui) });
+        let base = frame(&idle);
+        let updated = frame(&ui);
+        assert!(!has(&base, &UiAction::InstallUpdate));
+        let pill = find(&updated, &UiAction::InstallUpdate);
+        let (x, y) = center(&pill);
+        assert_eq!(updated.hit_test_main(x, y), Some(UiAction::InstallUpdate));
+        assert!(updated.tab_bar_rect.y + updated.tab_bar_rect.height <= pill.y);
+        assert!(!updated.tab_rects.is_empty());
+        assert!(updated.tab_rects.iter().all(|(_, tab)| !overlaps(*tab, pill)));
+        assert!(!overlaps(find(&updated, &UiAction::NewTab), pill));
+        assert!(pill.y + pill.height <= find(&updated, &UiAction::ToggleMenu).y);
     }
 }
 
@@ -523,7 +604,7 @@ fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
             UiAction::ToggleDownloadsButton, UiAction::OpenInternalPage(InternalPage::Downloads),
         ]),
         (Languages, "Langues", vec![]),
-        (About, "À propos d'Imagine", vec![UiAction::OpenInternalPage(InternalPage::Memory)]),
+        (About, "À propos d'Imagine", vec![UiAction::OpenInternalPage(InternalPage::Memory), UiAction::CheckForUpdates]),
     ]
 }
 
@@ -559,6 +640,61 @@ fn settings_sections_expose_their_controls() {
                     && q.border_color == pal.accent && q.border_width == 2.0));
             }
             assert!(f.main_list.texts.iter().any(|t| t.text == "✓" && t.color == pal.accent));
+        }
+    }
+}
+
+#[test]
+fn about_shows_update_status_and_wraps_the_controls() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Settings.url(), 1);
+    for (status, message, label, action) in [
+        (UpdateStatus::Idle, "Aucune mise à jour signalée.", "Rechercher une mise à jour", Some(UiAction::CheckForUpdates)),
+        (UpdateStatus::UpToDate, "Imagine est à jour.", "Rechercher une mise à jour", Some(UiAction::CheckForUpdates)),
+        (UpdateStatus::Checking, "Recherche de mise à jour…", "Recherche…", None),
+        (available_update(), "Mise à jour v2.0.0 disponible", "Mettre à jour", Some(UiAction::InstallUpdate)),
+        (
+            UpdateStatus::Downloading { version: "2.0.0".into(), progress_pct: Some(42) },
+            "Téléchargement de v2.0.0… 42 %",
+            "Téléchargement…",
+            None,
+        ),
+        (
+            UpdateStatus::Installing { version: "2.0.0".into() },
+            "Installation de v2.0.0 et redémarrage…",
+            "Installation…",
+            None,
+        ),
+        (
+            UpdateStatus::Error("Vérification hors ligne".into()),
+            "Vérification hors ligne",
+            "Rechercher une mise à jour",
+            Some(UiAction::CheckForUpdates),
+        ),
+    ] {
+        let ui = UiState { settings_section: SettingsSection::About, update_status: status, ..UiState::default() };
+        for width in [240.0, 1280.0] {
+            let f = build_frame(&RenderInput { width, ..test_input(&b, &ui) });
+            let memory = find(&f, &UiAction::OpenInternalPage(InternalPage::Memory));
+            assert!(f.main_list.texts.iter().any(|t| t.text == label && t.y >= memory.y));
+            if width == 1280.0 {
+                assert!(f.main_list.texts.iter().any(|t| t.text == message && t.y < memory.y));
+            }
+            if let Some(action) = &action {
+                let button = find(&f, action);
+                let (x, y) = center(&button);
+                assert_eq!(f.hit_test_main(x, y).as_ref(), Some(action));
+                assert!(!overlaps(button, memory) && button.x + button.width <= width);
+                if width == 240.0 {
+                    assert_eq!(button.x, memory.x);
+                    assert!(memory.y + memory.height <= button.y);
+                } else {
+                    assert_eq!(button.y, memory.y);
+                    assert!(memory.x + memory.width <= button.x);
+                }
+            } else {
+                assert!(!has(&f, &UiAction::InstallUpdate) && !has(&f, &UiAction::CheckForUpdates));
+            }
         }
     }
 }
@@ -1819,7 +1955,8 @@ fn hover_opens_each_main_submenu_and_exposes_its_actions() {
             UiAction::OpenDevTools, UiAction::ViewPageSource, UiAction::OpenInternalPage(InternalPage::Memory),
         ]),
         (MainSubmenu::Help, vec![
-            UiAction::OpenHelpCenter, UiAction::ReportIssue, UiAction::OpenWhatsNew, UiAction::OpenSettingsSection(SettingsSection::About),
+            UiAction::OpenHelpCenter, UiAction::ReportIssue, UiAction::OpenWhatsNew,
+            UiAction::CheckForUpdates, UiAction::OpenSettingsSection(SettingsSection::About),
         ]),
     ];
     for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
@@ -1854,6 +1991,55 @@ fn hover_opens_each_main_submenu_and_exposes_its_actions() {
             ui.set_hovered_action(Some(UiAction::NewTab));
             assert!(ui.active_submenu.is_none());
         }
+    }
+}
+
+#[test]
+fn update_menu_prioritizes_installation_and_displays_progress() {
+    let b = browser(LayoutMode::Horizontal);
+    let ui = UiState { menu_open: true, update_status: available_update(), ..UiState::default() };
+    let compact = build_frame(&RenderInput { width: 240.0, height: 180.0, ..test_input(&b, &ui) });
+    assert_overlay_click(&compact, &UiAction::InstallUpdate);
+    assert!(compact.overlay_list.unwrap().texts.iter().any(|t| t.text.starts_with("Mettre à jour")));
+
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let b = browser(layout);
+        let mut ui = UiState { menu_open: true, update_status: available_update(), ..UiState::default() };
+        let f = build_frame(&test_input(&b, &ui));
+        let install = assert_overlay_click(&f, &UiAction::InstallUpdate);
+        assert!(install.y < assert_overlay_click(&f, &UiAction::NewTab).y);
+        assert!(f.overlay_list.unwrap().texts.iter().any(|t| t.text == "Mettre à jour vers v2.0.0"));
+        ui.set_hovered_action(Some(UiAction::HoverMainSubmenu(MainSubmenu::Help)));
+        let f = build_frame(&test_input(&b, &ui));
+        assert_eq!(f.overlay_hit_boxes.iter().filter(|h| h.action == UiAction::InstallUpdate).count(), 2);
+
+        for (status, menu_text, pill_text) in [
+            (
+                UpdateStatus::Downloading { version: "2.0.0".into(), progress_pct: Some(42) },
+                "Téléchargement v2.0.0… 42 %",
+                "MàJ 42 %",
+            ),
+            (
+                UpdateStatus::Downloading { version: "2.0.0".into(), progress_pct: None },
+                "Téléchargement v2.0.0…",
+                "MàJ…",
+            ),
+            (
+                UpdateStatus::Installing { version: "2.0.0".into() },
+                "Installation de v2.0.0…",
+                "Installation…",
+            ),
+        ] {
+            ui.update_status = status;
+            let f = build_frame(&test_input(&b, &ui));
+            assert!(!has(&f, &UiAction::InstallUpdate));
+            assert!(!f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::InstallUpdate));
+            assert!(f.main_list.texts.iter().any(|t| t.text == pill_text));
+            assert!(f.overlay_list.unwrap().texts.iter().any(|t| t.text == menu_text));
+        }
+        ui.update_status = UpdateStatus::UpToDate;
+        let f = build_frame(&test_input(&b, &ui));
+        assert_overlay_click(&f, &UiAction::CheckForUpdates);
     }
 }
 

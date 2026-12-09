@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode};
+use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode, UpdateStatus};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -125,6 +125,8 @@ pub enum UiAction {
     ToggleLayout,
     SetLayout(LayoutMode),
     ToggleMenu,
+    CheckForUpdates,
+    InstallUpdate,
     CycleTheme,
     SetTheme(ThemeMode),
     OpenInternalPage(InternalPage),
@@ -326,6 +328,7 @@ pub struct UiState {
     /// Tout le texte de l'Omnibox est sélectionné (la prochaine frappe le remplace).
     pub omnibox_all_selected: bool,
     pub menu_open: bool,
+    pub update_status: UpdateStatus,
     pub password_picker_open: bool,
     pub password_picker_scroll_y: f32,
     pub active_submenu: Option<MainSubmenu>,

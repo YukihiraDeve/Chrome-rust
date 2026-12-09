@@ -20,7 +20,11 @@ image.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 crossbeam-channel.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11"
+ureq.workspace = true
+url.workspace = true
 rusqlite.workspace = true
 wry = { workspace = true, features = ["devtools"] }
 
@@ -31,9 +35,9 @@ objc2-foundation.workspace = true
 objc2-web-kit = { workspace = true, features = ["WKSnapshotConfiguration"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-url.workspace = true
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

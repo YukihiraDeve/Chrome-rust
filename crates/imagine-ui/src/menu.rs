@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use imagine_core::{
-    extract_monogram, Bookmark, BookmarksBarMode, InternalPage, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
+    extract_monogram, AvailableUpdate, Bookmark, BookmarksBarMode, InternalPage, UpdateStatus,
+    BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
@@ -40,7 +41,7 @@ enum Row<'a> {
         end: &'static str,
         action: UiAction,
     },
-    Heading(&'static str),
+    Heading(Cow<'a, str>),
     Separator,
     Zoom(f64),
 }
@@ -68,6 +69,10 @@ fn item<'a>(
         end,
         action,
     }
+}
+
+fn install_update_item(update: &AvailableUpdate) -> Row<'static> {
+    item("↑", format!("Mettre à jour vers v{}", update.version), "", UiAction::InstallUpdate)
 }
 
 fn folder_item<'a>(name: &'a str, end: &'static str, action: UiAction) -> Row<'a> {
@@ -149,11 +154,26 @@ fn positioned_rows<'rows, 'data>(
     panel: Rect,
     rows: &'rows [Row<'data>],
 ) -> impl Iterator<Item = (Rect, &'rows Row<'data>)> {
-    let scale = panel.height / rows_height(rows);
+    let natural_height = rows_height(rows);
+    let scale = panel.height / natural_height;
+    let first_height = rows.first().map_or(0.0, Row::height);
+    // Dans un menu très bas, garde la ligne de mise à jour lisible.
+    let first_min = match rows.first() {
+        Some(Row::Item { action: UiAction::InstallUpdate, .. } | Row::Heading(_)) => {
+            first_height.min(panel.height / 4.0)
+        }
+        _ => 0.0,
+    };
+    let (first, scale) = if first_min > first_height * scale {
+        (first_min, (panel.height - first_min) / (natural_height - first_height))
+    } else {
+        (first_height * scale, scale)
+    };
     let inset = PAD.min(panel.width / 8.0);
     let mut y = panel.y + PAD * scale;
-    rows.iter().map(move |row| {
-        let rc = r(panel.x + inset, y, panel.width - 2.0 * inset, row.height() * scale);
+    rows.iter().enumerate().map(move |(i, row)| {
+        let height = if i == 0 { first } else { row.height() * scale };
+        let rc = r(panel.x + inset, y, panel.width - 2.0 * inset, height);
         y += rc.height;
         (rc, row)
     })
@@ -230,7 +250,8 @@ fn draw_item(
         );
     }
     p.hit(row, action.clone());
-    let font = 13.0_f32.min(row.height - 3.0);
+    let font_size = if action == &UiAction::InstallUpdate && row.width < 160.0 { 12.0_f32 } else { 13.0 };
+    let font = font_size.min(row.height - 3.0);
     if font < 8.0 || row.width < 18.0 {
         return;
     }
@@ -363,7 +384,23 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
         .browser
         .active_tab_meta()
         .map_or(1.0, |tab| tab.zoom_factor);
-    vec![
+    let update = match &input.ui.update_status {
+        UpdateStatus::Available(update) => Some(install_update_item(update)),
+        UpdateStatus::Downloading { version, progress_pct } => {
+            let mut label = format!("Téléchargement v{version}…");
+            if let Some(pct) = progress_pct {
+                label.push_str(&format!(" {pct} %"));
+            }
+            Some(Row::Heading(label.into()))
+        }
+        UpdateStatus::Installing { version } => Some(Row::Heading(format!("Installation de v{version}…").into())),
+        _ => None,
+    };
+    let mut rows = Vec::new();
+    if let Some(row) = update {
+        rows.extend([row, Row::Separator]);
+    }
+    rows.extend([
         item("+", "Nouvel onglet", keys("⌘T", "Ctrl+T"), UiAction::NewTab),
         item(
             "□",
@@ -414,7 +451,8 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
             keys("⌘Q", ""),
             UiAction::QuitApp,
         ),
-    ]
+    ]);
+    rows
 }
 
 fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a>> {
@@ -479,7 +517,7 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
                     UiAction::OpenInternalPage(InternalPage::History),
                 ),
                 Row::Separator,
-                Row::Heading("Onglets récemment fermés"),
+                Row::Heading("Onglets récemment fermés".into()),
             ];
             let recent = input.browser.closed_tabs.iter().enumerate().rev().take(5);
             for (position, (index, (url, title))) in recent.enumerate() {
@@ -562,6 +600,10 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
                 UiAction::ReportIssue,
             ),
             item("☆", "Nouveautés d’Imagine", "", UiAction::OpenWhatsNew),
+            match &input.ui.update_status {
+                UpdateStatus::Available(update) => install_update_item(update),
+                _ => item("↑", "Rechercher une mise à jour", "", UiAction::CheckForUpdates),
+            },
             item(
                 "ⓘ",
                 "À propos d’Imagine",
@@ -742,7 +784,7 @@ fn folder_rows<'a>(input: &RenderInput<'a>, folder_id: i64, is_root: bool) -> Ve
             UiAction::OpenFolderInNewWindow(folder_id),
         ));
     } else if rows.is_empty() {
-        rows.push(Row::Heading("Dossier vide"));
+        rows.push(Row::Heading("Dossier vide".into()));
     }
     rows
 }

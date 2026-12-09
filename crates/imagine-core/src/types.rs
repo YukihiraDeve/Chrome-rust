@@ -1,5 +1,42 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub version: String,
+    pub tag: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub download_url: String,
+    pub checksum_url: String,
+    pub asset_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(AvailableUpdate),
+    Downloading {
+        version: String,
+        progress_pct: Option<u8>,
+    },
+    Installing {
+        version: String,
+    },
+    Error(String),
+}
+
+impl UpdateStatus {
+    pub fn has_actionable_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available(_) | Self::Downloading { .. } | Self::Installing { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 

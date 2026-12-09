@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use imagine_core::{InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, ThemeMode};
+use imagine_core::{InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, ThemeMode, UpdateStatus};
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, Quad, TextAlign};
 
@@ -584,7 +584,7 @@ fn draw_section(
                 terms,
                 name,
                 "Imagine",
-                "Version Navigateur Rust Moniteur Mémoire",
+                "Version Navigateur Rust Moniteur Mémoire Rechercher une mise à jour",
             ),
         };
         if !visible {
@@ -599,7 +599,7 @@ fn draw_section(
             Group::Themes => draw_previews(p, input, col, y, true),
             Group::Layouts => draw_previews(p, input, col, y, false),
             Group::Engines => draw_engines(p, input, col, y, name, terms),
-            Group::About => draw_about(p, col, y),
+            Group::About => draw_about(p, col, y, &input.ui.update_status),
         }
         *y += GROUP_GAP;
     }
@@ -1033,11 +1033,59 @@ fn draw_engines(
     }
 }
 
-fn draw_about(p: &mut Painter, col: Rect, y: &mut f32) {
+fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
     let pal = p.pal;
-    let card = inset_x(r(col.x, *y, col.width, 110.0), 16.0);
+    let card = inset_x(r(col.x, *y, col.width, 0.0), 16.0);
+    let check = ("Rechercher une mise à jour", Some(UiAction::CheckForUpdates));
+    let (status, (label, action)) = match update {
+        UpdateStatus::Idle => ("Aucune mise à jour signalée.".into(), check),
+        UpdateStatus::UpToDate => ("Imagine est à jour.".into(), check),
+        UpdateStatus::Checking => ("Recherche de mise à jour…".into(), ("Recherche…", None)),
+        UpdateStatus::Available(update) => (
+            format!("Mise à jour v{} disponible", update.version).into(),
+            ("Mettre à jour", Some(UiAction::InstallUpdate)),
+        ),
+        UpdateStatus::Downloading { version, progress_pct } => {
+            let mut status = format!("Téléchargement de v{version}…");
+            if let Some(pct) = progress_pct {
+                status.push_str(&format!(" {pct} %"));
+            }
+            (status.into(), ("Téléchargement…", None))
+        }
+        UpdateStatus::Installing { version } => (
+            format!("Installation de v{version} et redémarrage…").into(),
+            ("Installation…", None),
+        ),
+        UpdateStatus::Error(error) => (Cow::Borrowed(error.as_str()), check),
+    };
+    let mut lines = vec![String::new()];
+    for word in status.split_whitespace() {
+        let line = lines.last_mut().expect("ligne de statut");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if approx_text_width(line, 12.0) + approx_text_width(word, 12.0) + 7.0 <= card.width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_owned());
+        }
+    }
+
+    let status_y = card.y + 62.0;
+    let buttons_y = status_y + 20.0 * lines.len() as f32 + 8.0;
+    let memory_w = 151.0_f32.min(card.width);
+    let update_w = (approx_text_width(label, 12.0) + 20.0).min(card.width);
+    let same_row = memory_w + 8.0 + update_w <= card.width;
+    let memory_button = r(card.x, buttons_y, memory_w, 32.0);
+    let update_button = if same_row {
+        r(card.x + memory_w + 8.0, buttons_y, update_w, 32.0)
+    } else {
+        r(card.x, buttons_y + 40.0, update_w, 32.0)
+    };
+    let card_h = update_button.y + update_button.height + 12.0 - card.y;
+
     p.bordered(
-        r(col.x, *y, col.width, 110.0),
+        r(col.x, *y, col.width, card_h),
         pal.content_bg,
         11.0,
         pal.border,
@@ -1068,12 +1116,33 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32) {
         12.0,
         pal.text_secondary,
     );
-    let button = r(card.x, card.y + 68.0, 151.0_f32.min(card.width), 32.0);
+    for (i, line) in lines.iter().enumerate() {
+        p.label(
+            r(card.x, status_y + 20.0 * i as f32, card.width, 20.0),
+            &fit_label(line, card.width, 12.0),
+            12.0,
+            pal.text_secondary,
+        );
+    }
     small_button(
         p,
-        button,
-        "Moniteur Mémoire",
+        memory_button,
+        &fit_label("Moniteur Mémoire", memory_w, 12.0),
         UiAction::OpenInternalPage(InternalPage::Memory),
     );
-    *y += 110.0;
+    let label = fit_label(label, update_w, 12.0);
+    match action {
+        Some(UiAction::InstallUpdate) => {
+            let fill = if p.is_hovered(&UiAction::InstallUpdate) { pal.accent_bright } else { pal.accent };
+            p.quad(update_button, fill, 8.0);
+            p.centered(update_button, &label, 12.0, pal.on_accent, FontWeight::SemiBold);
+            p.hit(update_button, UiAction::InstallUpdate);
+        }
+        Some(action) => small_button(p, update_button, &label, action),
+        None => {
+            p.bordered(update_button, pal.surface_alt, 8.0, pal.border);
+            p.centered(update_button, &label, 12.0, pal.text_muted, FontWeight::Medium);
+        }
+    }
+    *y += card_h;
 }
