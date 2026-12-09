@@ -1060,7 +1060,11 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32) {
     );
     p.label(
         r(text.x, text.y + 22.0, text.width, 21.0),
-        "Version 0.1.0 — Navigateur natif Rust (GPU + WebView + Mode Lecture)",
+        concat!(
+            "Version ",
+            env!("CARGO_PKG_VERSION"),
+            " — Navigateur natif Rust (GPU + WebView + Mode Lecture)"
+        ),
         12.0,
         pal.text_secondary,
     );
