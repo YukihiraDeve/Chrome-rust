@@ -84,6 +84,27 @@ pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)]) ->
     v
 }
 
+pub fn bookmark_item_menu(id: i64, url: &str) -> Vec<ContextMenuItem> {
+    vec![
+        item("Ouvrir dans un nouvel onglet", None, UiAction::OpenUrlInNewTab(url.into())),
+        item("Ouvrir dans une nouvelle fenêtre", None, UiAction::OpenUrlInNewWindow(url.into())),
+        item("Modifier le favori…", None, UiAction::OpenEditBookmarkPopover(id)),
+        item("Copier l'adresse", None, UiAction::CopyText(url.into())),
+        sep(item("Supprimer le favori", None, UiAction::DeleteBookmark(id))),
+    ]
+}
+
+pub fn bookmark_folder_menu(id: i64, can_delete: bool) -> Vec<ContextMenuItem> {
+    let mut items = vec![
+        item("Ouvrir les favoris", None, UiAction::OpenFolderInTabs(id)),
+        item("Ouvrir dans une nouvelle fenêtre", None, UiAction::OpenFolderInNewWindow(id)),
+    ];
+    if can_delete {
+        items.push(sep(item("Supprimer le dossier", None, UiAction::DeleteBookmarkFolder(id))));
+    }
+    items
+}
+
 /// Actions communes aux favoris sélectionnés dans le gestionnaire.
 pub fn bookmarks_selection_menu(count: usize) -> Vec<ContextMenuItem> {
     if count == 0 {
@@ -290,6 +311,25 @@ mod tests {
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
+    }
+
+    #[test]
+    fn individual_bookmark_and_folder_menus_expose_editing_and_deletion() {
+        let url = "https://example.org";
+        let items = bookmark_item_menu(14, url);
+        let actions: Vec<_> = items.iter().map(|item| item.action.clone()).collect();
+        assert_eq!(actions, [
+            UiAction::OpenUrlInNewTab(url.into()),
+            UiAction::OpenUrlInNewWindow(url.into()),
+            UiAction::OpenEditBookmarkPopover(14),
+            UiAction::CopyText(url.into()),
+            UiAction::DeleteBookmark(14),
+        ]);
+        assert!(items[4].separator_before);
+        assert_eq!(bookmark_folder_menu(3, false).len(), 2);
+        let folder = bookmark_folder_menu(3, true);
+        assert_eq!(folder[2].action, UiAction::DeleteBookmarkFolder(3));
+        assert!(folder[2].separator_before);
     }
 
     #[test]

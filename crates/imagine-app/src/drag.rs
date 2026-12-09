@@ -1,13 +1,18 @@
 //! Seuils et géométrie des gestes de glisser-déposer.
 
-use imagine_core::{BrowserState, TabId};
+use std::collections::HashMap;
+
+use imagine_core::{Bookmark, BrowserState, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
+use imagine_ui::layout::BOOKMARK_BAR_GAP;
+use imagine_ui::{BookmarkDragPreview, BookmarkDragSurface, FrameOutput, BOOKMARK_MANAGER_ROW_H};
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::window::Window;
 
 pub(super) enum DragKind {
     Tab(TabId),
     UrlBadge { url: String, title: String },
+    Bookmark { preview: BookmarkDragPreview, tab: Option<TabId> },
 }
 
 pub(super) struct PointerDrag {
@@ -28,11 +33,12 @@ impl PointerDrag {
     }
 
     pub fn update_distance(&mut self, point: (f32, f32)) {
-        let threshold = match self.kind {
-            DragKind::Tab(_) => 8.0,
-            DragKind::UrlBadge { .. } => 6.0,
+        let distance = (point.0 - self.start.0).hypot(point.1 - self.start.1);
+        self.moved |= match self.kind {
+            DragKind::Tab(_) => distance >= 8.0,
+            DragKind::UrlBadge { .. } => distance >= 6.0,
+            DragKind::Bookmark { .. } => distance > 6.0,
         };
-        self.moved |= (point.0 - self.start.0).hypot(point.1 - self.start.1) >= threshold;
     }
 }
 
@@ -74,6 +80,118 @@ pub(super) fn drop_index(
         slot = Some(after_removal(index + 1));
     }
     slot.or(source_index).unwrap_or(browser.tabs.len())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BookmarkDrop {
+    Between(usize),
+    Folder(i64),
+}
+
+pub(super) struct BookmarkDropArea<'a> {
+    pub rows: &'a [(i64, Rect)],
+    folders: [&'a [(i64, Rect)]; 2],
+    bounds: Rect,
+}
+
+impl<'a> BookmarkDropArea<'a> {
+    pub fn new(frame: &'a FrameOutput, surface: BookmarkDragSurface) -> Self {
+        match surface {
+            BookmarkDragSurface::Bar => Self {
+                rows: &frame.bookmark_bar_rects,
+                folders: [&frame.bookmark_bar_folder_rects, &frame.manager_folder_rects],
+                bounds: frame.bookmark_bar_drop_rect,
+            },
+            BookmarkDragSurface::Manager => Self {
+                rows: &frame.manager_bookmark_rects,
+                folders: [&frame.manager_folder_rects, &frame.bookmark_bar_folder_rects],
+                bounds: frame.manager_bookmark_drop_rect,
+            },
+        }
+    }
+
+    pub fn target(&self, preview: &BookmarkDragPreview) -> Option<BookmarkDrop> {
+        if let Some((id, _)) = self.folders.into_iter().flatten().find(|(_, rect)| contains(*rect, preview.cursor)) {
+            return Some(BookmarkDrop::Folder(*id));
+        }
+        if !contains(self.bounds, preview.cursor) {
+            return None;
+        }
+        let before = self.rows.iter().filter(|(id, _)| *id != preview.bookmark_id)
+            .take_while(|(_, rect)| match preview.surface {
+                BookmarkDragSurface::Bar => preview.cursor.0 >= rect.x + rect.width * 0.5,
+                BookmarkDragSurface::Manager => preview.cursor.1 >= rect.y + rect.height * 0.5,
+            }).count();
+        Some(BookmarkDrop::Between(before))
+    }
+}
+
+pub(super) fn bookmark_folder_id(bookmark: &Bookmark) -> i64 {
+    if bookmark.folder_id > 0 { bookmark.folder_id } else { BOOKMARKS_BAR_FOLDER_ID }
+}
+
+/// Traduit une case visible en index dans le dossier complet, après le retrait du favori.
+/// Une recherche ou le débordement de la barre peuvent masquer des favoris entre deux cases.
+pub(super) fn bookmark_storage_index(
+    bookmarks: &[Bookmark],
+    rows: &[(i64, Rect)],
+    dragged: i64,
+    target: usize,
+) -> Option<(i64, usize)> {
+    let source = bookmarks.iter().find(|b| b.id == dragged)?;
+    let folder = bookmark_folder_id(source);
+    let from = rows.iter().position(|(id, _)| *id == dragged)?;
+    let siblings = || bookmarks.iter().filter(|b| bookmark_folder_id(b) == folder);
+    if from == target {
+        return siblings().position(|b| b.id == dragged).map(|index| (folder, index));
+    }
+    let position = |id| siblings().filter(|b| b.id != dragged).position(|b| b.id == id);
+    let neighbor = |index: usize| rows.get(index + usize::from(index >= from)).map(|(id, _)| *id);
+    let index = neighbor(target).and_then(position).or_else(|| {
+        target.checked_sub(1).and_then(neighbor).and_then(position).map(|index| index + 1)
+    })?;
+    Some((folder, index))
+}
+
+pub(super) fn bookmark_drag_offsets(
+    rows: &[(i64, Rect)],
+    preview: &BookmarkDragPreview,
+    target: Option<BookmarkDrop>,
+) -> HashMap<i64, (f32, f32)> {
+    let Some(from) = rows.iter().position(|(id, _)| *id == preview.bookmark_id) else {
+        return HashMap::new();
+    };
+    let (range, direction) = match target {
+        Some(BookmarkDrop::Between(to)) if to < from => (to..from, 1.0),
+        Some(BookmarkDrop::Between(to)) => (from + 1..to + 1, -1.0),
+        Some(BookmarkDrop::Folder(_)) => (from + 1..rows.len(), -1.0),
+        None => return HashMap::new(),
+    };
+    let offset = match preview.surface {
+        BookmarkDragSurface::Bar => (direction * (rows[from].1.width + BOOKMARK_BAR_GAP), 0.0),
+        BookmarkDragSurface::Manager => (0.0, direction * BOOKMARK_MANAGER_ROW_H),
+    };
+    rows[range].iter().map(|(id, _)| (*id, offset)).collect()
+}
+
+pub(super) fn advance_bookmark_offsets(
+    offsets: &mut HashMap<i64, (f32, f32)>,
+    targets: &HashMap<i64, (f32, f32)>,
+    dt: f32,
+) {
+    for &id in targets.keys() {
+        offsets.entry(id).or_default();
+    }
+    let k = 1.0 - (-18.0 * dt).exp();
+    offsets.retain(|id, offset| {
+        let target = targets.get(id).copied().unwrap_or_default();
+        offset.0 += (target.0 - offset.0) * k;
+        offset.1 += (target.1 - offset.1) * k;
+        if (target.0 - offset.0).hypot(target.1 - offset.1) < 0.4 {
+            *offset = target;
+        }
+        *offset != (0.0, 0.0)
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +286,86 @@ mod tests {
             width,
             height,
         }
+    }
+
+    #[test]
+    fn bookmark_targets_and_offsets_work_in_both_directions_and_settle() {
+        let bar_rows = [
+            (1, rect(36.0, 2.0, 40.0, 24.0)),
+            (2, rect(80.0, 2.0, 56.0, 24.0)),
+            (3, rect(140.0, 2.0, 64.0, 24.0)),
+        ];
+        let manager_rows = [
+            (1, rect(36.0, 2.0, 180.0, 41.0)),
+            (2, rect(36.0, 45.0, 180.0, 41.0)),
+            (3, rect(36.0, 88.0, 180.0, 41.0)),
+        ];
+        let folders = [(9, rect(0.0, 0.0, 34.0, 34.0))];
+        for (surface, rows, end, forward, backward) in [
+            (BookmarkDragSurface::Bar, &bar_rows, (190.0, 14.0), (-44.0, 0.0), (68.0, 0.0)),
+            (BookmarkDragSurface::Manager, &manager_rows, (60.0, 118.0), (0.0, -43.0), (0.0, 43.0)),
+        ] {
+            let area = BookmarkDropArea { rows, folders: [&folders, &[]], bounds: rect(36.0, 2.0, 180.0, 130.0) };
+            let mut preview = BookmarkDragPreview {
+                bookmark_id: 1, label: "A".into(), monogram: "A".into(), surface,
+                cursor: end, grab_offset: (0.0, 0.0), size: (rows[0].1.width, rows[0].1.height),
+                target_index: None, target_folder_drop: None,
+            };
+            let target = area.target(&preview);
+            assert_eq!(target, Some(BookmarkDrop::Between(2)));
+            let targets = bookmark_drag_offsets(rows, &preview, target);
+            assert_eq!(targets, [(2, forward), (3, forward)].into());
+            let mut offsets = HashMap::new();
+            advance_bookmark_offsets(&mut offsets, &targets, 0.016);
+            let one_frame = offsets[&2];
+            assert!(one_frame.0.hypot(one_frame.1) > 0.0);
+            assert!(one_frame.0.hypot(one_frame.1) < forward.0.hypot(forward.1));
+            for _ in 0..60 {
+                advance_bookmark_offsets(&mut offsets, &targets, 0.016);
+            }
+            assert_eq!(offsets, targets);
+            for _ in 0..60 {
+                advance_bookmark_offsets(&mut offsets, &HashMap::new(), 0.016);
+            }
+            assert!(offsets.is_empty());
+
+            preview.bookmark_id = 3;
+            preview.cursor = (40.0, 10.0);
+            let target = area.target(&preview);
+            assert_eq!(target, Some(BookmarkDrop::Between(0)));
+            assert_eq!(bookmark_drag_offsets(rows, &preview, target), [(1, backward), (2, backward)].into());
+            preview.bookmark_id = 1;
+            preview.cursor = (10.0, 10.0);
+            let target = area.target(&preview);
+            assert_eq!(target, Some(BookmarkDrop::Folder(9)));
+            assert_eq!(bookmark_drag_offsets(rows, &preview, target), targets);
+            preview.cursor = (220.0, 14.0);
+            assert_eq!(area.target(&preview), None);
+
+            let mut drag = PointerDrag::new(1, (0.0, 0.0), DragKind::Bookmark { preview, tab: None });
+            drag.update_distance((6.0, 0.0));
+            assert!(!drag.moved);
+            drag.update_distance((6.1, 0.0));
+            assert!(drag.moved);
+        }
+    }
+
+    #[test]
+    fn bookmark_target_indices_include_entries_hidden_by_search_or_overflow() {
+        let bookmarks: Vec<_> = (1..=5).map(|id| Bookmark {
+            id,
+            url: format!("https://example.org/{id}"),
+            title: id.to_string(),
+            folder: String::new(),
+            folder_id: if id == 5 { 9 } else { BOOKMARKS_BAR_FOLDER_ID },
+            created_at_ms: 0,
+            position: id - 1,
+        }).collect();
+        let rows = [1, 3, 5].map(|id| (id, rect(0.0, 0.0, 40.0, 24.0)));
+        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 1, 1), Some((BOOKMARKS_BAR_FOLDER_ID, 2)));
+        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 0), Some((BOOKMARKS_BAR_FOLDER_ID, 0)));
+        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 1), Some((BOOKMARKS_BAR_FOLDER_ID, 2)));
+        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 2), None);
     }
 
     #[test]

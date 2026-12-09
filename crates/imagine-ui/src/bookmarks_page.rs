@@ -9,19 +9,22 @@ use imagine_core::{
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
 
-use crate::draw::{r, Painter};
-use crate::layout::RenderInput;
-use crate::menu::{bookmark_label, folder_icon, folder_name};
+use crate::draw::{contains, r, Painter};
+use crate::layout::{
+    animated_bookmark_rect, bookmark_slot, draw_bookmark_slot, FrameOutput, RenderInput,
+};
+use crate::menu::{bookmark_action, bookmark_label, folder_icon, folder_name};
 use crate::pages::{
-    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_painter,
+    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_intersection, page_painter,
     search_field, search_key, small_button, split_page, text_field, PAGE_NAV_BREAKPOINT,
 };
-use crate::state::{PlatformChrome, UiAction};
+use crate::state::{BookmarkDragSurface, PlatformChrome, UiAction};
 
 const BAR: i64 = BOOKMARKS_BAR_FOLDER_ID;
 const OTHER: i64 = OTHER_BOOKMARKS_FOLDER_ID;
 const ROOTS: [i64; 2] = [BAR, OTHER];
-const ROW_H: f32 = 43.0;
+pub const BOOKMARK_MANAGER_ROW_H: f32 = 43.0;
+const ROW_H: f32 = BOOKMARK_MANAGER_ROW_H;
 const TABLE_HEADER_H: f32 = 34.0;
 const MENU_ROW_H: f32 = 32.0;
 
@@ -219,7 +222,7 @@ impl<'a> BookmarkView<'a> {
     }
 }
 
-pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     if rc.width <= 0.0 || rc.height <= 0.0 {
         return;
     }
@@ -229,10 +232,18 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let (nav, view) = split_page(rc, nav_height);
     let mut sidebar = page_painter(p, input);
     draw_navigation(&mut sidebar, input, nav, compact, &model);
+    out.manager_folder_rects.extend(sidebar.hits.iter().filter_map(|hit| {
+        if let UiAction::SelectBookmarkFolder(id) = hit.action {
+            let rect = page_intersection(hit.rect, nav);
+            (rect.width > 0.0 && rect.height > 0.0).then_some((id, rect))
+        } else {
+            None
+        }
+    }));
     append_page_view(p, sidebar, nav);
 
     let mut main = page_painter(p, input);
-    draw_folder(&mut main, input, view, &model);
+    draw_folder(&mut main, input, view, &model, out);
     append_page_view(p, main, view);
 
     if input.ui.add_bookmark_modal_open || input.ui.new_folder_modal_open {
@@ -273,7 +284,9 @@ fn draw_navigation(
             let action = UiAction::SelectBookmarkFolder(id);
             if row.width < 136.0 {
                 let active = model.active == id;
-                if active || p.is_hovered(&action) {
+                if folder_drop_target(input, id, row) {
+                    p.bordered(row, pal.accent_soft, 8.0, pal.accent_bright);
+                } else if active || p.is_hovered(&action) {
                     p.quad(row, pal.surface_hover, 8.0);
                 }
                 let title = if id == BAR { "Barre" } else { "Autres" };
@@ -285,6 +298,7 @@ fn draw_navigation(
                     row,
                     model.tree.name(input, id),
                     model.active == id,
+                    folder_drop_target(input, id, row),
                     None,
                     action,
                 );
@@ -359,6 +373,7 @@ fn draw_navigation(
                 row,
                 model.tree.name(input, id),
                 id == model.active,
+                folder_drop_target(input, id, row),
                 count,
                 UiAction::SelectBookmarkFolder(id),
             );
@@ -416,18 +431,21 @@ fn nav_row(
     row: Rect,
     name: &str,
     active: bool,
+    targeted: bool,
     count: Option<usize>,
     action: UiAction,
 ) {
     let pal = p.pal;
-    if active || p.is_hovered(&action) {
+    if targeted {
+        p.bordered(row, pal.accent_soft, 8.0, pal.accent_bright);
+    } else if active || p.is_hovered(&action) {
         p.quad(row, pal.surface_hover, 8.0);
     }
     if row.width >= 32.0 && row.height >= 12.0 {
         folder_icon(
             p,
             r(row.x + 18.0, row.y, 18.0, row.height),
-            if active {
+            if active || targeted {
                 pal.accent_bright
             } else {
                 pal.text_secondary
@@ -461,7 +479,13 @@ fn nav_row(
     p.hit(row, action);
 }
 
-fn draw_folder(p: &mut Painter, input: &RenderInput<'_>, view: Rect, model: &BookmarkView<'_>) {
+fn folder_drop_target(input: &RenderInput<'_>, id: i64, row: Rect) -> bool {
+    input.ui.bookmark_drag.as_ref().is_some_and(|drag| {
+        drag.target_folder_drop == Some(id) && contains(&row, drag.cursor.0, drag.cursor.1)
+    })
+}
+
+fn draw_folder(p: &mut Painter, input: &RenderInput<'_>, view: Rect, model: &BookmarkView<'_>, out: &mut FrameOutput) {
     if view.width < 18.0 || view.height < 10.0 {
         return;
     }
@@ -557,7 +581,7 @@ fn draw_folder(p: &mut Painter, input: &RenderInput<'_>, view: Rect, model: &Boo
             model,
         );
     } else {
-        draw_table(&mut body, input, list, model, scroll_view);
+        draw_table(&mut body, input, list, model, scroll_view, out);
     }
     append_page_view(p, body, scroll_view);
 }
@@ -797,6 +821,7 @@ fn draw_menu(
                 r(inner.x + indent, y, inner.width - indent, MENU_ROW_H),
                 model.tree.name(input, id),
                 false,
+                false,
                 None,
                 UiAction::MoveSelectedBookmarksToFolder(id),
             );
@@ -893,7 +918,7 @@ impl TableColumns {
     fn new(row: Rect, height: f32) -> Self {
         let inner = inset_x(row, 14.0);
         let check_w = 30.0_f32.min(inner.width / 4.0);
-        let more_w = 25.0_f32.min(inner.width / 5.0);
+        let more_w = 48.0_f32.min(inner.width / 3.0);
         let date_w = if inner.width >= 480.0 {
             (inner.width * 0.14).max(94.0)
         } else {
@@ -947,6 +972,7 @@ fn draw_table(
     rc: Rect,
     model: &BookmarkView<'_>,
     clip: Rect,
+    out: &mut FrameOutput,
 ) {
     let pal = p.pal;
     let head = TableColumns::new(rc, TABLE_HEADER_H);
@@ -977,54 +1003,72 @@ fn draw_table(
     }
     let top = rc.y + TABLE_HEADER_H;
     p.separator_h(rc.x, top, rc.width);
-    let first = ((clip.y - top) / ROW_H).floor().max(0.0) as usize;
-    let end =
-        (((clip.y + clip.height - top) / ROW_H).ceil().max(0.0) as usize).min(model.row_count());
-    for i in first..end {
+    for (i, &id) in model.folders.iter().enumerate() {
         let row = r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0);
-        if let Some(&id) = model.folders.get(i) {
-            let count = model.tree.counts(id).total();
-            let detail = format!("{count} élément{}", plural(count));
-            let folder = model.tree.folders.get(&id);
-            let date = french_date(folder.map_or(0, |f| f.created_at_ms));
-            let action = UiAction::SelectBookmarkFolder(id);
-            if p.is_hovered(&action) {
-                p.quad(row, pal.surface_hover, 8.0);
-            }
-            p.hit(row, action);
-            row_text(p, row, model.tree.name(input, id), &detail, &date, None);
-        } else {
-            let bookmark = model.bookmarks[i - model.folders.len()];
-            let selected = model.selected.contains(&bookmark.id);
-            let action = UiAction::OpenUrl(bookmark.url.clone());
-            let check = UiAction::ToggleSelectBookmark(bookmark.id);
-            let remove = UiAction::DeleteBookmark(bookmark.id);
-            let hovered = p.is_hovered(&action) || p.is_hovered(&check) || p.is_hovered(&remove);
-            if selected || hovered {
-                p.quad(row, pal.surface_hover, 8.0);
-            }
-            let cols = TableColumns::new(row, row.height);
-            p.hit(
-                r(cols.name.x, row.y, cols.more.x - cols.name.x, row.height),
-                action,
-            );
-            checkbox(p, cols.check, if selected { "✓" } else { "" }, check);
-            row_text(
-                p,
-                row,
-                bookmark_label(bookmark),
-                short_address(&bookmark.url),
-                &french_date(bookmark.created_at_ms),
-                Some(&extract_monogram(&bookmark.url, &bookmark.title)),
-            );
-            p.icon_button(
-                cols.more,
-                if hovered { "×" } else { "" },
-                pal.text_secondary,
-                remove,
-            );
+        let visible = page_intersection(row, clip);
+        if visible.height == 0.0 {
+            continue;
         }
+        out.manager_folder_rects.push((id, visible));
+        let count = model.tree.counts(id).total();
+        let detail = format!("{count} élément{}", plural(count));
+        let folder = model.tree.folders.get(&id);
+        let date = french_date(folder.map_or(0, |f| f.created_at_ms));
+        let action = UiAction::SelectBookmarkFolder(id);
+        if folder_drop_target(input, id, row) {
+            p.bordered(row, pal.accent_soft, 8.0, pal.accent_bright);
+        } else if p.is_hovered(&action) {
+            p.quad(row, pal.surface_hover, 8.0);
+        }
+        p.hit(row, action);
+        row_text(p, row, model.tree.name(input, id), &detail, &date, None);
     }
+
+    let top = top + model.folders.len() as f32 * ROW_H;
+    let clip = page_intersection(clip, r(rc.x, top, rc.width, clip.y + clip.height - top));
+    out.manager_bookmark_drop_rect = clip;
+    let drag = input.ui.bookmark_drag.as_ref().filter(|drag| drag.surface == BookmarkDragSurface::Manager);
+    let mut rows = page_painter(p, input);
+    for (i, bookmark) in model.bookmarks.iter().enumerate() {
+        let rest = r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0);
+        out.manager_bookmark_rects.push((bookmark.id, rest));
+        if drag.is_some_and(|drag| drag.bookmark_id == bookmark.id) {
+            continue;
+        }
+        let row = animated_bookmark_rect(input.ui, BookmarkDragSurface::Manager, bookmark.id, rest);
+        if page_intersection(row, clip).height == 0.0 {
+            continue;
+        }
+        let selected = model.selected.contains(&bookmark.id);
+        let action = bookmark_action(bookmark);
+        let check = UiAction::ToggleSelectBookmark(bookmark.id);
+        let remove = UiAction::DeleteBookmark(bookmark.id);
+        let more = UiAction::OpenBookmarkRowMenu(bookmark.id);
+        let hovered = [&action, &check, &remove, &more].into_iter().any(|a| p.is_hovered(a));
+        if selected || hovered {
+            rows.quad(row, pal.surface_hover, 8.0);
+        }
+        let cols = TableColumns::new(row, row.height);
+        rows.hit(row, action);
+        checkbox(&mut rows, cols.check, if selected { "✓" } else { "" }, check);
+        row_text(
+            &mut rows,
+            row,
+            bookmark_label(bookmark),
+            short_address(&bookmark.url),
+            &french_date(bookmark.created_at_ms),
+            Some(&extract_monogram(&bookmark.url, &bookmark.title)),
+        );
+        let width = cols.more.width / 2.0;
+        let remove_rect = r(cols.more.x, row.y, width, row.height);
+        let more_rect = r(cols.more.x + width, row.y, width, row.height);
+        rows.icon_button(remove_rect, "×", if hovered { pal.text_primary } else { pal.text_muted }, remove);
+        rows.icon_button(more_rect, "⋯", pal.text_secondary, more);
+    }
+    if let Some(slot) = drag.and_then(|drag| bookmark_slot(drag, &out.manager_bookmark_rects)) {
+        draw_bookmark_slot(&mut rows, slot);
+    }
+    append_page_view(p, rows, clip);
 }
 
 fn row_text(

@@ -8,17 +8,17 @@ use imagine_gpu::{Color, FontWeight, Quad, TextAlign, TextSpan};
 use imagine_platform::format_bytes;
 
 use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
-use crate::layout::RenderInput;
+use crate::layout::{FrameOutput, RenderInput};
 use crate::state::UiAction;
 use crate::{bookmarks_page, settings_page};
 
-pub fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect) {
+pub(crate) fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, out: &mut FrameOutput) {
     match tab.engine {
         EngineKind::Native => match InternalPage::from_url(&tab.url) {
             Some(InternalPage::Memory) => draw_memory(p, input, rc),
             Some(InternalPage::Settings) => draw_settings(p, input, rc),
             Some(InternalPage::History) => draw_history(p, input, rc),
-            Some(InternalPage::Bookmarks) => draw_bookmarks(p, input, rc),
+            Some(InternalPage::Bookmarks) => bookmarks_page::draw(p, input, rc, out),
             Some(InternalPage::Passwords) => draw_passwords(p, input, rc),
             Some(InternalPage::Downloads) => draw_downloads(p, input, rc),
             Some(InternalPage::Import) => draw_import(p, input, rc),
@@ -325,10 +325,6 @@ fn draw_settings(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     settings_page::draw(p, input, rc);
 }
 
-fn draw_bookmarks(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
-    bookmarks_page::draw(p, input, rc);
-}
-
 pub(crate) fn split_page(rc: Rect, top_nav_height: f32) -> (Rect, Rect) {
     if rc.width < PAGE_NAV_BREAKPOINT {
         let height = top_nav_height.min(rc.height);
@@ -414,7 +410,7 @@ pub(crate) fn append_page_view(p: &mut Painter, content: Painter, view: Rect) {
     }
 }
 
-fn page_intersection(a: Rect, b: Rect) -> Rect {
+pub(crate) fn page_intersection(a: Rect, b: Rect) -> Rect {
     let x = a.x.max(b.x);
     let y = a.y.max(b.y);
     r(x, y, (a.x + a.width).min(b.x + b.width) - x, (a.y + a.height).min(b.y + b.height) - y)

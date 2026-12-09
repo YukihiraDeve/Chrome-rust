@@ -61,7 +61,18 @@ impl WindowContext<'_> {
             self.shared.reload_bookmarks();
             (bookmark, true)
         };
+        self.show_bookmark_popover(bookmark, is_new);
+    }
+
+    pub(super) fn open_edit_bookmark_popover(&mut self, id: i64) {
+        if let Some(bookmark) = self.shared.bookmarks.iter().find(|b| b.id == id) {
+            self.show_bookmark_popover(bookmark.clone(), false);
+        }
+    }
+
+    fn show_bookmark_popover(&mut self, bookmark: Bookmark, is_new: bool) {
         self.win.close_popups();
+        self.win.ui.move_bookmarks_menu_open = false;
         self.win.ui.bookmark_popover = Some(BookmarkPopoverState {
             bookmark_id: bookmark.id,
             folder_id: folder_of(&bookmark),

@@ -13,9 +13,10 @@ mod settings_page;
 pub mod state;
 pub mod theme;
 
+pub use bookmarks_page::BOOKMARK_MANAGER_ROW_H;
 pub use layout::{build_frame, FrameOutput, PageData, RenderInput};
 pub use state::{
-    BookmarkPopoverState, ContextMenuItem, ContextMenuState, HitBox, MainSubmenu, PendingPassword,
+    BookmarkDragPreview, BookmarkDragSurface, BookmarkPopoverState, ContextMenuItem, ContextMenuState, HitBox, MainSubmenu, PendingPassword,
     PlatformChrome, SettingsSection, UiAction, UiState,
 };
 pub use theme::ThemePalette;

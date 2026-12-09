@@ -13,7 +13,7 @@ use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
-use crate::state::{ContextMenuState, HitBox, PlatformChrome, UiAction, UiState};
+use crate::state::{BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction, UiState};
 use crate::theme::ThemePalette;
 use crate::{customize, menu, omnibox, pages};
 
@@ -62,6 +62,13 @@ pub struct RenderInput<'a> {
     pub data: PageData<'a>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BookmarkDropdownPanel {
+    pub folder_id: i64,
+    pub rect: Rect,
+    pub scroll_limit: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct FrameOutput {
     pub main_list: DrawList,
@@ -69,6 +76,16 @@ pub struct FrameOutput {
     pub overlay_rect: Option<Rect>,
     /// Rectangle englobant les panneaux d'overlay, sans marge d'ombre, en coordonnées fenêtre.
     pub overlay_panel_rect: Option<Rect>,
+    /// Rectangles et rayons de chaque panneau dans le repère local de l’overlay.
+    pub overlay_panels: Vec<(Rect, f32)>,
+    pub bookmark_dropdown_panels: Vec<BookmarkDropdownPanel>,
+    /// Géométrie au repos, indépendante des décalages d’animation.
+    pub bookmark_bar_rects: Vec<(i64, Rect)>,
+    pub bookmark_bar_folder_rects: Vec<(i64, Rect)>,
+    pub manager_bookmark_rects: Vec<(i64, Rect)>,
+    pub manager_folder_rects: Vec<(i64, Rect)>,
+    pub bookmark_bar_drop_rect: Rect,
+    pub manager_bookmark_drop_rect: Rect,
     pub content_rect: Rect,
     /// Zone dockée qui reçoit le défilement du panneau Personnaliser.
     pub customize_panel_rect: Option<Rect>,
@@ -146,6 +163,14 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         overlay_list: None,
         overlay_rect: None,
         overlay_panel_rect: None,
+        overlay_panels: Vec::new(),
+        bookmark_dropdown_panels: Vec::new(),
+        bookmark_bar_rects: Vec::new(),
+        bookmark_bar_folder_rects: Vec::new(),
+        manager_bookmark_rects: Vec::new(),
+        manager_folder_rects: Vec::new(),
+        bookmark_bar_drop_rect: Rect::default(),
+        manager_bookmark_drop_rect: Rect::default(),
         content_rect,
         customize_panel_rect: None,
         tab_bar_rect: Rect::default(),
@@ -175,7 +200,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
     let active_tab = input.browser.active_tab_meta();
     if !vertical && input.browser.settings.show_bookmarks_bar && cr.height >= BOOKMARKS_BAR_H + 40.0 {
-        draw_bookmarks_bar(&mut p, input, r(cr.x, cr.y, cr.width, BOOKMARKS_BAR_H));
+        draw_bookmarks_bar(&mut p, input, r(cr.x, cr.y, cr.width, BOOKMARKS_BAR_H), &mut out);
         cr.y += BOOKMARKS_BAR_H;
         cr.height = (cr.height - BOOKMARKS_BAR_H).max(0.0);
     }
@@ -205,15 +230,20 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     }
     out.content_rect = cr;
     if cr.width > 0.0 && cr.height > 0.0 {
-        draw_content(&mut p, input, cr, vertical);
+        draw_content(&mut p, input, cr, vertical, &mut out);
     }
 
     if let Some(panel) = out.customize_panel_rect {
         customize::draw_customize(&mut p, input, panel);
     }
 
-    let overlay = build_overlay(input, pal, anchor, content_rect);
-    if let Some(Overlay { rect, panel, mut painter, dismiss }) = overlay {
+    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out.bookmark_dropdown_panels);
+    if let Some(Overlay { rect, panel, mut painter, dismiss, mut panels }) = overlay {
+        for (panel, _) in &mut panels {
+            panel.x -= rect.x;
+            panel.y -= rect.y;
+        }
+        out.overlay_panels = panels;
         if input.inline_overlay {
             // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
             let ctx = input.ui.context_menu.is_some();
@@ -228,7 +258,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
                 p.hit(content_rect, UiAction::CloseContextMenu);
             } else if input.ui.omnibox_open {
                 p.hit(content_rect, UiAction::CloseOmnibox);
-            } else {
+            } else if dismiss != UiAction::NoOp {
                 out.inline_menu_backdrop = Some((content_rect, p.hits.len(), dismiss));
             }
             p.append_as_overlay(painter);
@@ -261,9 +291,11 @@ fn bookmark_bar_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction)
     p.hit(rc, action);
 }
 
-fn bookmark_bar_folder(p: &mut Painter, rc: Rect, label: &str, action: UiAction, open: bool) {
+fn bookmark_bar_folder(p: &mut Painter, rc: Rect, label: &str, action: UiAction, open: bool, targeted: bool) {
     let pal = p.pal;
-    if open || p.is_hovered(&action) {
+    if targeted {
+        p.bordered(rc, pal.accent_soft, 7.0, pal.accent_bright);
+    } else if open || p.is_hovered(&action) {
         p.quad(rc, if open { pal.accent_soft } else { pal.surface_hover }, 7.0);
     }
     menu::folder_icon(p, r(rc.x + 5.0, rc.y, 18.0, rc.height), pal.text_secondary);
@@ -273,8 +305,10 @@ fn bookmark_bar_folder(p: &mut Painter, rc: Rect, label: &str, action: UiAction,
     p.hit(rc, action);
 }
 
-fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
-    const GAP: f32 = 4.0;
+pub const BOOKMARK_BAR_GAP: f32 = 4.0;
+
+fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: &mut FrameOutput) {
+    const GAP: f32 = BOOKMARK_BAR_GAP;
     let pal = p.pal;
     p.quad(bar, pal.toolbar_bg, 0.0);
     p.separator_h(bar.x, bar.y + bar.height - 1.0, bar.width);
@@ -283,6 +317,10 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     let mut x = bar.x + 8.0;
     let mut right = bar.x + bar.width - 8.0;
     let open_manager = UiAction::OpenInternalPage(InternalPage::Bookmarks);
+    let drag = input.ui.bookmark_drag.as_ref().filter(|drag| drag.surface == BookmarkDragSurface::Bar);
+    let targeted = |id, rect: Rect| input.ui.bookmark_drag.as_ref().is_some_and(|drag| {
+        drag.target_folder_drop == Some(id) && contains(&rect, drag.cursor.0, drag.cursor.1)
+    });
     let open_folder = |id| input.ui.open_bookmark_folder.is_some_and(|(folder, _)| folder == id);
     let has_other = menu::bookmarks_in(OTHER_BOOKMARKS_FOLDER_ID, input.data.bookmarks).next().is_some()
         || input.data.bookmark_folders.iter().any(|folder| folder.parent_id == Some(OTHER_BOOKMARKS_FOLDER_ID));
@@ -293,8 +331,10 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
         } else {
             open_manager.clone()
         };
-        bookmark_bar_folder(p, r(right, y, 122.0, 24.0), "Autres favoris", action,
-            open_folder(OTHER_BOOKMARKS_FOLDER_ID));
+        let chip = r(right, y, 122.0, 24.0);
+        out.bookmark_bar_folder_rects.push((OTHER_BOOKMARKS_FOLDER_ID, chip));
+        bookmark_bar_folder(p, chip, "Autres favoris", action,
+            open_folder(OTHER_BOOKMARKS_FOLDER_ID), targeted(OTHER_BOOKMARKS_FOLDER_ID, chip));
         right -= 8.0;
     }
 
@@ -334,29 +374,41 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
                 break;
             }
             let action = UiAction::OpenBookmarkBarFolder { folder_id: folder.id, anchor_x: x };
-            bookmark_bar_folder(p, r(x, y, width, 24.0), &folder.name, action, open_folder(folder.id));
+            let chip = r(x, y, width, 24.0);
+            out.bookmark_bar_folder_rects.push((folder.id, chip));
+            bookmark_bar_folder(p, chip, &folder.name, action, open_folder(folder.id), targeted(folder.id, chip));
             x += width + GAP;
             shown += 1;
         }
+        let strip = r(x, y, primary_right - x, 24.0);
+        out.bookmark_bar_drop_rect = strip;
+        let mut chips = crate::pages::page_painter(p, input);
         for bookmark in bookmarks {
             let label = menu::bookmark_label(bookmark);
             let width = desired_width(label).min(max_chip_w);
             if x + width > primary_right {
                 break;
             }
-            let chip = r(x, y, width, 24.0);
-            let action = UiAction::OpenUrl(bookmark.url.clone());
-            if p.is_hovered(&action) {
-                p.quad(chip, pal.surface_hover, 7.0);
-            }
-            p.monogram(r(x + 6.0, y + 4.0, 16.0, 16.0), &extract_monogram(&bookmark.url, &bookmark.title), 10.0);
-            let text_w = width - 32.0;
-            let label = truncate(label, (text_w / 6.72).round() as usize);
-            p.label(r(x + 26.0, y, text_w, 24.0), &label, 12.0, pal.text_primary);
-            p.hit(chip, action);
+            let rest = r(x, y, width, 24.0);
             x += width + GAP;
             shown += 1;
+            out.bookmark_bar_rects.push((bookmark.id, rest));
+            if drag.is_some_and(|drag| drag.bookmark_id == bookmark.id) {
+                continue;
+            }
+            let chip = animated_bookmark_rect(input.ui, BookmarkDragSurface::Bar, bookmark.id, rest);
+            let action = menu::bookmark_action(bookmark);
+            if p.is_hovered(&action) {
+                chips.quad(chip, pal.surface_hover, 7.0);
+            }
+            let mono = extract_monogram(&bookmark.url, &bookmark.title);
+            draw_bookmark_chip(&mut chips, chip, label, &mono, 16.0);
+            chips.hit(chip, action);
         }
+        if let Some(slot) = drag.and_then(|drag| bookmark_slot(drag, &out.bookmark_bar_rects)) {
+            draw_bookmark_slot(&mut chips, slot);
+        }
+        crate::pages::append_page_view(p, chips, strip);
     }
     if shown < count && x + overflow_w <= right {
         let label = format!("+{}", count - shown);
@@ -364,23 +416,83 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     }
 }
 
+fn draw_bookmark_chip(p: &mut Painter, chip: Rect, label: &str, mono: &str, badge: f32) {
+    let badge = badge.min((chip.width - 12.0).max(0.0));
+    let x = chip.x + 6.0;
+    p.monogram(r(x, chip.y + (chip.height - badge) / 2.0, badge, badge), mono, 10.0);
+    let text_x = x + badge + 4.0;
+    let text_w = chip.x + chip.width - 6.0 - text_x;
+    p.label(r(text_x, chip.y, text_w, chip.height),
+        &truncate(label, (text_w / 6.72).round() as usize), 12.0, p.pal.text_primary);
+}
+
+pub(crate) fn animated_bookmark_rect(ui: &UiState, surface: BookmarkDragSurface, id: i64, mut rect: Rect) -> Rect {
+    if ui.bookmark_anim_surface == Some(surface) {
+        if let Some(&(x, y)) = ui.bookmark_anim_offsets.get(&id) {
+            rect.x += x;
+            rect.y += y;
+        }
+    }
+    rect
+}
+
+pub(crate) fn bookmark_slot(drag: &BookmarkDragPreview, rects: &[(i64, Rect)]) -> Option<Rect> {
+    let target = drag.target_index.filter(|_| drag.target_folder_drop.is_none())?;
+    let from = rects.iter().position(|(id, _)| *id == drag.bookmark_id)?;
+    let mut slot = rects[from].1;
+    if target != from {
+        let other = rects.get(target)?.1;
+        match drag.surface {
+            BookmarkDragSurface::Bar => {
+                slot.x = other.x + if target > from { other.width - slot.width } else { 0.0 };
+            }
+            BookmarkDragSurface::Manager => slot.y = other.y,
+        }
+    }
+    Some(slot)
+}
+
+pub(crate) fn draw_bookmark_slot(p: &mut Painter, slot: Rect) {
+    let pal = p.pal;
+    p.quad(slot, pal.accent_soft, 7.0);
+    let right = slot.x + slot.width;
+    let bottom = slot.y + slot.height;
+    for (length, horizontal) in [(slot.width, true), (slot.height, false)] {
+        let mut offset = 4.0;
+        while offset < length - 4.0 {
+            let dash = 5.0_f32.min(length - 4.0 - offset);
+            if horizontal {
+                p.quad(r(slot.x + offset, slot.y, dash, 1.0), pal.accent_bright, 0.0);
+                p.quad(r(slot.x + offset, bottom - 1.0, dash, 1.0), pal.accent_bright, 0.0);
+            } else {
+                p.quad(r(slot.x, slot.y + offset, 1.0, dash), pal.accent_bright, 0.0);
+                p.quad(r(right - 1.0, slot.y + offset, 1.0, dash), pal.accent_bright, 0.0);
+            }
+            offset += 9.0;
+        }
+    }
+}
+
 struct Overlay {
     rect: Rect,
     panel: Rect,
+    panels: Vec<(Rect, f32)>,
     painter: Painter,
     dismiss: UiAction,
 }
 
 /// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
 /// (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
-fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, viewport: Rect) -> Option<Overlay> {
+fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, viewport: Rect, dropdowns: &mut Vec<BookmarkDropdownPanel>) -> Option<Overlay> {
     let (w, h) = (viewport.width, viewport.height);
     let pad: f32 = if input.overlay_opaque { 0.0 } else { 28.0 };
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
+    let mut panels = Vec::new();
     let (panel, dismiss) = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
         draw_context_menu(&mut op, menu, panel);
+        panels.push((panel, 12.0));
         (panel, UiAction::CloseContextMenu)
     } else if input.ui.omnibox_open {
         let height = omnibox::panel_height(input.ui).min(h);
@@ -396,6 +508,7 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
         };
         let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
         omnibox::draw_omnibox(&mut op, input, panel);
+        panels.push((panel, 14.0));
         (panel, UiAction::CloseOmnibox)
     } else if let Some(popover) = &input.ui.bookmark_popover {
         let bar = match anchor {
@@ -403,16 +516,29 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
             Anchor::Vertical => sidebar_address_rect(),
         };
         let panel = menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
+        panels.push((panel, 12.0));
         (panel, UiAction::CloseBookmarkPopover)
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
         let y = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
-        let panel = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, anchor_x, y, viewport);
+        let panel = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, (anchor_x, y), viewport, dropdowns);
+        panels.extend(dropdowns.iter().map(|p| (p.rect, 12.0)));
         (panel, UiAction::OpenBookmarkBarFolder { folder_id, anchor_x })
     } else if input.ui.menu_open {
         let vertical = matches!(anchor, Anchor::Vertical);
         let dots = if vertical { sidebar_menu_rect(h) } else { toolbar_menu_rect(w) };
-        let panel = menu::draw_menu(&mut op, input, dots, vertical, viewport);
+        let panel = menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
         (panel, UiAction::ToggleMenu)
+    } else if let Some(drag) = &input.ui.bookmark_drag {
+        let panel = drag.rect();
+        op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
+            .with_border(pal.accent_bright, 1.0).with_shadow(pal.shadow, 24.0, 8.0));
+        draw_bookmark_chip(&mut op, panel, &drag.label, &drag.monogram, 20.0);
+        let visible = crate::pages::page_intersection(panel, viewport);
+        if visible.width == 0.0 || visible.height == 0.0 {
+            return None;
+        }
+        panels.push((panel, 12.0));
+        (panel, UiAction::NoOp)
     } else {
         return None;
     };
@@ -420,7 +546,7 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
     let y0 = (panel.y - pad).max(0.0);
     let x1 = (panel.x + panel.width + pad).min(w);
     let y1 = (panel.y + panel.height + pad).min(h);
-    Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, painter: op, dismiss })
+    Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
 }
 
 const FIND_BAR_H: f32 = 38.0;
@@ -1024,7 +1150,7 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
                 (folder.name.as_str(), action, FontWeight::SemiBold)
             }
             Entry::Bookmark(bookmark) => {
-                let action = UiAction::OpenUrl(bookmark.url.clone());
+                let action = menu::bookmark_action(bookmark);
                 if p.is_hovered(&action) {
                     p.quad(row, pal.surface_hover, 7.0);
                 }
@@ -1044,7 +1170,7 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
 
 // ───────────────────────────── Contenu ─────────────────────────────
 
-fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bool) {
+fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bool, out: &mut FrameOutput) {
     let pal = p.pal;
     let tab = input.browser.active_tab_meta();
     let native_drawn = tab.is_some_and(|t| t.engine != EngineKind::WebView);
@@ -1062,7 +1188,7 @@ fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bo
             let msg = if host.is_empty() { "Chargement…".to_string() } else { format!("Chargement de {host}…") };
             p.centered(rc, &msg, 14.0, pal.text_muted, FontWeight::Medium);
         }
-        pages::draw_page(p, input, t, rc);
+        pages::draw_page(p, input, t, rc, out);
         if vertical && t.is_loading && input.ui.load_progress > 0.0 {
             let pw = (rc.width - 16.0) * input.ui.load_progress.clamp(0.05, 1.0);
             p.quad(r(rc.x + 8.0, rc.y, pw, 2.5), pal.accent_bright, 1.25);

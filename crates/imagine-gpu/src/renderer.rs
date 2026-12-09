@@ -117,19 +117,29 @@ impl GpuContext {
     pub fn new_with_window(window: Arc<winit::window::Window>) -> GpuResult<(Self, GpuSurface)> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backends();
-        let mut instance = wgpu::Instance::new(desc);
-        let surface = match instance.create_surface(window.clone()) {
-            Ok(s) => s,
-            Err(_) => {
-                // Repli : backends primaires.
-                let mut d = wgpu::InstanceDescriptor::new_without_display_handle();
-                d.backends = wgpu::Backends::PRIMARY;
-                instance = wgpu::Instance::new(d);
-                instance
-                    .create_surface(window.clone())
-                    .map_err(|e| GpuError::CreateSurface(e.to_string()))?
+        #[cfg(target_os = "windows")]
+        {
+            desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        }
+        match Self::new_with_descriptor(window.clone(), desc) {
+            Err(GpuError::CreateSurface(error)) => {
+                tracing::debug!(%error, "repli sur les backends primaires et la présentation par défaut");
+                let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+                desc.backends = wgpu::Backends::PRIMARY;
+                Self::new_with_descriptor(window, desc)
             }
-        };
+            result => result,
+        }
+    }
+
+    fn new_with_descriptor(
+        window: Arc<winit::window::Window>,
+        desc: wgpu::InstanceDescriptor,
+    ) -> GpuResult<(Self, GpuSurface)> {
+        let instance = wgpu::Instance::new(desc);
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
@@ -206,6 +216,16 @@ impl GpuContext {
             view_formats: vec![],
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        #[cfg(target_os = "windows")]
+        {
+            // DX12 crée la swapchain DirectComposition lors de la configuration de la surface.
+            let errors = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            surface.configure(&self.device, &config);
+            if let Some(error) = pollster::block_on(errors.pop()) {
+                return Err(GpuError::CreateSurface(error.to_string()));
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
         surface.configure(&self.device, &config);
 
         let viewport = Viewport::new(&self.device, &self.glyph_cache);

@@ -59,7 +59,9 @@ pub fn configure_main_window(window: &Window) {
 pub fn attach_overlay_window(parent: &Window, overlay: &Window) {
     #[cfg(target_os = "macos")]
     crate::macos::attach_overlay(parent, overlay);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    crate::windows::attach_overlay(parent, overlay);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = parent;
         overlay.set_window_level(winit::window::WindowLevel::AlwaysOnTop);
@@ -70,11 +72,27 @@ pub fn attach_overlay_window(parent: &Window, overlay: &Window) {
 pub fn detach_overlay_window(parent: &Window, overlay: &Window) {
     #[cfg(target_os = "macos")]
     crate::macos::detach_overlay(parent, overlay);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    crate::windows::detach_overlay(parent, overlay);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = parent;
         overlay.set_window_level(winit::window::WindowLevel::Normal);
     }
+}
+
+/// Limite un overlay opaque Windows à l’union des panneaux aux coins arrondis.
+/// Chaque tuple `(x, y, largeur, hauteur, rayon)` est exprimé en coordonnées logiques
+/// locales à l’overlay. Une liste vide retire le découpage.
+pub fn set_overlay_clip_regions(
+    overlay: &Window,
+    panels: &[(f32, f32, f32, f32, f32)],
+    scale: f64,
+) {
+    #[cfg(target_os = "windows")]
+    crate::windows::set_overlay_clip_regions(overlay, panels, scale);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (overlay, panels, scale);
 }
 
 /// Rend le focus clavier à l'interface Imagine (retire-le à la WebView enfant).

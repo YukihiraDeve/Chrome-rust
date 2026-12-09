@@ -1,5 +1,7 @@
 //! État d'interface (Omnibox, menu, formulaire de raccourci) et actions de clic.
 
+use std::collections::HashMap;
+
 use imagine_core::{AccentColor, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
@@ -40,6 +42,36 @@ pub enum SettingsSection {
     Downloads,
     Languages,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookmarkDragSurface {
+    Bar,
+    Manager,
+}
+
+#[derive(Debug, Clone)]
+pub struct BookmarkDragPreview {
+    pub bookmark_id: i64,
+    pub label: String,
+    pub monogram: String,
+    pub surface: BookmarkDragSurface,
+    pub cursor: (f32, f32),
+    pub grab_offset: (f32, f32),
+    pub size: (f32, f32),
+    pub target_index: Option<usize>,
+    pub target_folder_drop: Option<i64>,
+}
+
+impl BookmarkDragPreview {
+    pub fn rect(&self) -> Rect {
+        crate::draw::r(
+            self.cursor.0 - self.grab_offset.0,
+            self.cursor.1 - self.grab_offset.1,
+            self.size.0,
+            self.size.1,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +141,9 @@ pub enum UiAction {
     StopLoading,
     ToggleBookmark,
     DeleteBookmark(i64),
+    OpenBookmark { id: i64, url: String },
+    OpenEditBookmarkPopover(i64),
+    OpenBookmarkRowMenu(i64),
     DeleteHistoryEntry(i64),
     ClearHistory,
     FocusHistorySearch,
@@ -273,6 +308,11 @@ pub struct UiState {
     pub active_submenu: Option<MainSubmenu>,
     pub open_bookmark_folder: Option<(i64, f32)>,
     pub open_bookmark_subfolder: Option<i64>,
+    pub bookmark_dropdown_scroll_y: f32,
+    pub bookmark_subfolder_scroll_y: HashMap<i64, f32>,
+    pub bookmark_drag: Option<BookmarkDragPreview>,
+    pub bookmark_anim_offsets: HashMap<i64, (f32, f32)>,
+    pub bookmark_anim_surface: Option<BookmarkDragSurface>,
     pub expanded_sidebar_folders: Vec<i64>,
     pub bookmark_popover: Option<BookmarkPopoverState>,
     pub customize_open: bool,
@@ -350,10 +390,16 @@ impl UiState {
     pub fn close_all_menus(&mut self) {
         self.menu_open = false;
         self.active_submenu = None;
-        self.open_bookmark_folder = None;
-        self.open_bookmark_subfolder = None;
+        self.close_bookmark_dropdown();
         self.bookmark_popover = None;
         self.context_menu = None;
+    }
+
+    pub fn close_bookmark_dropdown(&mut self) {
+        self.open_bookmark_folder = None;
+        self.open_bookmark_subfolder = None;
+        self.bookmark_dropdown_scroll_y = 0.0;
+        self.bookmark_subfolder_scroll_y.clear();
     }
 
     /// Enregistre le survol d'une ligne ouvrante et garde les sous-menus

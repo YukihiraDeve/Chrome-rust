@@ -1,8 +1,24 @@
-//! Implémentation Windows (windows-sys).
+//! Implémentation Windows (Win32).
 
 use imagine_core::MemoryPressure;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_HWNDPARENT, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -10,14 +26,8 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use winit::window::Window;
 
 /// Mémoire privée (ou working set à défaut) d'un handle de processus.
 fn private_bytes(h: HANDLE) -> u64 {
@@ -176,17 +186,107 @@ pub fn write_clipboard_text(text: &str) -> bool {
     }
 }
 
-/// Redonne le focus clavier Win32 à la fenêtre parente (retire-le au HWND enfant WebView2).
-pub fn focus_chrome(window: &winit::window::Window) {
-    let Ok(handle) = window.window_handle() else {
+fn window_hwnd(window: &Window) -> Option<HWND> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
+        _ => None,
+    }
+}
+
+pub fn attach_overlay(parent: &Window, overlay: &Window) {
+    let (Some(owner), Some(hwnd)) = (window_hwnd(parent), window_hwnd(overlay)) else {
         return;
     };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+    // SAFETY: les HWND sont valides tant que les fenêtres vivent. L’appel est fait sur le thread UI.
+    unsafe {
+        // Le shell retire le bouton de la barre des tâches lors du masquage, avec l’ancien style.
+        let was_visible = IsWindowVisible(hwnd).as_bool();
+        if was_visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let style = (style | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) & !WS_EX_APPWINDOW.0;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as _);
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as _);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if was_visible {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+}
+
+pub fn detach_overlay(_parent: &Window, _overlay: &Window) {
+    // Win32 supprime le lien de propriété à la destruction du HWND de l’overlay.
+}
+
+pub fn set_overlay_clip_regions(
+    overlay: &Window,
+    panels: &[(f32, f32, f32, f32, f32)],
+    scale: f64,
+) {
+    let Some(hwnd) = window_hwnd(overlay) else {
+        return;
+    };
+    let to_physical = |value: f64| (value * scale).round() as i32;
+    // SAFETY: le HWND appartient à l’overlay. Les régions créées restent à notre charge
+    // jusqu’à ce que SetWindowRgn réussisse et que Windows prenne la propriété de la région finale.
+    unsafe {
+        if panels.is_empty() {
+            SetWindowRgn(hwnd, None, true);
+            return;
+        }
+
+        let mut region = HRGN::default();
+        for &(x, y, width, height, radius) in panels {
+            let (x, y) = (f64::from(x), f64::from(y));
+            let diameter = to_physical(f64::from(radius.max(0.0)) * 2.0);
+            let next = CreateRoundRectRgn(
+                to_physical(x),
+                to_physical(y),
+                to_physical(x + f64::from(width)),
+                to_physical(y + f64::from(height)),
+                diameter,
+                diameter,
+            );
+            if next.is_invalid() {
+                if !region.is_invalid() {
+                    let _ = DeleteObject(region.into());
+                }
+                return;
+            }
+            if region.is_invalid() {
+                region = next;
+            } else {
+                let result = CombineRgn(Some(region), Some(region), Some(next), RGN_OR);
+                let _ = DeleteObject(next.into());
+                if result == RGN_ERROR {
+                    let _ = DeleteObject(region.into());
+                    return;
+                }
+            }
+        }
+        if SetWindowRgn(hwnd, Some(region), true) == 0 {
+            let _ = DeleteObject(region.into());
+        }
+    }
+}
+
+/// Redonne le focus clavier Win32 à la fenêtre parente (retire-le au HWND enfant WebView2).
+pub fn focus_chrome(window: &Window) {
+    let Some(hwnd) = window_hwnd(window) else {
         return;
     };
     // SAFETY: le HWND fourni par winit est valide tant que la fenêtre vit ; SetFocus est appelé
     // depuis le thread qui possède la fenêtre (thread UI).
     unsafe {
-        SetFocus(h.hwnd.get() as *mut std::ffi::c_void);
+        SetFocus(hwnd.0);
     }
 }

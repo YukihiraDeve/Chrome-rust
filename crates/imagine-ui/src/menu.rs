@@ -9,7 +9,8 @@ use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
 
 use crate::draw::{approx_text_width, r, truncate, Painter};
-use crate::layout::RenderInput;
+use crate::layout::{BookmarkDropdownPanel, RenderInput};
+use crate::pages::{append_page_view, page_intersection, page_painter};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction};
 
 const MAIN_W: f32 = 288.0;
@@ -19,6 +20,10 @@ const ZOOM_H: f32 = 38.0;
 const PAD: f32 = 6.0;
 const SEP_H: f32 = 9.0;
 const MARGIN: f32 = 8.0;
+const FOLDER_ROW_H: f32 = 38.0;
+const FOLDER_ROW_GAP: f32 = 4.0;
+const FOLDER_PAD_Y: f32 = 10.0;
+const FOLDER_PAD_X: f32 = 12.0;
 
 enum Icon {
     Glyph(&'static str),
@@ -70,6 +75,10 @@ fn folder_item<'a>(name: &'a str, end: &'static str, action: UiAction) -> Row<'a
         end,
         action,
     }
+}
+
+pub(crate) fn bookmark_action(bookmark: &Bookmark) -> UiAction {
+    UiAction::OpenBookmark { id: bookmark.id, url: bookmark.url.clone() }
 }
 
 pub(crate) fn bookmark_label(bookmark: &Bookmark) -> &str {
@@ -587,7 +596,7 @@ fn union(a: Rect, b: Rect) -> Rect {
 }
 
 fn side_panel(
-    rows: &[Row<'_>],
+    height: f32,
     group: Rect,
     row: Rect,
     right: bool,
@@ -609,7 +618,7 @@ fn side_panel(
         return None;
     }
     let x = if right { edge } else { edge - width };
-    Some(panel_at(x, row.y - PAD, width, rows_height(rows), w, h))
+    Some(panel_at(x, row.y - PAD, width, height, w, h))
 }
 
 pub(crate) fn draw_menu(
@@ -618,6 +627,7 @@ pub(crate) fn draw_menu(
     dots: Rect,
     vertical: bool,
     viewport: Rect,
+    panels: &mut Vec<(Rect, f32)>,
 ) -> Rect {
     let (w, h) = (viewport.width, viewport.height);
     let rows = main_rows(input);
@@ -645,11 +655,13 @@ pub(crate) fn draw_menu(
         _ => input.ui.active_submenu,
     };
     let active = submenu.map(UiAction::HoverMainSubmenu);
+    panels.push((panel, 12.0));
     let anchor = draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
     if let Some((submenu, row)) = submenu.zip(anchor) {
         let rows = submenu_rows(input, submenu);
-        if let Some(side) = side_panel(&rows, panel, row, vertical, w, h) {
+        if let Some(side) = side_panel(rows_height(&rows), panel, row, vertical, w, h) {
             draw_rows(p, side, &rows, None, UiAction::KeepSubmenuOpen);
+            panels.push((side, 12.0));
             return union(panel, side);
         }
     }
@@ -679,10 +691,10 @@ fn folder_rows<'a>(input: &RenderInput<'a>, folder_id: i64, is_root: bool) -> Ve
             icon: Icon::Bookmark(extract_monogram(&bookmark.url, &bookmark.title)),
             label: bookmark_label(bookmark).into(),
             end: "",
-            action: UiAction::OpenUrl(bookmark.url.clone()),
+            action: bookmark_action(bookmark),
         });
     }
-    if is_root {
+    if is_root || count > 0 {
         if !rows.is_empty() {
             rows.push(Row::Separator);
         }
@@ -726,18 +738,108 @@ fn subfolder_path(input: &RenderInput<'_>, root: i64, mut id: i64) -> Vec<i64> {
     path
 }
 
+fn folder_row_height(row: &Row<'_>) -> f32 {
+    if matches!(row, Row::Separator) { SEP_H } else { FOLDER_ROW_H }
+}
+
+fn folder_rows_height(rows: &[Row<'_>]) -> f32 {
+    2.0 * FOLDER_PAD_Y
+        + rows.iter().map(folder_row_height).sum::<f32>()
+        + rows.len().saturating_sub(1) as f32 * FOLDER_ROW_GAP
+}
+
+fn draw_folder_rows(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    panel: &BookmarkDropdownPanel,
+    rows: &[Row<'_>],
+    active: Option<i64>,
+    scroll_y: f32,
+) -> Option<Rect> {
+    let rect = panel.rect;
+    surface(p, rect, UiAction::KeepSubmenuOpen);
+    let inset_y = FOLDER_PAD_Y.min(rect.height / 4.0);
+    let inset_x = FOLDER_PAD_X.min(rect.width / 8.0);
+    let view = r(rect.x + inset_x, rect.y + inset_y,
+        rect.width - 2.0 * inset_x, rect.height - 2.0 * inset_y);
+    let mut list = page_painter(p, input);
+    let pal = p.pal;
+    let mut y = view.y - scroll_y.clamp(0.0, panel.scroll_limit);
+    let mut anchor = None;
+    for row in rows {
+        let height = folder_row_height(row);
+        let rc = r(view.x, y, view.width, height);
+        y += height + FOLDER_ROW_GAP;
+        let visible = page_intersection(rc, view);
+        if visible.height == 0.0 {
+            continue;
+        }
+        match row {
+            Row::Item { icon, label, end, action } => {
+                let selected = active.is_some_and(|id| *action == UiAction::HoverBookmarkSubfolder(id));
+                if selected {
+                    anchor = Some(visible);
+                }
+                let remove = match action {
+                    UiAction::OpenBookmark { id, .. } => Some(UiAction::DeleteBookmark(*id)),
+                    _ => None,
+                };
+                let hovered = p.is_hovered(action) || remove.as_ref().is_some_and(|a| p.is_hovered(a));
+                if selected || hovered {
+                    list.quad(rc, if selected { pal.accent_soft } else { pal.overlay_selected }, 7.0);
+                }
+                list.hit(rc, action.clone());
+                let icon_rect = r(rc.x + 6.0, rc.y + (height - 20.0) / 2.0, 20.0, 20.0);
+                let label_x = match icon {
+                    Icon::Bookmark(mono) if rc.width >= 70.0 => {
+                        list.monogram(icon_rect, mono, 10.0);
+                        icon_rect.x + 30.0
+                    }
+                    Icon::Folder if rc.width >= 70.0 => {
+                        folder_icon(&mut list, icon_rect, pal.text_secondary);
+                        icon_rect.x + 30.0
+                    }
+                    _ => rc.x + 6.0,
+                };
+                let right = rc.x + rc.width;
+                let end_w = if (remove.is_some() && rc.width >= 70.0) || !end.is_empty() {
+                    28.0
+                } else {
+                    8.0
+                };
+                let label_w = right - end_w - label_x;
+                list.label(r(label_x, rc.y, label_w, height),
+                    &truncate(label, (label_w / 7.0).max(0.0) as usize), 13.0, pal.text_primary);
+                if let Some(action) = remove.filter(|_| hovered && rc.width >= 70.0) {
+                    let button = r(right - 25.0, rc.y + (height - 22.0) / 2.0, 22.0, 22.0);
+                    list.icon_button(button, "×", pal.text_secondary, action);
+                } else if !end.is_empty() {
+                    list.centered(r(right - 24.0, rc.y, 20.0, height), end, 13.0,
+                        pal.text_secondary, FontWeight::Medium);
+                }
+            }
+            Row::Heading(label) => list.label(rc, label, 12.0, pal.text_secondary),
+            Row::Separator => list.separator_h(rc.x, rc.y + height / 2.0, rc.width),
+            Row::Zoom(_) => {}
+        }
+    }
+    append_page_view(p, list, view);
+    anchor
+}
+
 pub(crate) fn draw_bookmark_folder_dropdown(
     p: &mut Painter,
     input: &RenderInput<'_>,
     folder_id: i64,
-    x: f32,
-    y: f32,
+    (x, y): (f32, f32),
     viewport: Rect,
+    panels: &mut Vec<BookmarkDropdownPanel>,
 ) -> Rect {
     let (w, h) = (viewport.width, viewport.height);
     let rows = folder_rows(input, folder_id, true);
     let width = MAIN_W.min((w - 2.0 * margin(w)) * if w < 400.0 { 0.68 } else { 1.0 });
-    let height = rows_height(&rows).min((h - y - margin(h)).max(1.0));
+    let available = h - y - margin(h);
+    let height = folder_rows_height(&rows).min(if available >= 58.0 { available } else { h });
     let panel = panel_at(x, y, width, height, w, h);
     let subfolder = match input.ui.hovered_action {
         Some(UiAction::HoverBookmarkSubfolder(id)) => Some(id),
@@ -745,26 +847,29 @@ pub(crate) fn draw_bookmark_folder_dropdown(
     };
     let path = subfolder.map_or_else(Vec::new, |id| subfolder_path(input, folder_id, id));
     let mut children = path.into_iter().rev().peekable();
-    let active = children
-        .peek()
-        .copied()
-        .map(UiAction::HoverBookmarkSubfolder);
-    let mut anchor = draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
+    let root = dropdown_panel(folder_id, panel, &rows);
+    let mut anchor = draw_folder_rows(p, input, &root, &rows, children.peek().copied(), input.ui.bookmark_dropdown_scroll_y);
+    panels.push(root);
     let mut group = panel;
     let right = w - panel.x - panel.width >= panel.x;
     while let Some((id, row)) = children.next().zip(anchor) {
         let rows = folder_rows(input, id, false);
-        let side = side_panel(&rows, group, row, right, w, h)
-            .or_else(|| side_panel(&rows, group, row, !right, w, h));
+        let height = folder_rows_height(&rows);
+        let side = side_panel(height, group, row, right, w, h)
+            .or_else(|| side_panel(height, group, row, !right, w, h));
         let Some(side) = side else { break };
-        let active = children
-            .peek()
-            .copied()
-            .map(UiAction::HoverBookmarkSubfolder);
-        anchor = draw_rows(p, side, &rows, active.as_ref(), UiAction::KeepSubmenuOpen);
+        let scroll = input.ui.bookmark_subfolder_scroll_y.get(&id).copied().unwrap_or_default();
+        let child = dropdown_panel(id, side, &rows);
+        anchor = draw_folder_rows(p, input, &child, &rows, children.peek().copied(), scroll);
+        panels.push(child);
         group = union(group, side);
     }
     group
+}
+
+fn dropdown_panel(folder_id: i64, rect: Rect, rows: &[Row<'_>]) -> BookmarkDropdownPanel {
+    let scroll_limit = (folder_rows_height(rows) - rect.height).max(0.0);
+    BookmarkDropdownPanel { folder_id, rect, scroll_limit }
 }
 
 pub(crate) fn draw_bookmark_popover(

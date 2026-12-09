@@ -755,7 +755,7 @@ fn has(f: &FrameOutput, a: &UiAction) -> bool {
 fn bookmarks_bar_follows_settings_on_native_and_web_pages() {
     let bookmarks = [bookmark(1, "Mon favori", BOOKMARKS_BAR_FOLDER_ID)];
     let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
-    let open = UiAction::OpenUrl(bookmarks[0].url.clone());
+    let open = crate::menu::bookmark_action(&bookmarks[0]);
     let browse = UiAction::OpenInternalPage(InternalPage::Bookmarks);
     let ui = UiState::default();
     let mut b = browser(LayoutMode::Horizontal);
@@ -805,18 +805,19 @@ fn bookmarks_bar_fits_empty_state_and_overflow_links() {
         folder: String::new(),
         folder_id: imagine_core::BOOKMARKS_BAR_FOLDER_ID,
         created_at_ms: 0,
+        position: id,
     }).collect();
     let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
     let width = 320.0;
     let f = build_frame(&RenderInput { width, data, ..test_input(&b, &ui) });
-    assert!(has(&f, &UiAction::OpenUrl(bookmarks[0].url.clone())));
-    let hidden = bookmarks.iter().filter(|b| !has(&f, &UiAction::OpenUrl(b.url.clone()))).count();
+    assert!(has(&f, &crate::menu::bookmark_action(&bookmarks[0])));
+    let hidden = bookmarks.iter().filter(|b| !has(&f, &crate::menu::bookmark_action(b))).count();
     assert!(hidden > 0);
     let more = f.main_list.texts.iter().find(|t| t.text == format!("+{hidden}")).unwrap();
     let browse = UiAction::OpenInternalPage(InternalPage::Bookmarks);
     assert_eq!(f.hit_test_main(more.x + more.max_width / 2.0, more.y + more.max_height / 2.0), Some(browse.clone()));
     assert!(f.main_list.texts.iter().any(|t| t.text == "Autres favoris"));
-    for hit in f.hit_boxes.iter().filter(|h| h.action == browse || matches!(h.action, UiAction::OpenUrl(_))) {
+    for hit in f.hit_boxes.iter().filter(|h| h.action == browse || matches!(h.action, UiAction::OpenBookmark { .. })) {
         if hit.rect.y < f.content_rect.y {
             assert!(hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= width);
         }
@@ -828,7 +829,7 @@ fn new_internal_pages_render_and_empty_states() {
     use imagine_core::{Bookmark, DownloadItem, DownloadStatus, PasswordMeta};
     use imagine_search::HistoryEntry;
     let hist = [HistoryEntry { id: 7, url: "https://www.rust-lang.org/".into(), title: "Rust".into(), visit_count: 3, last_visited_ms: 1 }];
-    let bms = [Bookmark { id: 4, url: "https://a.com/x".into(), title: "A".into(), folder: "".into(), folder_id: BOOKMARKS_BAR_FOLDER_ID, created_at_ms: 1 }];
+    let bms = [Bookmark { id: 4, url: "https://a.com/x".into(), title: "A".into(), folder: "".into(), folder_id: BOOKMARKS_BAR_FOLDER_ID, created_at_ms: 1, position: 0 }];
     let pws = [PasswordMeta { id: 9, origin: "https://a.com".into(), username: "me".into(), updated_at_ms: 1 }];
     let dls = [DownloadItem { id: 1, url: "https://a.com/f".into(), filename: "f.zip".into(), path: "/tmp/f.zip".into(), status: DownloadStatus::InProgress, started_at_ms: 1 }];
     let data = PageData { history: &hist, bookmarks: &bms, passwords: &pws, downloads: &dls, ..PageData::default() };
@@ -895,8 +896,13 @@ fn bookmarks_manager_renders_the_tree_table_and_empty_folder() {
     assert!(texts.iter().any(|t| t.text == "4" && t.x < 230.0), "compteur récursif de Rust");
     assert!(texts.iter().any(|t| t.text == "Barre de favoris ›" && t.x > 230.0));
     assert!(find(&f, &UiAction::SelectBookmarkFolder(4)).y < find(&f, &UiAction::ToggleSelectBookmark(10)).y);
+    let remove = find(&f, &UiAction::DeleteBookmark(10));
+    let more = find(&f, &UiAction::OpenBookmarkRowMenu(10));
+    assert!(remove.x + remove.width <= more.x);
+    assert_eq!(f.manager_bookmark_rects.len(), 2);
+    assert!(f.manager_folder_rects.iter().filter(|(id, _)| *id == 4).count() >= 2);
     for action in [UiAction::FocusBookmarksSearch, UiAction::ToggleSelectAllBookmarks, UiAction::ToggleSelectBookmark(10),
-        UiAction::OpenAddBookmarkModal, UiAction::OpenNewFolderModal, UiAction::OpenInternalPage(InternalPage::Import)] {
+        UiAction::DeleteBookmark(10), UiAction::OpenBookmarkRowMenu(10), UiAction::OpenAddBookmarkModal, UiAction::OpenNewFolderModal, UiAction::OpenInternalPage(InternalPage::Import)] {
         let (x, y) = center(&find(&f, &action));
         assert_eq!(f.hit_test_main(x, y), Some(action));
     }
@@ -1444,6 +1450,7 @@ fn bookmark(id: i64, title: &str, folder_id: i64) -> Bookmark {
         folder: String::new(),
         folder_id,
         created_at_ms: 0,
+        position: id,
     }
 }
 
@@ -1642,20 +1649,20 @@ fn bookmark_folders_open_nested_menus_and_expand_in_the_sidebar() {
     }).unwrap();
     ui.open_bookmark_folder = Some(open(3));
     assert_eq!(open(OTHER_BOOKMARKS_FOLDER_ID).0, OTHER_BOOKMARKS_FOLDER_ID);
-    assert!(has(&f, &UiAction::OpenUrl(bookmarks[0].url.clone())));
+    assert!(has(&f, &crate::menu::bookmark_action(&bookmarks[0])));
     let f = frame_data(&b, &ui, false, data);
-    for action in [UiAction::OpenUrl(bookmarks[1].url.clone()), UiAction::HoverBookmarkSubfolder(4),
+    for action in [crate::menu::bookmark_action(&bookmarks[1]), UiAction::HoverBookmarkSubfolder(4),
         UiAction::OpenFolderInTabs(3), UiAction::OpenFolderInNewWindow(3)] {
         assert_overlay_click(&f, &action);
     }
     assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Ouvrir les 1 favoris"));
     ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(4)));
     let f = frame_data(&b, &ui, false, data);
-    assert_overlay_click(&f, &UiAction::OpenUrl(bookmarks[2].url.clone()));
+    assert_overlay_click(&f, &crate::menu::bookmark_action(&bookmarks[2]));
     assert_overlay_click(&f, &UiAction::HoverBookmarkSubfolder(5));
     ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(5)));
     let f = frame_data(&b, &ui, false, data);
-    assert_overlay_click(&f, &UiAction::OpenUrl(bookmarks[3].url.clone()));
+    assert_overlay_click(&f, &crate::menu::bookmark_action(&bookmarks[3]));
 
     ui.close_all_menus();
     b.settings.layout = LayoutMode::Vertical;
@@ -1667,10 +1674,110 @@ fn bookmark_folders_open_nested_menus_and_expand_in_the_sidebar() {
     let f = frame_data(&b, &ui, false, data);
     let root = find(&f, &UiAction::ToggleSidebarFolder(3));
     let child = find(&f, &UiAction::ToggleSidebarFolder(4));
-    let nested = find(&f, &UiAction::OpenUrl(bookmarks[3].url.clone()));
+    let nested = find(&f, &crate::menu::bookmark_action(&bookmarks[3]));
     let tab = find(&f, &UiAction::ActivateTab(TabId(1)));
     assert!(root.y < child.y && child.y < nested.y && nested.y < tab.y);
     assert!(f.main_list.texts.iter().any(|t| t.text == "▾"));
+}
+
+#[test]
+fn opaque_menu_tracks_each_panel_in_overlay_coordinates() {
+    let b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState { menu_open: true, active_submenu: Some(MainSubmenu::History), ..UiState::default() };
+    let f = build_frame(&RenderInput { overlay_opaque: true, inline_overlay: false, ..test_input(&b, &ui) });
+    let overlay = f.overlay_rect.unwrap();
+    let [(main, 12.0), (side, 12.0)] = f.overlay_panels.as_slice() else {
+        panic!("Deux panneaux attendus, reçu {:?}", f.overlay_panels);
+    };
+    assert_eq!(side.x, 0.0);
+    assert_eq!(side.x + side.width, main.x);
+    assert_eq!(main.y, 0.0);
+    assert!(side.y > main.y && side.height < main.height);
+    assert_eq!(main.x + main.width, overlay.width);
+    assert_eq!(main.height, overlay.height);
+    assert_overlay_click(&f, &UiAction::OpenInternalPage(InternalPage::History));
+
+    ui.active_submenu = None;
+    let f = build_frame(&RenderInput { inline_overlay: false, ..test_input(&b, &ui) });
+    let origin = f.overlay_rect.unwrap();
+    let panel = f.overlay_panel_rect.unwrap();
+    assert_eq!(f.overlay_panels[0], (Rect { x: panel.x - origin.x, y: panel.y - origin.y, ..panel }, 12.0));
+}
+
+#[test]
+fn bookmark_dropdown_keeps_row_size_scrolls_to_the_footer_and_exposes_delete() {
+    let b = browser(LayoutMode::Horizontal);
+    let bookmarks: Vec<_> = (1..=24).map(|id| bookmark(id, "Documentation", OTHER_BOOKMARKS_FOLDER_ID)).collect();
+    let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
+    let open = |i: usize| crate::menu::bookmark_action(&bookmarks[i]);
+    let mut ui = UiState {
+        open_bookmark_folder: Some((OTHER_BOOKMARKS_FOLDER_ID, 980.0)),
+        hovered_action: Some(open(0)),
+        ..UiState::default()
+    };
+    let f = frame_data(&b, &ui, false, data);
+    let a = assert_overlay_click(&f, &open(0));
+    let b_row = assert_overlay_click(&f, &open(1));
+    assert_eq!(a.height, 38.0);
+    assert_eq!(b_row.y - a.y, 42.0);
+    let remove = assert_overlay_click(&f, &UiAction::DeleteBookmark(1));
+    assert_eq!((remove.width, remove.height), (22.0, 22.0));
+    let overlay_list = f.overlay_list.as_ref().unwrap();
+    assert!(overlay_list.texts.iter().any(|text| text.text == "×"));
+    assert!(overlay_list.quads.iter().any(|quad| quad.width == 20.0 && quad.height == 20.0));
+    assert!(!f.overlay_hit_boxes.iter().any(|hit| hit.action == open(23)));
+
+    ui.bookmark_dropdown_scroll_y = f.bookmark_dropdown_panels[0].scroll_limit;
+    ui.hovered_action = None;
+    let f = frame_data(&b, &ui, false, data);
+    assert!(!f.overlay_hit_boxes.iter().any(|hit| hit.action == open(0)));
+    assert_overlay_click(&f, &open(23));
+    assert_overlay_click(&f, &UiAction::OpenFolderInTabs(OTHER_BOOKMARKS_FOLDER_ID));
+    let footer = assert_overlay_click(&f, &UiAction::OpenFolderInNewWindow(OTHER_BOOKMARKS_FOLDER_ID));
+    let panel = f.bookmark_dropdown_panels[0].rect;
+    assert!(footer.y + footer.height < panel.y + panel.height);
+    ui.close_all_menus();
+    assert_eq!(ui.bookmark_dropdown_scroll_y, 0.0);
+}
+
+#[test]
+fn bookmark_drag_keeps_rest_geometry_and_draws_the_card_above_both_surfaces() {
+    use crate::{BookmarkDragPreview, BookmarkDragSurface};
+
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let bookmarks = [bookmark(1, "A", BOOKMARKS_BAR_FOLDER_ID), bookmark(2, "B", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
+    let base = frame_data(&b, &UiState::default(), true, data);
+    for surface in [BookmarkDragSurface::Bar, BookmarkDragSurface::Manager] {
+        let rows = |f: &FrameOutput| match surface {
+            BookmarkDragSurface::Bar => f.bookmark_bar_rects.clone(),
+            BookmarkDragSurface::Manager => f.manager_bookmark_rects.clone(),
+        };
+        let rest = rows(&base);
+        let source = rest[0].1;
+        let (dx, dy) = if surface == BookmarkDragSurface::Bar { (-10.0, 0.0) } else { (0.0, -10.0) };
+        let ui = UiState {
+            bookmark_drag: Some(BookmarkDragPreview {
+                bookmark_id: 1, label: "A".into(), monogram: "A".into(), surface,
+                cursor: (500.0, 300.0), grab_offset: (4.0, 4.0),
+                size: (source.width, source.height), target_index: Some(1), target_folder_drop: None,
+            }),
+            bookmark_anim_surface: Some(surface),
+            bookmark_anim_offsets: [(2, (dx, dy))].into(),
+            ..UiState::default()
+        };
+        let f = frame_data(&b, &ui, true, data);
+        assert_eq!(rows(&f), rest);
+        let bookmark_hit = |id, rect: Rect| f.hit_boxes.iter().any(|hit| {
+            matches!(hit.action, UiAction::OpenBookmark { id: found, .. } if found == id)
+                && hit.rect.x == rect.x && hit.rect.y == rect.y
+        });
+        assert!(!bookmark_hit(1, rest[0].1));
+        let other = rest[1].1;
+        assert!(bookmark_hit(2, Rect { x: other.x + dx, y: other.y + dy, ..other }));
+        assert!(f.main_list.overlay_quads.iter().any(|quad| quad.x == 496.0 && quad.y == 296.0));
+    }
 }
 
 fn popover_state() -> BookmarkPopoverState {

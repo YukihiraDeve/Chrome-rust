@@ -16,8 +16,8 @@ use imagine_platform::{
 };
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
-use imagine_ui::{build_frame, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
-use winit::dpi::{LogicalSize, PhysicalPosition, Position};
+use imagine_ui::{build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
+use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -41,6 +41,7 @@ use drag::{contains, DragKind, PointerDrag};
 
 const MEMORY_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_INTERVAL: Duration = Duration::from_secs(30);
+const TICK_ANIM: Duration = Duration::from_millis(16);
 const TICK_ACTIVE: Duration = Duration::from_millis(100);
 const TICK_LOADING: Duration = Duration::from_millis(33);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
@@ -58,13 +59,20 @@ fn origin_of(url: &str) -> String {
     format!("{scheme}://{host}")
 }
 
+fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> f32 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, y) => y * 48.0,
+        MouseScrollDelta::PixelDelta(position) => position.to_logical::<f32>(scale).y,
+    }
+}
+
 fn update_hover(ui: &mut UiState, hover: Option<UiAction>, over_parent_folder: bool) -> bool {
     let previous = (ui.active_submenu, ui.open_bookmark_subfolder);
     let hover_changed = ui.hovered_action != hover;
     ui.set_hovered_action(hover);
     if over_parent_folder && matches!(
         ui.hovered_action,
-        Some(UiAction::OpenUrl(_) | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_))
+        Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_) | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_))
     ) {
         ui.open_bookmark_subfolder = None;
     }
@@ -182,6 +190,10 @@ struct OverlayWin {
     window: Arc<Window>,
     rect: Rect,
     pos: PhysicalPosition<i32>,
+    scale: f64,
+    clip_panels: Vec<(f32, f32, f32, f32, f32)>,
+    #[cfg(not(target_os = "windows"))]
+    pointer_passthrough: bool,
 }
 
 /// Ressources et préférences communes à toutes les fenêtres.
@@ -247,6 +259,8 @@ struct WinState {
     detected_browsers: Vec<DetectedBrowser>,
     detected_scanned: bool,
     toast_until: Option<Instant>,
+    bookmark_anim_targets: HashMap<i64, (f32, f32)>,
+    bookmark_anim_tick: Option<Instant>,
 }
 
 struct ContentFullscreen {
@@ -298,11 +312,11 @@ impl<'a> WindowContext<'a> {
             ui.page_scroll_y = 0.0;
         }
         if ui.open_bookmark_folder.is_some_and(|(id, _)| !has_folder(id)) {
-            ui.open_bookmark_folder = None;
-            ui.open_bookmark_subfolder = None;
+            ui.close_bookmark_dropdown();
         }
         if ui.open_bookmark_subfolder.is_some_and(|id| !has_folder(id)) {
             ui.open_bookmark_subfolder = None;
+            ui.bookmark_subfolder_scroll_y.clear();
         }
         if let Some(popover) = ui.bookmark_popover.as_mut() {
             if !bookmarks.iter().any(|bookmark| bookmark.id == popover.bookmark_id) {
@@ -608,6 +622,7 @@ impl<'a> WindowContext<'a> {
     // ---------- Boucle ----------
 
     fn tick(&mut self) -> Duration {
+        let animating = self.win.tick_bookmark_animation();
         if self.win.toast_until.is_some_and(|t| Instant::now() >= t) {
             self.win.toast_until = None;
             self.win.ui.toast = None;
@@ -641,7 +656,7 @@ impl<'a> WindowContext<'a> {
             self.win.window.request_redraw();
         }
         let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        if loading { TICK_LOADING } else if busy { TICK_ACTIVE } else { TICK_IDLE }
+        if animating { TICK_ANIM } else if loading { TICK_LOADING } else if busy { TICK_ACTIVE } else { TICK_IDLE }
     }
 
     fn hibernate_background(&mut self) -> usize {
@@ -703,6 +718,10 @@ impl<'a> WindowContext<'a> {
             WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) | WindowEvent::Moved(_) => {
                 self.win.dirty = true;
             }
+            WindowEvent::Focused(false) if self.win.ui.bookmark_drag.is_some() => {
+                self.shared.pointer_drag = None;
+                self.win.cancel_bookmark_drag();
+            }
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
@@ -715,7 +734,9 @@ impl<'a> WindowContext<'a> {
                     Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
                     None => CursorIcon::Default,
                 });
-                self.set_hover(direction.is_none().then(|| self.hit_main()).flatten(), false);
+                if self.win.ui.bookmark_drag.is_none() {
+                    self.set_hover(direction.is_none().then(|| self.hit_main()).flatten(), false);
+                }
             }
             WindowEvent::CursorLeft { .. } => self.set_hover(None, false),
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
@@ -725,10 +746,14 @@ impl<'a> WindowContext<'a> {
                 self.on_right_click(other_windows);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let dy = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 48.0,
-                    MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                };
+                let dy = scroll_delta(delta, self.win.window.scale_factor());
+                // Sur Windows, la molette peut être envoyée à la fenêtre qui conserve le focus.
+                let point = self.win.last_overlay_pos.and_then(|_| self.win.last_frame.as_ref()?.overlay_rect)
+                    .map_or(self.win.cursor, |r| (r.x + self.win.overlay_cursor.0, r.y + self.win.overlay_cursor.1));
+                if self.scroll_bookmark_dropdown(point, dy) {
+                    self.win.window.request_redraw();
+                    return;
+                }
                 if let Some(panel) = self.win.last_frame.as_ref().and_then(|frame| frame.customize_panel_rect)
                     .filter(|panel| self.win.ui.customize_open && contains(*panel, self.win.cursor))
                 {
@@ -795,6 +820,16 @@ impl<'a> WindowContext<'a> {
                 let Some(tab) = self.win.browser.active_tab_meta() else { return };
                 DragKind::UrlBadge { url: tab.url.clone(), title: tab.title.clone() }
             }
+            Some(action @ UiAction::OpenBookmark { id, .. }) => {
+                let Some(preview) = self.bookmark_drag_preview(id) else {
+                    self.dispatch(action);
+                    return;
+                };
+                self.win.ui.bookmarks_search_focused = false;
+                self.win.ui.settings_search_focused = false;
+                imagine_platform::focus_chrome(&self.win.window);
+                DragKind::Bookmark { preview, tab: self.win.browser.active_tab }
+            }
             Some(action) => {
                 self.dispatch(action);
                 return;
@@ -809,6 +844,38 @@ impl<'a> WindowContext<'a> {
             }
         };
         self.shared.pointer_drag = Some(PointerDrag::new(self.win.key, self.win.cursor, kind));
+    }
+
+    fn bookmark_drag_preview(&self, id: i64) -> Option<imagine_ui::BookmarkDragPreview> {
+        let frame = self.win.last_frame.as_ref()?;
+        let cursor = self.win.cursor;
+        let bookmark = self.shared.bookmarks.iter().find(|b| b.id == id)?;
+        let (surface, rect) = [BookmarkDragSurface::Bar, BookmarkDragSurface::Manager]
+            .into_iter().find_map(|surface| {
+                let area = drag::BookmarkDropArea::new(frame, surface);
+                let rest = area.rows.iter().find(|(row_id, _)| *row_id == id)?.1;
+                let mut drawn = rest;
+                if self.win.ui.bookmark_anim_surface == Some(surface) {
+                    if let Some(&(x, y)) = self.win.ui.bookmark_anim_offsets.get(&id) {
+                        drawn.x += x;
+                        drawn.y += y;
+                    }
+                }
+                contains(drawn, cursor).then_some((surface, drawn))
+            })?;
+        let width = if surface == BookmarkDragSurface::Manager { rect.width.min(320.0) } else { rect.width };
+        let grab_x = (cursor.0 - rect.x).min(width - 1.0).max(0.0);
+        Some(imagine_ui::BookmarkDragPreview {
+            bookmark_id: id,
+            label: if bookmark.title.is_empty() { bookmark.url.clone() } else { bookmark.title.clone() },
+            monogram: imagine_core::extract_monogram(&bookmark.url, &bookmark.title),
+            surface,
+            cursor,
+            grab_offset: (grab_x, cursor.1 - rect.y),
+            size: (width, rect.height),
+            target_index: None,
+            target_folder_drop: None,
+        })
     }
 
     fn left_press_action(&self) -> Option<UiAction> {
@@ -834,28 +901,102 @@ impl<'a> WindowContext<'a> {
         }
         imagine_platform::focus_chrome(&self.win.window);
         let (x, y) = self.win.cursor;
-        let hit = self.win.last_frame.as_ref().and_then(|f| f.hit_test_main(x, y));
+        let hit = self.win.last_frame.as_ref().and_then(|frame| {
+            if self.win.ui.open_bookmark_folder.is_some()
+                && !frame.bookmark_dropdown_panels.iter().any(|panel| contains(panel.rect, (x, y)))
+            {
+                frame.hit_boxes.iter().rfind(|hit| contains(hit.rect, (x, y)))
+                    .map(|hit| hit.action.clone())
+            } else {
+                frame.hit_test_main(x, y)
+            }
+        });
         if hit == Some(UiAction::CloseContextMenu) {
             // Menu déjà ouvert : le fond (mode inline) ne fait que le refermer.
             self.win.ui.close_context_menu();
             self.win.dirty = true;
             return;
         }
-        let items = match hit {
-            _ if self.active_page() == Some(InternalPage::Bookmarks)
-                && !self.win.ui.bookmarks_selected_ids.is_empty() =>
-            {
-                ctxmenu::bookmarks_selection_menu(self.win.ui.bookmarks_selected_ids.len())
+        let items = self.context_items(hit, (x, y), other_windows);
+        self.open_context_menu((x, y), items);
+    }
+
+    fn context_items(
+        &self, hit: Option<UiAction>, point: (f32, f32), other_windows: &[(u32, String)],
+    ) -> Vec<imagine_ui::ContextMenuItem> {
+        let selection = &self.win.ui.bookmarks_selected_ids;
+        let manager = self.active_page() == Some(InternalPage::Bookmarks);
+        let bookmark_items = |id, url: &str| {
+            let manager_row = manager && self.win.last_frame.as_ref().is_some_and(|frame| {
+                contains(frame.manager_bookmark_drop_rect, point)
+                    && !frame.bookmark_dropdown_panels.iter().any(|panel| contains(panel.rect, point))
+            });
+            if manager_row && selection.contains(&id) {
+                ctxmenu::bookmarks_selection_menu(selection.len())
+            } else {
+                ctxmenu::bookmark_item_menu(id, url)
+            }
+        };
+        match hit {
+            Some(UiAction::OpenBookmarkBarFolder { folder_id, .. }
+                | UiAction::SelectBookmarkFolder(folder_id)
+                | UiAction::ToggleSidebarFolder(folder_id)
+                | UiAction::HoverBookmarkSubfolder(folder_id)) => {
+                let can_delete = ![imagine_core::BOOKMARKS_BAR_FOLDER_ID, imagine_core::OTHER_BOOKMARKS_FOLDER_ID].contains(&folder_id);
+                ctxmenu::bookmark_folder_menu(folder_id, can_delete)
+            }
+            Some(UiAction::OpenBookmark { id, url }) => bookmark_items(id, &url),
+            Some(UiAction::DeleteBookmark(id) | UiAction::ToggleSelectBookmark(id) | UiAction::OpenBookmarkRowMenu(id)) => {
+                self.shared.bookmarks.iter().find(|b| b.id == id)
+                    .map_or_else(Vec::new, |b| bookmark_items(id, &b.url))
             }
             Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => ctxmenu::tab_menu(&self.win.browser, id, other_windows),
             Some(UiAction::OpenOmnibox | UiAction::DragCurrentUrl) => ctxmenu::omnibox_menu(&self.win.browser),
             Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.win.browser, &url),
+            _ if manager && !selection.is_empty() => ctxmenu::bookmarks_selection_menu(selection.len()),
             _ => ctxmenu::page_menu(&self.win.browser),
-        };
-        if !items.is_empty() {
+        }
+    }
+
+    fn open_context_menu(&mut self, (x, y): (f32, f32), items: Vec<imagine_ui::ContextMenuItem>) {
+        if !items.is_empty() && self.save_bookmark_popover() {
+            self.win.ui.move_bookmarks_menu_open = false;
             self.win.ui.open_context_menu(ContextMenuState { x, y, items });
+            self.win.ui.hovered_action = None;
             self.win.dirty = true;
         }
+    }
+
+    fn scroll_bookmark_dropdown(&mut self, point: (f32, f32), dy: f32) -> bool {
+        let Some((root, _)) = self.win.ui.open_bookmark_folder else { return false };
+        let Some(panel) = self.win.last_frame.as_ref().and_then(|frame| {
+            frame.bookmark_dropdown_panels.iter().rfind(|panel| contains(panel.rect, point))
+        }).copied() else { return false };
+        let value = if panel.folder_id == root {
+            &mut self.win.ui.bookmark_dropdown_scroll_y
+        } else {
+            self.win.ui.bookmark_subfolder_scroll_y.entry(panel.folder_id).or_default()
+        };
+        let scroll = (value.clamp(0.0, panel.scroll_limit) - dy).clamp(0.0, panel.scroll_limit);
+        if *value != scroll {
+            *value = scroll;
+            self.win.ui.open_bookmark_subfolder = (panel.folder_id != root).then_some(panel.folder_id);
+            self.retain_open_subfolder_scroll();
+            self.win.ui.hovered_action = None;
+            self.win.dirty = true;
+        }
+        true
+    }
+
+    fn retain_open_subfolder_scroll(&mut self) {
+        let ui = &mut self.win.ui;
+        let mut open = ui.open_bookmark_subfolder;
+        let mut path = Vec::new();
+        while let Some(id) = open.filter(|id| !path.contains(id)) {
+            path.push(id);
+            open = self.shared.bookmark_folders.iter().find(|folder| folder.id == id).and_then(|folder| folder.parent_id);
+        }
+        ui.bookmark_subfolder_scroll_y.retain(|id, _| path.contains(id));
     }
 
     fn overlay_event(&mut self, event: WindowEvent) {
@@ -864,24 +1005,39 @@ impl<'a> WindowContext<'a> {
             WindowEvent::CursorMoved { position, .. } => {
                 self.win.last_overlay_pos = Some(position);
                 if let Some(o) = &self.win.overlay {
-                    self.win.overlay_cursor = self.logical(position, &o.window);
+                    self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
                 let hover = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
                 self.set_hover(hover, true);
             }
-            WindowEvent::CursorLeft { .. } => self.set_hover(None, true),
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                if let Some(o) = &self.win.overlay {
-                    // Le curseur peut ne pas avoir été rafraîchi avant le clic.
-                    if let Some(p) = self.win.last_overlay_pos {
-                        self.win.overlay_cursor = self.logical(p, &o.window);
-                    }
+            WindowEvent::CursorLeft { .. } => {
+                self.win.last_overlay_pos = None;
+                self.set_hover(None, true);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
+                if matches!(button, MouseButton::Left | MouseButton::Right) =>
+            {
+                if let (Some(o), Some(position)) = (&self.win.overlay, self.win.last_overlay_pos) {
+                    self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
-                let hit = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
-                if let Some(action) = hit {
+                let (x, y) = self.win.overlay_cursor;
+                let hit = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(x, y));
+                if button == MouseButton::Right {
+                    if let Some(rect) = self.win.last_frame.as_ref().and_then(|frame| frame.overlay_rect) {
+                        let point = (rect.x + x, rect.y + y);
+                        let items = self.context_items(hit, point, &[]);
+                        self.open_context_menu(point, items);
+                    }
+                } else if let Some(action) = hit {
                     self.dispatch(action);
                 } else {
                     self.dismiss_popups();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if let (Some(o), Some(rect)) = (&self.win.overlay, self.win.last_frame.as_ref().and_then(|f| f.overlay_rect)) {
+                    let (x, y) = self.win.overlay_cursor;
+                    self.scroll_bookmark_dropdown((rect.x + x, rect.y + y), scroll_delta(delta, o.scale));
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
@@ -894,24 +1050,30 @@ impl<'a> WindowContext<'a> {
     }
 
     fn set_hover(&mut self, hover: Option<UiAction>, overlay: bool) {
-        let over_parent_folder = self.win.ui.open_bookmark_folder.is_some_and(|(id, _)| {
-            self.win.last_frame.as_ref().is_some_and(|frame| {
-                let (hits, point) = if overlay {
-                    (&frame.overlay_hit_boxes, self.win.overlay_cursor)
-                } else {
-                    (&frame.hit_boxes, self.win.cursor)
-                };
-                // Le bouton « Ouvrir les N favoris » appartient uniquement au panneau racine.
-                hits.iter().rposition(|hit| hit.action == UiAction::OpenFolderInTabs(id))
-                    .and_then(|button| {
-                        let rect = hits[button].rect;
-                        hits[..button].iter().rfind(|hit| hit.action == UiAction::NoOp
-                            && contains(hit.rect, (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)))
-                    })
-                    .is_some_and(|panel| contains(panel.rect, point))
-            })
+        let mut point = self.win.cursor;
+        let panel_id = self.win.last_frame.as_ref().and_then(|frame| {
+            if overlay {
+                let rect = frame.overlay_rect?;
+                point = (rect.x + self.win.overlay_cursor.0, rect.y + self.win.overlay_cursor.1);
+            }
+            frame.bookmark_dropdown_panels.iter().rfind(|panel| contains(panel.rect, point)).map(|panel| panel.folder_id)
         });
+        let previous = self.win.ui.open_bookmark_subfolder;
+        let root = self.win.ui.open_bookmark_folder.map(|(id, _)| id);
+        let over_parent_folder = panel_id.is_some() && panel_id == root;
         self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder);
+        if matches!(self.win.ui.hovered_action,
+            Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_)
+                | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_)))
+        {
+            if let Some(id) = panel_id.filter(|id| Some(*id) != root) {
+                self.win.ui.open_bookmark_subfolder = Some(id);
+            }
+        }
+        if previous != self.win.ui.open_bookmark_subfolder {
+            self.retain_open_subfolder_scroll();
+            self.win.dirty = true;
+        }
     }
 
     fn dismiss_popups(&mut self) {
@@ -961,7 +1123,7 @@ impl<'a> WindowContext<'a> {
                     self.dispatch(UiAction::CopySelectedBookmarksUrls);
                     return;
                 }
-                Some(EditCmd::Delete) if self.win.modifiers.is_empty() => {
+                Some(EditCmd::Delete | EditCmd::Backspace) if self.win.modifiers.is_empty() => {
                     self.dispatch(UiAction::DeleteSelectedBookmarks);
                     return;
                 }
@@ -1411,6 +1573,7 @@ impl<'a> WindowContext<'a> {
                 | UiAction::FocusSettingsSearch
                 | UiAction::FocusBookmarksSearch
                 | UiAction::OpenBookmarkPopover
+                | UiAction::OpenEditBookmarkPopover(_)
                 | UiAction::ToggleBookmark
                 | UiAction::OpenAddBookmarkModal
                 | UiAction::OpenNewFolderModal
@@ -1429,7 +1592,8 @@ impl<'a> WindowContext<'a> {
             | UiAction::HoverMainSubmenu(_) | UiAction::KeepSubmenuOpen
             | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom);
         let keep_folder = matches!(action, UiAction::NoOp | UiAction::KeepSubmenuOpen
-            | UiAction::OpenBookmarkBarFolder { .. } | UiAction::HoverBookmarkSubfolder(_));
+            | UiAction::OpenBookmarkBarFolder { .. } | UiAction::HoverBookmarkSubfolder(_)
+            | UiAction::DeleteBookmark(_));
         if self.win.ui.bookmark_popover.is_some()
             && !matches!(action, UiAction::NoOp | UiAction::CloseBookmarkPopover | UiAction::RemovePopoverBookmark
                 | UiAction::TogglePopoverFolderMenu | UiAction::SetPopoverBookmarkFolder(_) | UiAction::OpenBookmarkPopover)
@@ -1448,11 +1612,11 @@ impl<'a> WindowContext<'a> {
             self.win.ui.hovered_action = None;
         }
         if self.win.ui.open_bookmark_folder.is_some() && !keep_folder {
-            self.win.ui.open_bookmark_folder = None;
-            self.win.ui.open_bookmark_subfolder = None;
+            self.win.ui.close_bookmark_dropdown();
             self.win.ui.hovered_action = None;
         }
         if matches!(action, UiAction::ToggleSelectBookmark(_) | UiAction::ToggleSelectAllBookmarks
+            | UiAction::OpenEditBookmarkPopover(_) | UiAction::OpenBookmarkRowMenu(_)
             | UiAction::OpenAddBookmarkModal | UiAction::OpenNewFolderModal)
         {
             self.win.ui.bookmarks_search_focused = false;
@@ -1532,7 +1696,7 @@ impl<'a> WindowContext<'a> {
                 self.win.dirty = true;
                 self.win.window.request_redraw();
             }
-            UiAction::OpenUrl(url) => self.navigate_active(&url),
+            UiAction::OpenUrl(url) | UiAction::OpenBookmark { url, .. } => self.navigate_active(&url),
             UiAction::OpenAddShortcut => self.win.ui.open_add_shortcut(),
             UiAction::SubmitAddShortcut => {
                 let (t, u) = (self.win.ui.add_shortcut_title.clone(), self.win.ui.add_shortcut_url.clone());
@@ -1666,7 +1830,14 @@ impl<'a> WindowContext<'a> {
                     self.open_bookmark_popover(now);
                 }
             }
+            UiAction::OpenEditBookmarkPopover(id) => self.open_edit_bookmark_popover(id),
+            UiAction::OpenBookmarkRowMenu(id) => {
+                if let Some(bookmark) = self.shared.bookmarks.iter().find(|b| b.id == id) {
+                    self.open_context_menu(self.win.cursor, ctxmenu::bookmark_item_menu(id, &bookmark.url));
+                }
+            }
             UiAction::DeleteBookmark(id) => {
+                self.win.ui.hovered_action = None;
                 let result = self.shared.storage.remove_bookmark(id);
                 self.bookmark_result(result);
             }
@@ -1924,7 +2095,10 @@ impl<'a> WindowContext<'a> {
                 self.win.close_popups();
                 self.win.ui.open_bookmark_folder = open.then_some((folder_id, anchor_x));
             }
-            UiAction::HoverBookmarkSubfolder(id) => self.win.ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(id))),
+            UiAction::HoverBookmarkSubfolder(id) => {
+                self.win.ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(id)));
+                self.retain_open_subfolder_scroll();
+            }
             UiAction::OpenFolderInTabs(id) => self.open_folder_urls(id, false, now),
             UiAction::OpenFolderInNewWindow(id) => self.open_folder_urls(id, true, now),
             UiAction::ToggleSidebarFolder(id) => toggle_id(&mut self.win.ui.expanded_sidebar_folders, id),
@@ -2217,38 +2391,39 @@ impl<'a> WindowContext<'a> {
         // l'omnibox et le menu utilisent l'overlay.
         let wants_overlay = !self.win.ui.content_fullscreen && self.win.wants_overlay();
         let active_is_webview = self.shared.tabs.active_is_webview(&self.win.browser);
-        let use_window = wants_overlay && active_is_webview && !self.win.overlay_failed;
-        let mut inline = wants_overlay && !use_window;
+        let drag_overlay = self.win.ui.bookmark_drag.is_some() && !wants_overlay;
+        let use_window = (wants_overlay || drag_overlay) && active_is_webview && !self.win.overlay_failed;
+        let mut inline = !use_window;
         let mut out = self.build(inline, w, h);
 
         if use_window {
             let was_opaque = self.win.overlay_opaque;
-            let mut ok = match (out.overlay_rect, out.overlay_panel_rect) {
-                (Some(rect), Some(panel)) => self.ensure_overlay(el, rect, panel, scale),
-                _ => false,
-            };
+            let mut ok = out.overlay_rect.is_some_and(|rect| {
+                self.ensure_overlay(el, rect, &out.overlay_panels, scale, drag_overlay)
+            });
             if ok && self.win.overlay_opaque != was_opaque {
                 // Surface non transparente détectée : recadre la fenêtre exactement sur le panneau.
                 out = self.build(inline, w, h);
-                ok = match (out.overlay_rect, out.overlay_panel_rect) {
-                    (Some(rect), Some(panel)) => self.ensure_overlay(el, rect, panel, scale),
-                    _ => false,
-                };
+                ok = out.overlay_rect.is_some_and(|rect| {
+                    self.ensure_overlay(el, rect, &out.overlay_panels, scale, drag_overlay)
+                });
             }
-            if !ok {
+            if !ok && (!drag_overlay || out.overlay_rect.is_some()) {
                 // Repli garanti : rendu inline, WebView masquée le temps de l'overlay.
                 tracing::warn!("overlay transparent indisponible, repli en rendu inline");
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
                 inline = true;
                 out = self.build(inline, w, h);
+            } else if !ok {
+                self.destroy_overlay();
             }
         } else {
             self.destroy_overlay();
         }
 
         // Repli inline (échec de création de la fenêtre overlay) : la WebView native couvrirait l'overlay.
-        let hide = wants_overlay && active_is_webview && inline;
+        let hide = (wants_overlay || drag_overlay) && active_is_webview && inline;
         let key = self.win.key;
         let owner = &self.shared.owner;
         self.shared.tabs.sync_active(
@@ -2279,20 +2454,40 @@ impl<'a> WindowContext<'a> {
         main_res.map_err(|e| e.to_string())
     }
 
-    fn ensure_overlay(&mut self, el: &ActiveEventLoop, rect: Rect, _panel_rect: Rect, scale: f64) -> bool {
-        // `rect` == `_panel_rect` quand la fenêtre est opaque (aucune marge d'ombre).
+    fn ensure_overlay(
+        &mut self, el: &ActiveEventLoop, rect: Rect, panels: &[(Rect, f32)], scale: f64,
+        pointer_passthrough: bool,
+    ) -> bool {
         let Ok(ip) = self.win.window.inner_position() else { return false };
         let pos = PhysicalPosition::new(
             ip.x + (f64::from(rect.x) * scale).round() as i32,
             ip.y + (f64::from(rect.y) * scale).round() as i32,
         );
-        let (pw, ph) = ((f64::from(rect.width) * scale).ceil() as u32, (f64::from(rect.height) * scale).ceil() as u32);
+        let size = PhysicalSize::new(
+            (f64::from(rect.width) * scale).ceil() as u32,
+            (f64::from(rect.height) * scale).ceil() as u32,
+        );
+        let clip_panels = || panels.iter().map(|(r, radius)| (r.x, r.y, r.width, r.height, *radius)).collect::<Vec<_>>();
         if let Some(o) = self.win.overlay.as_mut() {
-            if o.rect != rect {
-                let _ = o.window.request_inner_size(LogicalSize::new(f64::from(rect.width), f64::from(rect.height)));
-                self.shared.gpu.resize_surface(&mut o.surface, pw, ph);
-                o.rect = rect;
+            let scale_changed = o.scale != scale;
+            if o.rect.width != rect.width || o.rect.height != rect.height || scale_changed {
+                let _ = o.window.request_inner_size(size);
+                self.shared.gpu.resize_surface(&mut o.surface, size.width, size.height);
             }
+            if self.win.overlay_opaque {
+                let panels = clip_panels();
+                if scale_changed || o.clip_panels != panels {
+                    imagine_platform::set_overlay_clip_regions(&o.window, &panels, scale);
+                    o.clip_panels = panels;
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            if o.pointer_passthrough != pointer_passthrough {
+                let _ = o.window.set_cursor_hittest(!pointer_passthrough);
+                o.pointer_passthrough = pointer_passthrough;
+            }
+            o.rect = rect;
+            o.scale = scale;
             if o.pos != pos {
                 o.window.set_outer_position(Position::Physical(pos));
                 o.pos = pos;
@@ -2305,8 +2500,19 @@ impl<'a> WindowContext<'a> {
             .with_transparent(true)
             .with_resizable(false)
             .with_active(false)
-            .with_inner_size(LogicalSize::new(f64::from(rect.width), f64::from(rect.height)))
+            .with_inner_size(size)
             .with_position(Position::Physical(pos));
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+            let Ok(handle) = self.win.window.window_handle() else { return false };
+            let RawWindowHandle::Win32(raw) = handle.as_raw() else { return false };
+            attrs.with_skip_taskbar(true)
+                .with_owner_window(raw.hwnd.get())
+                .with_undecorated_shadow(false)
+        };
         let win = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -2315,19 +2521,30 @@ impl<'a> WindowContext<'a> {
             }
         };
         attach_overlay_window(&self.win.window, &win);
+        // Sur Win32, winit capture déjà la souris pendant le glisser-déposer.
+        // set_cursor_hittest y réécrirait le style étendu de la fenêtre.
+        #[cfg(not(target_os = "windows"))]
+        if pointer_passthrough {
+            let _ = win.set_cursor_hittest(false);
+        }
         match self.shared.gpu.create_surface(Arc::clone(&win), true) {
-            Ok(surface) if surface.transparent => {
-                self.win.overlay = Some(OverlayWin { surface, window: win, rect, pos });
-                self.win.window.focus_window();
-                true
-            }
             Ok(surface) => {
-                // Pas de transparence (ex. DX12 sans DirectComposition) : on garde la fenêtre, opaque,
-                // cadrée sur le panneau ; `redraw` reconstruit la frame sans marge d'ombre.
-                tracing::info!("surface overlay opaque : fenêtre cadrée sur le panneau");
-                self.win.overlay_opaque = true;
-                self.win.overlay = Some(OverlayWin { surface, window: win, rect, pos });
-                self.win.window.focus_window();
+                self.win.overlay_opaque = !surface.transparent;
+                let panels = if self.win.overlay_opaque {
+                    let panels = clip_panels();
+                    imagine_platform::set_overlay_clip_regions(&win, &panels, scale);
+                    panels
+                } else {
+                    Vec::new()
+                };
+                self.win.overlay = Some(OverlayWin {
+                    surface, window: win, rect, pos, scale, clip_panels: panels,
+                    #[cfg(not(target_os = "windows"))]
+                    pointer_passthrough,
+                });
+                if !pointer_passthrough {
+                    self.win.window.focus_window();
+                }
                 true
             }
             Err(e) => {
@@ -2365,6 +2582,30 @@ impl WinState {
         imagine_platform::resize_direction(self.cursor.0, self.cursor.1, size.width, size.height, inset, 12.0)
     }
 
+    fn tick_bookmark_animation(&mut self) -> bool {
+        if self.ui.bookmark_drag.is_none() && self.ui.bookmark_anim_offsets.is_empty() {
+            self.bookmark_anim_tick = None;
+            self.ui.bookmark_anim_surface = None;
+            return false;
+        }
+        let last = self.bookmark_anim_tick.get_or_insert_with(Instant::now);
+        let elapsed = last.elapsed();
+        if elapsed >= TICK_ANIM {
+            *last = Instant::now();
+            drag::advance_bookmark_offsets(&mut self.ui.bookmark_anim_offsets, &self.bookmark_anim_targets, elapsed.as_secs_f32());
+            self.dirty = true;
+        }
+        self.ui.bookmark_drag.is_some() || !self.ui.bookmark_anim_offsets.is_empty()
+    }
+
+    fn cancel_bookmark_drag(&mut self) {
+        if self.ui.bookmark_drag.take().is_some() {
+            self.bookmark_anim_targets.clear();
+            self.dirty = true;
+            self.window.request_redraw();
+        }
+    }
+
     fn wants_overlay(&self) -> bool {
         self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
             || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
@@ -2383,6 +2624,7 @@ impl WinState {
         if let Some(o) = self.overlay.take() {
             detach_overlay_window(&self.window, &o.window);
             self.last_overlay_pos = None;
+            self.overlay_opaque = false;
         }
     }
 }
@@ -2417,7 +2659,7 @@ mod tests {
     fn a_bookmark_row_only_closes_subfolders_when_hovered_in_the_parent() {
         let mut ui = UiState { open_bookmark_folder: Some((3, 10.0)), ..UiState::default() };
         assert!(update_hover(&mut ui, Some(UiAction::HoverBookmarkSubfolder(4)), true));
-        let link = UiAction::OpenUrl("https://example.org".into());
+        let link = UiAction::OpenBookmark { id: 1, url: "https://example.org".into() };
         update_hover(&mut ui, Some(link.clone()), false);
         assert_eq!(ui.open_bookmark_subfolder, Some(4));
         update_hover(&mut ui, Some(link), true);

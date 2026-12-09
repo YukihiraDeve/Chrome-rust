@@ -1,5 +1,6 @@
 //! Persistance d'Imagine : historique SQLite (FTS5), réglages, raccourcis et session.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -121,7 +122,8 @@ CREATE TABLE IF NOT EXISTS bookmarks (
     title TEXT NOT NULL,
     folder TEXT NOT NULL DEFAULT 'Barre de favoris',
     created_at_ms INTEGER NOT NULL,
-    folder_id INTEGER NOT NULL DEFAULT 1
+    folder_id INTEGER NOT NULL DEFAULT 1,
+    position INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_bookmarks_created ON bookmarks(created_at_ms DESC);
 CREATE TABLE IF NOT EXISTS passwords (
@@ -232,7 +234,8 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
 
 const BOOKMARKS_BAR_NAME: &str = "Barre de favoris";
 const OTHER_BOOKMARKS_NAME: &str = "Autres favoris";
-const SELECT_BOOKMARKS: &str = "SELECT b.id, b.url, b.title, f.name, b.created_at_ms, b.folder_id
+const SELECT_BOOKMARKS: &str =
+    "SELECT b.id, b.url, b.title, f.name, b.created_at_ms, b.folder_id, b.position
     FROM bookmarks b JOIN bookmark_folders f ON f.id = b.folder_id";
 
 fn migrate_bookmark_folders(conn: &Connection) -> StorageResult<()> {
@@ -262,9 +265,20 @@ fn migrate_bookmark_folders(conn: &Connection) -> StorageResult<()> {
             params![OTHER_BOOKMARKS_NAME, OTHER_BOOKMARKS_FOLDER_ID, BOOKMARKS_BAR_FOLDER_ID],
         )?;
     }
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder_id)",
-        [],
+    if !columns.iter().any(|name| name == "position") {
+        conn.execute_batch(
+            "ALTER TABLE bookmarks ADD COLUMN position INTEGER NOT NULL DEFAULT 0;
+             WITH ranked AS (
+                 SELECT id, ROW_NUMBER() OVER (PARTITION BY folder_id ORDER BY created_at_ms, id) - 1 AS position
+                 FROM bookmarks
+             )
+             UPDATE bookmarks SET position = ranked.position
+             FROM ranked WHERE bookmarks.id = ranked.id;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_bookmarks_folder_position ON bookmarks(folder_id, position);
+         DROP INDEX IF EXISTS idx_bookmarks_folder;",
     )?;
     Ok(())
 }
@@ -277,6 +291,7 @@ fn row_to_bookmark(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bookmark> {
         folder: r.get(3)?,
         created_at_ms: r.get::<_, i64>(4)?.max(0) as u64,
         folder_id: r.get(5)?,
+        position: r.get(6)?,
     })
 }
 
@@ -335,8 +350,36 @@ fn ensure_editable_bookmark_folder(id: i64) -> StorageResult<()> {
     Ok(())
 }
 
+fn bookmark_location(conn: &Connection, id: i64) -> StorageResult<Option<(i64, i64)>> {
+    Ok(conn
+        .prepare_cached("SELECT folder_id, position FROM bookmarks WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
+}
+
+fn next_bookmark_position(conn: &Connection, folder_id: i64) -> StorageResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(MAX(position), -1) + 1 FROM bookmarks WHERE folder_id = ?1",
+        [folder_id],
+        |r| r.get(0),
+    )?)
+}
+
+fn compact_bookmark_positions(tx: &Transaction<'_>, folder_id: i64) -> StorageResult<()> {
+    tx.prepare_cached(
+        "WITH ranked AS (
+             SELECT id, ROW_NUMBER() OVER (ORDER BY position, id) - 1 AS position
+             FROM bookmarks WHERE folder_id = ?1
+         )
+         UPDATE bookmarks SET position = ranked.position FROM ranked
+         WHERE bookmarks.id = ranked.id AND bookmarks.position != ranked.position",
+    )?
+    .execute([folder_id])?;
+    Ok(())
+}
+
 fn upsert_bookmark(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     url: &str,
     title: &str,
     folder_id: i64,
@@ -350,15 +393,30 @@ fn upsert_bookmark(
         "" => url,
         title => title,
     };
-    let folder = bookmark_folder_name(conn, folder_id)?;
-    Ok(conn.query_row(
-        "INSERT INTO bookmarks(url, title, folder, created_at_ms, folder_id) VALUES (?1, ?2, ?3, ?4, ?5)
+    let folder = bookmark_folder_name(tx, folder_id)?;
+    let old_folder_id: Option<i64> = tx
+        .query_row(
+            "SELECT folder_id FROM bookmarks WHERE url = ?1",
+            [url],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let next_position = next_bookmark_position(tx, folder_id)?;
+    let bookmark = tx.query_row(
+        "INSERT INTO bookmarks(url, title, folder, created_at_ms, folder_id, position)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(url) DO UPDATE SET title = excluded.title, folder = excluded.folder,
-                                        folder_id = excluded.folder_id
-         RETURNING id, url, title, folder, created_at_ms, folder_id",
-        params![url, title, folder, now_ms as i64, folder_id],
+             folder_id = excluded.folder_id,
+             position = CASE WHEN bookmarks.folder_id = excluded.folder_id
+                             THEN bookmarks.position ELSE excluded.position END
+         RETURNING id, url, title, folder, created_at_ms, folder_id, position",
+        params![url, title, folder, now_ms as i64, folder_id, next_position],
         row_to_bookmark,
-    )?)
+    )?;
+    if let Some(old_folder_id) = old_folder_id.filter(|&old| old != folder_id) {
+        compact_bookmark_positions(tx, old_folder_id)?;
+    }
+    Ok(bookmark)
 }
 
 fn row_to_pwmeta(r: &rusqlite::Row<'_>) -> rusqlite::Result<PasswordMeta> {
@@ -638,13 +696,20 @@ impl Storage {
     pub fn update_bookmark(&self, id: i64, title: &str, folder_id: i64) -> StorageResult<()> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = bookmark_folder_name(&tx, folder_id)?;
-        let changed = tx.execute(
-            "UPDATE bookmarks SET title = COALESCE(NULLIF(?1, ''), url), folder = ?2, folder_id = ?3
-             WHERE id = ?4",
-            params![title.trim(), folder, folder_id, id],
+        let (old_folder_id, old_position) = bookmark_location(&tx, id)?
+            .ok_or_else(|| StorageError::Invalid("Favori introuvable".into()))?;
+        let position = if old_folder_id == folder_id {
+            old_position
+        } else {
+            next_bookmark_position(&tx, folder_id)?
+        };
+        tx.execute(
+            "UPDATE bookmarks SET title = COALESCE(NULLIF(?1, ''), url), folder = ?2,
+                                  folder_id = ?3, position = ?4 WHERE id = ?5",
+            params![title.trim(), folder, folder_id, position, id],
         )?;
-        if changed == 0 {
-            return Err(StorageError::Invalid("Favori introuvable".into()));
+        if old_folder_id != folder_id {
+            compact_bookmark_positions(&tx, old_folder_id)?;
         }
         tx.commit()?;
         Ok(())
@@ -656,47 +721,108 @@ impl Storage {
         }
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let folder = bookmark_folder_name(&tx, folder_id)?;
+        let mut next_position = next_bookmark_position(&tx, folder_id)?;
+        let mut old_folders = BTreeSet::new();
         let mut moved = 0;
         {
             let mut stmt = tx.prepare(
-                "UPDATE bookmarks SET folder = ?1, folder_id = ?2 WHERE id = ?3 AND folder_id != ?2",
+                "UPDATE bookmarks SET folder = ?1, folder_id = ?2, position = ?3 WHERE id = ?4",
             )?;
-            for id in ids {
-                moved += stmt.execute(params![folder, folder_id, id])?;
+            for &id in ids {
+                if let Some((old_folder_id, _)) =
+                    bookmark_location(&tx, id)?.filter(|&(old, _)| old != folder_id)
+                {
+                    moved += stmt.execute(params![folder, folder_id, next_position, id])?;
+                    next_position += 1;
+                    old_folders.insert(old_folder_id);
+                }
             }
+        }
+        for old_folder_id in old_folders {
+            compact_bookmark_positions(&tx, old_folder_id)?;
         }
         tx.commit()?;
         Ok(moved)
+    }
+
+    /// Déplace le favori à l'index indiqué dans l'ordre final du dossier cible, à partir de zéro.
+    pub fn reorder_bookmark(
+        &self,
+        id: i64,
+        target_folder_id: i64,
+        target_index: usize,
+    ) -> StorageResult<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let (old_folder_id, _) = bookmark_location(&tx, id)?
+            .ok_or_else(|| StorageError::Invalid("Favori introuvable".into()))?;
+        let folder = bookmark_folder_name(&tx, target_folder_id)?;
+        {
+            let mut select = tx.prepare(
+                "SELECT id FROM bookmarks WHERE folder_id = ?1 AND id != ?2
+                 ORDER BY position ASC, id ASC",
+            )?;
+            let mut ids = select
+                .query_map(params![target_folder_id, id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            ids.insert(target_index.min(ids.len()), id);
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = ?1, folder = ?2 WHERE id = ?3",
+                params![target_folder_id, folder, id],
+            )?;
+            let mut update =
+                tx.prepare("UPDATE bookmarks SET position = ?1 WHERE id = ?2 AND position != ?1")?;
+            for (position, id) in ids.into_iter().enumerate() {
+                update.execute(params![position as i64, id])?;
+            }
+        }
+        if old_folder_id != target_folder_id {
+            compact_bookmark_positions(&tx, old_folder_id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn delete_bookmarks(&self, ids: &[i64]) -> StorageResult<usize> {
         if ids.is_empty() {
             return Ok(0);
         }
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut folders = BTreeSet::new();
         let mut deleted = 0;
         {
-            let mut stmt = tx.prepare("DELETE FROM bookmarks WHERE id = ?1")?;
+            let mut stmt = tx.prepare("DELETE FROM bookmarks WHERE id = ?1 RETURNING folder_id")?;
             for &id in ids {
-                deleted += stmt.execute([id])?;
+                if let Some(folder_id) = stmt.query_row([id], |r| r.get(0)).optional()? {
+                    deleted += 1;
+                    folders.insert(folder_id);
+                }
             }
+        }
+        for folder_id in folders {
+            compact_bookmark_positions(&tx, folder_id)?;
         }
         tx.commit()?;
         Ok(deleted)
     }
 
     pub fn remove_bookmark(&self, id: i64) -> StorageResult<bool> {
-        let n = self
-            .conn
-            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
-        Ok(n > 0)
+        Ok(self.delete_bookmarks(&[id])? > 0)
     }
 
     pub fn remove_bookmark_by_url(&self, url: &str) -> StorageResult<bool> {
-        let n = self
-            .conn
-            .execute("DELETE FROM bookmarks WHERE url = ?1", params![url.trim()])?;
-        Ok(n > 0)
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let folder_id = tx
+            .query_row(
+                "DELETE FROM bookmarks WHERE url = ?1 RETURNING folder_id",
+                [url.trim()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(folder_id) = folder_id {
+            compact_bookmark_positions(&tx, folder_id)?;
+        }
+        tx.commit()?;
+        Ok(folder_id.is_some())
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
@@ -711,7 +837,7 @@ impl Storage {
 
     pub fn list_bookmarks(&self) -> StorageResult<Vec<Bookmark>> {
         let mut stmt = self.conn.prepare(&format!(
-            "{SELECT_BOOKMARKS} ORDER BY b.created_at_ms DESC, b.id DESC"
+            "{SELECT_BOOKMARKS} ORDER BY b.folder_id ASC, b.position ASC, b.id ASC"
         ))?;
         let rows = stmt.query_map([], row_to_bookmark)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1187,6 +1313,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bookmark.folder_id, BOOKMARKS_BAR_FOLDER_ID);
+        assert_eq!(bookmark.position, 0);
     }
 
     #[test]
@@ -1292,7 +1419,7 @@ mod tests {
         assert_eq!(a2.id, a.id);
         assert_eq!(a2.title, "Site A");
         assert_eq!(s.list_bookmarks().unwrap().len(), 2);
-        assert_eq!(s.list_bookmarks().unwrap()[0].id, b.id);
+        assert_eq!(s.list_bookmarks().unwrap()[0].id, a.id);
         assert!(s.is_bookmarked("https://a.com"));
         assert!(!s.is_bookmarked("https://zzz.com"));
         assert_eq!(s.search_bookmarks("rust", 10).unwrap().len(), 1);
@@ -1379,51 +1506,145 @@ mod tests {
     #[test]
     fn bookmarks_can_be_updated_moved_and_deleted_in_groups() {
         let s = Storage::open_in_memory().unwrap();
-        let folder = s
-            .create_bookmark_folder("Rust", BOOKMARKS_BAR_FOLDER_ID, 1)
-            .unwrap();
+        let bar = BOOKMARKS_BAR_FOLDER_ID;
+        let other = OTHER_BOOKMARKS_FOLDER_ID;
+        let folder = s.create_bookmark_folder("Rust", bar, 1).unwrap();
         let a = s
             .add_bookmark_in_folder("https://a.com", "A", folder, 2)
             .unwrap();
         let b = s
             .add_bookmark_in_folder("https://b.com", "B", folder, 3)
             .unwrap();
+        let c = s
+            .add_bookmark_in_folder("https://c.com", "C", folder, 4)
+            .unwrap();
+        let d = s.add_bookmark("https://d.com", "D", None, 5).unwrap().id;
         assert_eq!(
-            s.add_bookmark_in_folder("https://a.com", "Nouveau titre", folder, 4)
+            s.add_bookmark_in_folder("https://a.com", "Nouveau titre", folder, 6)
                 .unwrap(),
             a
         );
-        s.update_bookmark(b, "Titre modifié", BOOKMARKS_BAR_FOLDER_ID)
-            .unwrap();
+        s.update_bookmark(b, "Titre modifié", folder).unwrap();
+        assert_bookmark_order(&s, folder, &[a, b, c]);
+
+        s.update_bookmark(b, "Titre modifié", bar).unwrap();
         let updated = s.find_bookmark_by_url(" https://b.com ").unwrap().unwrap();
         assert_eq!(updated.title, "Titre modifié");
-        assert_eq!(updated.folder_id, BOOKMARKS_BAR_FOLDER_ID);
+        assert_eq!(updated.folder_id, bar);
         assert_eq!(updated.created_at_ms, 3);
+        assert_bookmark_order(&s, bar, &[d, b]);
+        assert_bookmark_order(&s, folder, &[a, c]);
+
+        let moved = s
+            .add_bookmark("https://a.com", "Nouveau titre", None, 7)
+            .unwrap();
+        assert_eq!((moved.id, moved.position, moved.created_at_ms), (a, 2, 2));
+        assert_bookmark_order(&s, bar, &[d, b, a]);
+        assert_bookmark_order(&s, folder, &[c]);
+
+        let e = s
+            .add_bookmark_in_folder("https://e.com", "E", other, 8)
+            .unwrap();
 
         assert!(s.move_bookmarks(&[a, b], -1).is_err());
         assert!(s.update_bookmark(a, "Autre titre", -1).is_err());
-        assert_eq!(
-            s.move_bookmarks(&[a, b, b, -1], OTHER_BOOKMARKS_FOLDER_ID)
-                .unwrap(),
-            2
-        );
-        assert_eq!(
-            s.move_bookmarks(&[a, b], OTHER_BOOKMARKS_FOLDER_ID)
-                .unwrap(),
-            0
-        );
-        let bookmarks = s.list_bookmarks().unwrap();
-        assert!(bookmarks
-            .iter()
-            .all(|bookmark| bookmark.folder_id == OTHER_BOOKMARKS_FOLDER_ID
-                && bookmark.folder == OTHER_BOOKMARKS_NAME));
-        assert_eq!(bookmarks[1].title, "Nouveau titre");
-        assert_eq!(bookmarks[1].created_at_ms, 2);
+        assert_eq!(s.move_bookmarks(&[a, b, b, -1, e], other).unwrap(), 2);
+        assert_eq!(s.move_bookmarks(&[a, b], other).unwrap(), 0);
+        assert_bookmark_order(&s, other, &[e, a, b]);
+        assert_bookmark_order(&s, bar, &[d]);
 
-        assert_eq!(s.delete_bookmarks(&[a, a, b, -1]).unwrap(), 2);
+        assert_eq!(s.delete_bookmarks(&[e, e, c, -1]).unwrap(), 2);
         assert_eq!(s.delete_bookmarks(&[]).unwrap(), 0);
-        assert!(s.find_bookmark_by_url("https://a.com").unwrap().is_none());
+        assert_bookmark_order(&s, other, &[a, b]);
+        assert!(s.remove_bookmark(a).unwrap());
+        assert_bookmark_order(&s, other, &[b]);
+        s.move_bookmarks(&[d], other).unwrap();
+        assert!(s.remove_bookmark_by_url(" https://b.com ").unwrap());
+        assert_bookmark_order(&s, other, &[d]);
+        assert!(s.remove_bookmark(d).unwrap());
         assert!(s.list_bookmarks().unwrap().is_empty());
+    }
+
+    fn assert_bookmark_order(s: &Storage, folder_id: i64, ids: &[i64]) {
+        let actual: Vec<_> = s
+            .list_bookmarks()
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.folder_id == folder_id)
+            .map(|b| (b.id, b.position))
+            .collect();
+        let expected: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(position, &id)| (id, position as i64))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reorder_bookmark_moves_in_both_directions_within_a_folder() {
+        let bar = BOOKMARKS_BAR_FOLDER_ID;
+        for (from, to, expected) in [
+            (0, 2, [1, 2, 0]),
+            (2, 0, [2, 0, 1]),
+            (0, usize::MAX, [1, 2, 0]),
+        ] {
+            let s = Storage::open_in_memory().unwrap();
+            let ids = ["https://a.com", "https://b.com", "https://c.com"]
+                .map(|url| s.add_bookmark_in_folder(url, "", bar, 1).unwrap());
+            s.reorder_bookmark(ids[from], bar, to).unwrap();
+            assert_bookmark_order(&s, bar, &expected.map(|i| ids[i]));
+        }
+    }
+
+    #[test]
+    fn reorder_bookmark_inserts_into_another_folder_atomically() {
+        let s = Storage::open_in_memory().unwrap();
+        let bar = BOOKMARKS_BAR_FOLDER_ID;
+        let other = OTHER_BOOKMARKS_FOLDER_ID;
+        let [a, b, c] = ["https://a.com", "https://b.com", "https://c.com"]
+            .map(|url| s.add_bookmark_in_folder(url, "", bar, 1).unwrap());
+        let [d, e] = ["https://d.com", "https://e.com"]
+            .map(|url| s.add_bookmark_in_folder(url, "", other, 1).unwrap());
+        let initial = s.list_bookmarks().unwrap();
+        assert!(matches!(
+            s.reorder_bookmark(-1, other, 1),
+            Err(StorageError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.reorder_bookmark(b, -1, 1),
+            Err(StorageError::Invalid(_))
+        ));
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_source_compaction BEFORE UPDATE OF position ON bookmarks
+             WHEN OLD.folder_id = 1 BEGIN SELECT RAISE(ABORT, 'test'); END;",
+            )
+            .unwrap();
+        assert!(matches!(
+            s.reorder_bookmark(b, other, 1),
+            Err(StorageError::Sqlite(_))
+        ));
+        assert_eq!(s.list_bookmarks().unwrap(), initial);
+        s.conn
+            .execute_batch("DROP TRIGGER fail_source_compaction")
+            .unwrap();
+
+        s.reorder_bookmark(b, other, 1).unwrap();
+        assert_bookmark_order(&s, bar, &[a, c]);
+        assert_bookmark_order(&s, other, &[d, b, e]);
+        let moved = s.find_bookmark_by_url("https://b.com").unwrap().unwrap();
+        assert_eq!(
+            (moved.folder_id, moved.folder.as_str()),
+            (other, OTHER_BOOKMARKS_NAME)
+        );
+        let stored_folder: String = s
+            .conn
+            .query_row("SELECT folder FROM bookmarks WHERE id = ?1", [b], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored_folder, OTHER_BOOKMARKS_NAME);
     }
 
     #[test]
@@ -1442,14 +1663,15 @@ mod tests {
              INSERT INTO bookmarks(id, url, title, folder, created_at_ms) VALUES
                 (4, 'https://a.com', 'A', 'Barre de favoris', 10),
                 (5, 'https://b.com', 'B', 'Autres favoris', 20),
-                (6, 'https://c.com', 'C', 'Dev', 30);",
+                (6, 'https://c.com', 'C', 'Dev', 30),
+                (7, 'https://d.com', 'D', 'Barre de favoris', 5),
+                (8, 'https://e.com', 'E', 'Barre de favoris', 5);",
         )
         .unwrap();
         drop(conn);
 
         let s = Storage::open_at(&dir).unwrap();
         let bookmarks = s.list_bookmarks().unwrap();
-        assert_eq!(bookmarks.len(), 3);
         let folders = s.list_bookmark_folders().unwrap();
         assert_eq!(folders.len(), 3);
         let dev = &folders[2];
@@ -1457,17 +1679,20 @@ mod tests {
         assert_eq!(dev.parent_id, Some(BOOKMARKS_BAR_FOLDER_ID));
         let migrated: Vec<_> = bookmarks
             .iter()
-            .map(|b| (b.id, b.folder_id, b.created_at_ms))
+            .map(|b| (b.id, b.folder_id, b.created_at_ms, b.position))
             .collect();
         assert_eq!(
             migrated,
             [
-                (6, dev.id, 30),
-                (5, OTHER_BOOKMARKS_FOLDER_ID, 20),
-                (4, BOOKMARKS_BAR_FOLDER_ID, 10)
+                (7, BOOKMARKS_BAR_FOLDER_ID, 5, 0),
+                (8, BOOKMARKS_BAR_FOLDER_ID, 5, 1),
+                (4, BOOKMARKS_BAR_FOLDER_ID, 10, 2),
+                (5, OTHER_BOOKMARKS_FOLDER_ID, 20, 0),
+                (6, dev.id, 30, 0),
             ]
         );
-        assert_eq!(s.move_bookmarks(&[5], dev.id).unwrap(), 1);
+        s.reorder_bookmark(5, dev.id, 1).unwrap();
+        assert_bookmark_order(&s, dev.id, &[6, 5]);
         let bookmarks = s.list_bookmarks().unwrap();
         drop(s);
 

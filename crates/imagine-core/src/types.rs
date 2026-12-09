@@ -379,6 +379,8 @@ pub struct Bookmark {
     #[serde(default = "default_bookmarks_bar_id")]
     pub folder_id: i64,
     pub created_at_ms: u64,
+    #[serde(default)]
+    pub position: i64,
 }
 
 /// Métadonnées d'un identifiant enregistré (jamais de mot de passe en clair).

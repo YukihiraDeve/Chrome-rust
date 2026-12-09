@@ -11,7 +11,7 @@ use imagine_gpu::{GpuContext, GpuSurface};
 use imagine_platform::{configure_main_window, now_ms, sample_memory, UrlDragOutcome};
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
-use imagine_ui::{FrameOutput, UiAction, UiState};
+use imagine_ui::{BookmarkDragPreview, FrameOutput, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -19,7 +19,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
 use super::drag::{
-    contains, drop_index, hit_window, vertically_outside, DragKind, ScreenPoint, WindowBounds,
+    bookmark_drag_offsets, bookmark_storage_index, contains, drop_index, hit_window,
+    vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind, ScreenPoint, WindowBounds,
 };
 use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
@@ -747,6 +748,94 @@ impl App {
         None
     }
 
+    fn bookmark_drop(win: &WinState, shared: &Shared, preview: &BookmarkDragPreview) -> Option<BookmarkDrop> {
+        let area = BookmarkDropArea::new(win.last_frame.as_ref()?, preview.surface);
+        let target = area.target(preview)?;
+        if let BookmarkDrop::Between(index) = target {
+            bookmark_storage_index(&shared.bookmarks, area.rows, preview.bookmark_id, index)?;
+        }
+        Some(target)
+    }
+
+    fn update_bookmark_drag(&mut self, index: usize, mut preview: BookmarkDragPreview, point: (f32, f32)) {
+        let win = &mut self.windows[index];
+        let shared = self.shared.as_ref().expect("application initialisée");
+        preview.cursor = point;
+        let target = Self::bookmark_drop(win, shared, &preview);
+        if let Some(frame) = &win.last_frame {
+            let area = BookmarkDropArea::new(frame, preview.surface);
+            win.bookmark_anim_targets = bookmark_drag_offsets(area.rows, &preview, target);
+        }
+        match target {
+            Some(BookmarkDrop::Between(index)) => preview.target_index = Some(index),
+            Some(BookmarkDrop::Folder(id)) => preview.target_folder_drop = Some(id),
+            None => {}
+        }
+        if win.ui.bookmark_anim_surface != Some(preview.surface) {
+            win.ui.bookmark_anim_offsets.clear();
+        }
+        win.ui.bookmark_anim_surface = Some(preview.surface);
+        win.ui.bookmark_drag = Some(preview);
+        win.dirty = true;
+        win.window.request_redraw();
+    }
+
+    fn finish_bookmark_drag(&mut self, index: usize, mut preview: BookmarkDragPreview, moved: bool, screen: Option<ScreenPoint>) {
+        let shared = self.shared.as_mut().expect("application initialisée");
+        let win = &mut self.windows[index];
+        let point = screen.and_then(|screen| WindowBounds::of(&win.window).map(|bounds| bounds.local(screen)));
+        if let Some(point) = point {
+            preview.cursor = point;
+        }
+        if !moved {
+            if let Some(url) = shared.bookmarks.iter().find(|b| b.id == preview.bookmark_id).map(|b| b.url.clone()) {
+                let mut cx = WindowContext::new(win, shared);
+                cx.dispatch(UiAction::OpenUrl(url));
+                cx.win.window.request_redraw();
+            }
+            return;
+        }
+        win.ui.bookmark_drag = None;
+        win.bookmark_anim_targets.clear();
+        let id = preview.bookmark_id;
+        let surface = preview.surface;
+        let target = point.and_then(|_| Self::bookmark_drop(win, shared, &preview));
+        let rows = win.last_frame.as_ref().map(|frame| BookmarkDropArea::new(frame, surface).rows).unwrap_or_default();
+        let destination = match target {
+            Some(BookmarkDrop::Folder(folder)) => Some((folder, usize::MAX)),
+            Some(BookmarkDrop::Between(target)) => bookmark_storage_index(&shared.bookmarks, rows, id, target),
+            None => None,
+        };
+        let mut previous: HashMap<_, _> = rows.iter().map(|(id, rect)| {
+            let (dx, dy) = if win.ui.bookmark_anim_surface == Some(surface) {
+                win.ui.bookmark_anim_offsets.get(id).copied().unwrap_or_default()
+            } else {
+                (0.0, 0.0)
+            };
+            (*id, (rect.x + dx, rect.y + dy))
+        }).collect();
+        let card = preview.rect();
+        previous.insert(id, (card.x, card.y));
+        let mut cx = WindowContext::new(win, shared);
+        if let Some((folder, target)) = destination {
+            let result = cx.shared.storage.reorder_bookmark(id, folder, target);
+            cx.bookmark_result(result);
+        }
+        // Recalcule les cases après l’écriture, y compris si le débordement ou le scroll change.
+        let size = cx.win.window.inner_size().to_logical::<f32>(cx.win.window.scale_factor());
+        let next = cx.build(true, size.width, size.height);
+        let area = BookmarkDropArea::new(&next, surface);
+        cx.win.ui.bookmark_anim_offsets = area.rows.iter().filter_map(|(id, rect)| {
+            let &(x, y) = previous.get(id)?;
+            let offset = (x - rect.x, y - rect.y);
+            (offset.0.hypot(offset.1) >= 0.4).then_some((*id, offset))
+        }).collect();
+        cx.win.ui.bookmark_anim_surface = Some(surface);
+        cx.win.bookmark_anim_tick = Some(Instant::now());
+        cx.win.dirty = true;
+        cx.win.window.request_redraw();
+    }
+
     fn update_drag(&mut self, screen: ScreenPoint) {
         let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
@@ -756,15 +845,18 @@ impl App {
         };
         let source = &self.windows[index];
         let Some(bounds) = WindowBounds::of(&source.window) else {
+            self.shared.as_mut().expect("application initialisée").pointer_drag = Some(drag);
             return;
         };
-        drag.update_distance(bounds.local(screen));
+        let point = bounds.local(screen);
+        drag.update_distance(point);
 
         let mut dragging_tab = None;
         let mut drop_at = None;
         let mut native_started = false;
         if drag.moved {
             match &drag.kind {
+                DragKind::Bookmark { preview, .. } => self.update_bookmark_drag(index, preview.clone(), point),
                 DragKind::UrlBadge { url, title } => {
                     native_started = imagine_platform::start_url_drag(&source.window, url, title);
                 }
@@ -804,14 +896,20 @@ impl App {
     }
 
     fn finish_drag(&mut self, el: &ActiveEventLoop, screen: Option<ScreenPoint>) {
-        let Some(drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
+        let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
         };
         self.set_drag_visuals(None, None);
         let Some(index) = self.window_index(drag.window_key) else {
             return;
         };
+        if let Some(point) = screen.and_then(|screen| WindowBounds::of(&self.windows[index].window).map(|bounds| bounds.local(screen))) {
+            if matches!(drag.kind, DragKind::Bookmark { .. }) {
+                drag.update_distance(point);
+            }
+        }
         match drag.kind {
+            DragKind::Bookmark { preview, .. } => self.finish_bookmark_drag(index, preview, drag.moved, screen),
             DragKind::UrlBadge { .. } if !drag.moved => {
                 let shared = self.shared.as_mut().expect("application initialisée");
                 WindowContext::new(&mut self.windows[index], shared)
@@ -864,13 +962,22 @@ impl App {
         };
         if shared.pointer_drag.as_ref().is_some_and(|drag| {
             self.windows.iter().find(|win| win.key == drag.window_key).is_none_or(|win| {
-                win.ui.content_fullscreen || matches!(drag.kind, DragKind::Tab(tab) if win.browser.active_tab != Some(tab))
+                win.ui.content_fullscreen || match &drag.kind {
+                    DragKind::Tab(tab) => win.browser.active_tab != Some(*tab),
+                    DragKind::Bookmark { tab, preview } => win.browser.active_tab != *tab
+                        || win.wants_overlay()
+                        || !shared.bookmarks.iter().any(|b| b.id == preview.bookmark_id),
+                    _ => false,
+                }
             })
         }) {
             shared.pointer_drag = None;
         }
         if shared.pointer_drag.is_none() {
             self.set_drag_visuals(None, None);
+            for win in &mut self.windows {
+                win.cancel_bookmark_drag();
+            }
         }
     }
 
@@ -984,7 +1091,7 @@ impl ApplicationHandler for App {
                 .as_mut()
                 .expect("application initialisée")
                 .pointer_drag = None;
-            self.set_drag_visuals(None, None);
+            self.clear_cancelled_drag();
         }
         let Some(shared) = self.shared.as_mut() else {
             return;
@@ -1003,8 +1110,16 @@ impl ApplicationHandler for App {
         };
         let screen = if shared.pointer_drag.is_some() {
             cursor_moved
-                .or_else(|| left_released.then(|| local(win.cursor, &win.window)))
+                .or_else(|| (main && left_released).then(|| local(win.cursor, &win.window)))
                 .and_then(|p| WindowBounds::of(&win.window).map(|bounds| bounds.screen(p)))
+                .or_else(|| {
+                    if main || !left_released {
+                        return None;
+                    }
+                    let overlay = &win.overlay.as_ref()?.window;
+                    let position = win.last_overlay_pos?;
+                    WindowBounds::of(overlay).map(|bounds| bounds.screen(position))
+                })
         } else {
             None
         };
@@ -1122,6 +1237,8 @@ impl WinState {
             detected_browsers: Vec::new(),
             detected_scanned: false,
             toast_until: None,
+            bookmark_anim_targets: HashMap::new(),
+            bookmark_anim_tick: None,
         }
     }
 
