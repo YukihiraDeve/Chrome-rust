@@ -44,6 +44,10 @@ impl Color {
         Self { a: alpha, ..self }
     }
 
+    pub fn to_rgba(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+
     /// sRGB → linéaire (alpha inchangé, non prémultiplié).
     pub fn to_linear_rgba(self) -> [f32; 4] {
         [
@@ -52,6 +56,15 @@ impl Color {
             srgb_to_linear(self.b),
             self.a,
         ]
+    }
+
+    /// Espace de mélange de la cible, avec alpha non prémultiplié.
+    pub fn to_target_rgba(self, srgb_target: bool) -> [f32; 4] {
+        if srgb_target {
+            self.to_linear_rgba()
+        } else {
+            self.to_rgba()
+        }
     }
 
     pub fn to_glyphon_color(self) -> glyphon::Color {

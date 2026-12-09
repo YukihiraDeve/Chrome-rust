@@ -41,13 +41,20 @@ use drag::{contains, DragKind, PointerDrag};
 
 const MEMORY_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_INTERVAL: Duration = Duration::from_secs(30);
-const TICK_ANIM: Duration = Duration::from_millis(16);
 const TICK_ACTIVE: Duration = Duration::from_millis(100);
 const TICK_LOADING: Duration = Duration::from_millis(33);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK_IDLE: Duration = Duration::from_millis(500);
 const TOAST_DURATION: Duration = Duration::from_millis(2400);
 const ZOOM_STEP: f64 = 0.10;
+
+fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
+    let Some(rate) = mhz.filter(|&rate| rate >= 30_000).map(u64::from) else {
+        return Duration::from_micros(16_667);
+    };
+    let micros = (1_000_000_000 + rate / 2) / rate;
+    Duration::from_micros(micros.clamp(1_000, 33_333))
+}
 
 /// Origine (`scheme://hôte[:port]`) d'une URL http(s), sinon chaîne vide.
 fn origin_of(url: &str) -> String {
@@ -689,7 +696,15 @@ impl<'a> WindowContext<'a> {
             self.win.window.request_redraw();
         }
         let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        if animating { TICK_ANIM } else if loading { TICK_LOADING } else if busy { TICK_ACTIVE } else { TICK_IDLE }
+        if animating {
+            self.win.frame_interval()
+        } else if loading {
+            TICK_LOADING
+        } else if busy {
+            TICK_ACTIVE
+        } else {
+            TICK_IDLE
+        }
     }
 
     fn hibernate_background(&mut self) -> usize {
@@ -762,6 +777,9 @@ impl<'a> WindowContext<'a> {
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
                 self.win.cursor = self.logical(position, &self.win.window);
+                if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+                    return;
+                }
                 let direction = self.win.resize_direction();
                 self.win.window.set_cursor(match direction {
                     Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
@@ -2470,6 +2488,9 @@ impl<'a> WindowContext<'a> {
         let drag_overlay = self.win.ui.bookmark_drag.is_some() && !wants_overlay;
         let use_window = (wants_overlay || drag_overlay) && active_is_webview && !self.win.overlay_failed;
         let mut inline = !use_window;
+        if self.win.bookmark_animation_active() {
+            self.win.advance_bookmark_animation(Duration::ZERO);
+        }
         let mut out = self.build(inline, w, h);
 
         if use_window {
@@ -2527,6 +2548,10 @@ impl<'a> WindowContext<'a> {
             self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
         }
         self.win.last_frame = Some(out);
+        if self.win.bookmark_animation_active() {
+            // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
+            self.win.window.request_redraw();
+        }
         main_res.map_err(|e| e.to_string())
     }
 
@@ -2659,20 +2684,37 @@ impl WinState {
         imagine_platform::resize_direction(self.cursor.0, self.cursor.1, size.width, size.height, inset, 12.0)
     }
 
+    fn frame_interval(&self) -> Duration {
+        frame_interval_from_millihertz(
+            self.window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz()),
+        )
+    }
+
+    fn bookmark_animation_active(&self) -> bool {
+        self.ui.bookmark_drag.is_some() || !self.ui.bookmark_anim_offsets.is_empty()
+    }
+
     fn tick_bookmark_animation(&mut self) -> bool {
-        if self.ui.bookmark_drag.is_none() && self.ui.bookmark_anim_offsets.is_empty() {
+        if !self.bookmark_animation_active() {
             self.bookmark_anim_tick = None;
             self.ui.bookmark_anim_surface = None;
             return false;
         }
-        let last = self.bookmark_anim_tick.get_or_insert_with(Instant::now);
-        let elapsed = last.elapsed();
-        if elapsed >= TICK_ANIM {
-            *last = Instant::now();
-            drag::advance_bookmark_offsets(&mut self.ui.bookmark_anim_offsets, &self.bookmark_anim_targets, elapsed.as_secs_f32());
-            self.dirty = true;
+        let interval = self.frame_interval();
+        self.dirty |= self.advance_bookmark_animation(interval);
+        self.bookmark_animation_active()
+    }
+
+    fn advance_bookmark_animation(&mut self, interval: Duration) -> bool {
+        let now = Instant::now();
+        let last = self.bookmark_anim_tick.get_or_insert(now);
+        let elapsed = now - *last;
+        if elapsed.is_zero() || elapsed < interval {
+            return false;
         }
-        self.ui.bookmark_drag.is_some() || !self.ui.bookmark_anim_offsets.is_empty()
+        *last = now;
+        drag::advance_bookmark_offsets(&mut self.ui.bookmark_anim_offsets, &self.bookmark_anim_targets, elapsed.as_secs_f32());
+        true
     }
 
     fn cancel_bookmark_drag(&mut self) {
@@ -2728,6 +2770,24 @@ impl WinState {
 mod tests {
     use super::*;
     use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn frame_intervals_follow_the_monitor_refresh_rate() {
+        for (rate, expected_micros) in [
+            (None, 16_667),
+            (Some(0), 16_667),
+            (Some(29_999), 16_667),
+            (Some(30_000), 33_333),
+            (Some(60_000), 16_667),
+            (Some(120_000), 8_333),
+            (Some(144_000), 6_944),
+            (Some(240_000), 4_167),
+            (Some(360_000), 2_778),
+            (Some(1_500_000), 1_000),
+        ] {
+            assert_eq!(frame_interval_from_millihertz(rate), Duration::from_micros(expected_micros), "{rate:?}");
+        }
+    }
 
     #[test]
     fn submenu_hover_retains_each_side_panel_until_a_main_action_is_hovered() {

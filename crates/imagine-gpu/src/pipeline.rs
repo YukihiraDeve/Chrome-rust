@@ -6,7 +6,9 @@ use wgpu::util::DeviceExt;
 pub const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 
 /// Instance GPU d'un quad : 96 octets, coordonnées en pixels physiques,
-/// couleurs en linéaire non prémultiplié.
+/// couleurs dans l'espace de mélange de la surface (sRGB pour `Unorm`, linéaire
+/// pour `UnormSrgb`). Le shader reçoit des couleurs non prémultipliées et émet
+/// des couleurs prémultipliées.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct QuadInstance {
@@ -21,12 +23,12 @@ pub struct QuadInstance {
 }
 
 impl QuadInstance {
-    pub fn from_quad(q: &Quad, scale: f32) -> Self {
+    pub fn from_quad(q: &Quad, scale: f32, srgb_target: bool) -> Self {
         Self {
             rect: [q.x * scale, q.y * scale, q.width * scale, q.height * scale],
-            fill: q.fill.to_linear_rgba(),
-            border_color: q.border_color.to_linear_rgba(),
-            shadow_color: q.shadow_color.to_linear_rgba(),
+            fill: q.fill.to_target_rgba(srgb_target),
+            border_color: q.border_color.to_target_rgba(srgb_target),
+            shadow_color: q.shadow_color.to_target_rgba(srgb_target),
             params: [
                 q.corner_radius * scale,
                 q.border_width * scale,
@@ -133,6 +135,10 @@ impl QuadPipeline {
         }
     }
 
+    pub fn is_srgb(&self) -> bool {
+        self.format.is_srgb()
+    }
+
     pub fn set_resolution(&self, queue: &wgpu::Queue, width: u32, height: u32) {
         queue.write_buffer(
             &self.globals,
@@ -176,10 +182,26 @@ mod tests {
         let z = QuadInstance::from_quad(
             &Quad::solid(1.0, 2.0, 3.0, 4.0, crate::Color::from_hex(0xFFFFFF)),
             2.0,
+            false,
         );
         let bytes = bytemuck::bytes_of(&z);
         assert_eq!(bytes.len(), 96);
         assert_eq!(z.rect, [2.0, 4.0, 6.0, 8.0]);
+    }
+
+    #[test]
+    fn instance_colors_follow_surface_blend_space() {
+        let gray = crate::Color::from_hex_alpha(0x808080, 0.3);
+        let quad = Quad::solid(0.0, 0.0, 10.0, 10.0, gray)
+            .with_border(gray, 1.0)
+            .with_shadow(gray, 1.0, 1.0);
+        for (srgb_target, expected_rgb) in [(false, 0.502), (true, 0.216)] {
+            let instance = QuadInstance::from_quad(&quad, 1.0, srgb_target);
+            for rgba in [instance.fill, instance.border_color, instance.shadow_color] {
+                assert!(rgba[..3].iter().all(|c| (c - expected_rgb).abs() < 1e-3));
+                assert_eq!(rgba[3], 0.3);
+            }
+        }
     }
 
     #[test]

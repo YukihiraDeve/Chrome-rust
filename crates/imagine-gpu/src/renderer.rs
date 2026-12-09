@@ -2,9 +2,10 @@
 
 use crate::pipeline::{QuadInstance, QuadPipeline};
 use crate::scene::{DrawList, FontWeight, TextAlign, TextSpan};
+use glyphon::cosmic_text::Hinting;
 use glyphon::{
-    Attrs, Buffer, Cache, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache, TextArea,
-    TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
+    Attrs, Buffer, Cache, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
+    TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
 use std::sync::Arc;
 
@@ -12,6 +13,13 @@ const TRIM_INTERVAL_FRAMES: u64 = 64;
 /// Capacité (en instances) au-delà de laquelle `trim_memory` libère le buffer.
 const MAX_RETAINED_INSTANCES: u64 = 4096;
 const MIN_INSTANCES: u64 = 256;
+
+#[cfg(target_os = "windows")]
+const UI_SANS_SERIF_CANDIDATES: &[&str] = &["Segoe UI"];
+#[cfg(target_os = "macos")]
+const UI_SANS_SERIF_CANDIDATES: &[&str] = &[".SF NS", "SF Pro Text", "Helvetica Neue"];
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const UI_SANS_SERIF_CANDIDATES: &[&str] = &["Inter", "Noto Sans", "DejaVu Sans"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
@@ -79,12 +87,63 @@ fn backends() -> wgpu::Backends {
 }
 
 fn pick_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
-    caps.formats
-        .iter()
-        .copied()
-        .find(wgpu::TextureFormat::is_srgb)
-        .or_else(|| caps.formats.first().copied())
-        .unwrap_or(wgpu::TextureFormat::Bgra8UnormSrgb)
+    let prefer_linear = std::env::var("IMAGINE_LINEAR_BLEND").is_ok_and(|v| v == "1");
+    pick_format_from(&caps.formats, prefer_linear)
+}
+
+fn pick_format_from(
+    formats: &[wgpu::TextureFormat],
+    prefer_linear_blend: bool,
+) -> wgpu::TextureFormat {
+    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm};
+
+    if prefer_linear_blend {
+        return formats
+            .iter()
+            .copied()
+            .find(wgpu::TextureFormat::is_srgb)
+            .or_else(|| formats.first().copied())
+            .unwrap_or(Bgra8UnormSrgb);
+    }
+
+    // DirectComposition et Core Animation attendent du sRGB prémultiplié.
+    [Bgra8Unorm, Rgba8Unorm]
+        .into_iter()
+        .find(|f| formats.contains(f))
+        .or_else(|| formats.iter().copied().find(|f| !f.is_srgb()))
+        .or_else(|| formats.first().copied())
+        .unwrap_or(Bgra8Unorm)
+}
+
+fn text_color_mode(srgb_target: bool) -> ColorMode {
+    if srgb_target {
+        ColorMode::Accurate
+    } else {
+        ColorMode::Web
+    }
+}
+
+fn select_ui_sans_serif<'a>(
+    available_families: &[&str],
+    candidates: &[&'a str],
+) -> Option<&'a str> {
+    candidates.iter().copied().find(|candidate| {
+        available_families
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(candidate))
+    })
+}
+
+fn text_area_layout(span: &TextSpan, scale: f32) -> (f32, f32, TextBounds) {
+    let left = (span.x * scale).round();
+    let top = (span.y * scale).round();
+    let bounds = TextBounds {
+        left: left as i32,
+        top: top as i32,
+        right: (left + (span.max_width * scale).ceil().max(0.0)) as i32,
+        bottom: (top + (span.max_height * scale).ceil().max(0.0)) as i32,
+    };
+    (left, top, bounds)
 }
 
 fn pick_alpha(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::CompositeAlphaMode {
@@ -158,11 +217,32 @@ impl GpuContext {
         let caps = surface.get_capabilities(&adapter);
         let format = pick_format(&caps);
         let pipeline = QuadPipeline::new(&device, format);
+        let mut font_system = FontSystem::new();
+        let available_families: Vec<_> = font_system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()))
+            .collect();
+        // fontdb résout la famille générique avec la casse du nom chargé.
+        let chosen = select_ui_sans_serif(&available_families, UI_SANS_SERIF_CANDIDATES)
+            .and_then(|candidate| {
+                available_families
+                    .into_iter()
+                    .find(|name| name.eq_ignore_ascii_case(candidate))
+            })
+            .map(str::to_owned);
+        if let Some(chosen) = chosen {
+            font_system.db_mut().set_sans_serif_family(chosen);
+        }
+        tracing::info!(
+            family = font_system.db().family_name(&Family::SansSerif),
+            "police UI sans-serif sélectionnée"
+        );
         let ctx = Self {
             instance,
             adapter,
             pipeline,
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
             glyph_cache: Cache::new(&device),
             device,
@@ -231,7 +311,14 @@ impl GpuContext {
         surface.configure(&self.device, &config);
 
         let viewport = Viewport::new(&self.device, &self.glyph_cache);
-        let mut atlas = TextAtlas::new(&self.device, &self.queue, &self.glyph_cache, format);
+        let color_mode = text_color_mode(self.pipeline.is_srgb());
+        let mut atlas = TextAtlas::with_color_mode(
+            &self.device,
+            &self.queue,
+            &self.glyph_cache,
+            format,
+            color_mode,
+        );
         let text_renderer = TextRenderer::new(
             &mut atlas,
             &self.device,
@@ -295,11 +382,17 @@ impl GpuContext {
             self.scratch_buffers
                 .push(Buffer::new(&mut self.font_system, Metrics::new(14.0, 18.0)));
         }
+        let hinting = if scale < 2.0 {
+            Hinting::Enabled
+        } else {
+            Hinting::Disabled
+        };
         let spans = list.texts.iter().chain(list.overlay_texts.iter());
         for (span, buf) in spans.zip(self.scratch_buffers.iter_mut()) {
             let size = (span.size * scale).max(1.0);
             let lh = (span.line_height * scale).max(size);
             buf.set_metrics(Metrics::new(size, lh));
+            buf.set_hinting(hinting);
             buf.set_wrap(if span.single_line {
                 Wrap::None
             } else {
@@ -334,6 +427,7 @@ impl GpuContext {
         } else {
             1.0
         };
+        let srgb_target = surface.config.format.is_srgb();
 
         // Acquisition de la frame (gestion Lost / Outdated).
         let frame = match surface.surface.get_current_texture() {
@@ -367,7 +461,7 @@ impl GpuContext {
             list.quads
                 .iter()
                 .chain(list.overlay_quads.iter())
-                .map(|q| QuadInstance::from_quad(q, scale)),
+                .map(|q| QuadInstance::from_quad(q, scale, srgb_target)),
         );
         let base_count = list.quads.len() as u32;
         let overlay_count = list.overlay_quads.len() as u32;
@@ -391,17 +485,13 @@ impl GpuContext {
             },
         );
         fn area<'a>(span: &TextSpan, buffer: &'a Buffer, scale: f32) -> TextArea<'a> {
+            let (left, top, bounds) = text_area_layout(span, scale);
             TextArea {
                 buffer,
-                left: span.x * scale,
-                top: span.y * scale,
+                left,
+                top,
                 scale: 1.0,
-                bounds: TextBounds {
-                    left: (span.x * scale).floor() as i32,
-                    top: (span.y * scale).floor() as i32,
-                    right: ((span.x + span.max_width) * scale).ceil() as i32,
-                    bottom: ((span.y + span.max_height) * scale).ceil() as i32,
-                },
+                bounds,
                 default_color: span.color.to_glyphon_color(),
                 custom_glyphs: &[],
             }
@@ -444,12 +534,10 @@ impl GpuContext {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let clear = if surface.transparent {
-            // Surface transparente : fond prémultiplié.
-            to_wgpu_color(list.clear_color.to_linear_rgba(), true)
-        } else {
-            to_wgpu_color(list.clear_color.to_linear_rgba(), false)
-        };
+        let clear = to_wgpu_color(
+            list.clear_color.to_target_rgba(srgb_target),
+            surface.transparent,
+        );
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -550,10 +638,10 @@ impl GpuContext {
         self.swash_cache = SwashCache::new();
         self.scratch_buffers.truncate(32);
         self.scratch_buffers.shrink_to_fit();
-        self.swash_cache = SwashCache::new();
     }
 
     /// Largeur du texte en pixels logiques (une ligne, sans retour automatique).
+    /// La mesure est indépendante du facteur d'échelle de la surface.
     pub fn measure_text_width(&mut self, text: &str, size: f32, weight: FontWeight) -> f32 {
         if text.is_empty() || size <= 0.0 {
             return 0.0;
@@ -567,5 +655,112 @@ impl GpuContext {
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.font_system, false);
         buf.layout_runs().map(|r| r.line_w).fold(0.0_f32, f32::max)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Color;
+    use wgpu::TextureFormat::{
+        Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float, Rgba8Unorm, Rgba8UnormSrgb,
+    };
+
+    #[test]
+    fn surface_format_prefers_srgb_values_without_conversion() {
+        let dx12 = [Bgra8UnormSrgb, Bgra8Unorm, Rgba8UnormSrgb, Rgba8Unorm];
+        let metal = [Bgra8Unorm, Bgra8UnormSrgb];
+        assert_eq!(pick_format_from(&dx12, false), Bgra8Unorm);
+        assert_eq!(pick_format_from(&metal, false), Bgra8Unorm);
+        assert_eq!(
+            pick_format_from(&[Rgba8Unorm, Bgra8Unorm], false),
+            Bgra8Unorm
+        );
+        assert_eq!(
+            pick_format_from(&[Rgba16Float, Rgba8Unorm], false),
+            Rgba8Unorm
+        );
+        assert_eq!(
+            pick_format_from(&[Bgra8UnormSrgb, Rgba16Float], false),
+            Rgba16Float
+        );
+        assert_eq!(pick_format_from(&[Bgra8UnormSrgb], false), Bgra8UnormSrgb);
+        assert_eq!(pick_format_from(&[], false), Bgra8Unorm);
+        assert_eq!(pick_format_from(&dx12, true), Bgra8UnormSrgb);
+        assert_eq!(pick_format_from(&metal, true), Bgra8UnormSrgb);
+        assert_eq!(
+            pick_format_from(&[Rgba16Float, Rgba8Unorm], true),
+            Rgba16Float
+        );
+        assert_eq!(pick_format_from(&[], true), Bgra8UnormSrgb);
+    }
+
+    #[test]
+    fn text_area_snaps_origin_and_bounds_at_fractional_dpi() {
+        let mut span = TextSpan::new(10.4, 7.0, 10.1, 6.1, "abc", 12.0, Color::TRANSPARENT);
+        let (left, top, bounds) = text_area_layout(&span, 1.25);
+        assert_eq!((left, top), (13.0, 9.0));
+        assert_eq!((bounds.left, bounds.top), (13, 9));
+        assert_eq!((bounds.right, bounds.bottom), (26, 17));
+
+        let (left, top, bounds) = text_area_layout(&span, 1.5);
+        assert_eq!((left, top), (16.0, 11.0));
+        assert_eq!((bounds.left, bounds.top), (16, 11));
+        assert_eq!((bounds.right, bounds.bottom), (32, 21));
+
+        span.max_width = -2.0;
+        span.max_height = 0.0;
+        let (_, _, bounds) = text_area_layout(&span, 1.25);
+        assert_eq!(bounds.right, bounds.left);
+        assert_eq!(bounds.bottom, bounds.top);
+    }
+
+    #[test]
+    fn ui_sans_serif_selection_uses_candidate_order_and_ignores_case() {
+        let available = ["Helvetica Neue", "sf pro TEXT"];
+        let candidates = [".SF NS", "SF Pro Text", "Helvetica Neue"];
+        assert_eq!(
+            select_ui_sans_serif(&available, &candidates),
+            Some("SF Pro Text")
+        );
+        assert_eq!(
+            select_ui_sans_serif(&["Segoe UI Variable"], &["Segoe UI"]),
+            None
+        );
+    }
+
+    #[test]
+    fn web_text_coverage_stays_proportional_on_acrylic() {
+        let format = pick_format_from(&[Bgra8UnormSrgb, Bgra8Unorm], false);
+        let srgb_target = format.is_srgb();
+        let mode = text_color_mode(srgb_target);
+        assert_eq!(mode, ColorMode::Web);
+        assert_eq!(
+            text_color_mode(Bgra8UnormSrgb.is_srgb()),
+            ColorMode::Accurate
+        );
+
+        let coverage = 0.2_f64;
+        let glyph = Color::from_hex(0xFF8040).to_glyphon_color();
+        let rgb = [glyph.r(), glyph.g(), glyph.b()].map(|c| f64::from(c) / 255.0);
+        let src_alpha = f64::from(glyph.a()) / 255.0 * coverage;
+        let acrylic = Color::from_hex_alpha(0x203040, 0.3);
+
+        // Le shader glyphon Web applique la couverture à l'alpha du masque.
+        // Le mélange SrcAlpha, OneMinusSrcAlpha produit du sRGB prémultiplié.
+        for background in [Color::TRANSPARENT, acrylic] {
+            let dst = to_wgpu_color(background.to_target_rgba(srgb_target), true);
+            let out_alpha = src_alpha + dst.a * (1.0 - src_alpha);
+            let background_rgba = background.to_rgba();
+            for (i, dst_channel) in [dst.r, dst.g, dst.b].into_iter().enumerate() {
+                let out_channel = rgb[i] * src_alpha + dst_channel * (1.0 - src_alpha);
+                let expected = rgb[i] * 0.2 + f64::from(background_rgba[i] * background.a) * 0.8;
+                assert!(out_channel <= out_alpha);
+                assert!((out_channel - expected).abs() < 1e-6);
+                if dst.a == 0.0 {
+                    assert!(out_channel < rgb[i] * coverage.powf(1.0 / 2.2));
+                }
+            }
+        }
     }
 }

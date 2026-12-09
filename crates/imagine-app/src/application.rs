@@ -19,13 +19,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
 use super::drag::{
-    bookmark_drag_offsets, bookmark_storage_index, contains, desktop_scale, drop_index, hit_window,
-    step_live_detached_window, vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind,
-    LiveDetachedWindow, ScreenPoint, WindowBounds,
+    bookmark_drag_offsets, bookmark_storage_index, contains, drop_index, hit_window,
+    vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind, LiveDetachedWindow, ScreenPoint,
+    WindowBounds,
 };
 use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
-    TICK_ANIM, TICK_IDLE,
+    TICK_IDLE,
 };
 use crate::tabs::{event_tab_id, open_tab, restore_browser_with_id_base, session_from_browser, TabManager};
 use crate::Args;
@@ -413,8 +413,8 @@ impl App {
             el, source_key, tab, Some(target_pos.window_position()), false,
         )?;
         let win = &self.windows[self.window_index(window_key)?];
-        win.window
-            .set_outer_position(Position::Physical(target_pos.physical_position(&win.window)));
+        let position = target_pos.physical_position(&win.window);
+        win.window.set_outer_position(Position::Physical(position));
         Some(LiveDetachedWindow {
             window_key,
             original_index,
@@ -422,7 +422,7 @@ impl App {
             current_pos: target_pos,
             target_pos,
             grab_offset,
-            last_tick: Instant::now(),
+            last_applied_pos: position,
         })
     }
 
@@ -745,29 +745,6 @@ impl App {
         } else {
             TICK_IDLE
         };
-        if let Some(live) = shared.pointer_drag.as_mut().and_then(|drag| drag.live_detached.as_mut()) {
-            if let Some(win) = self.windows.iter().find(|win| win.key == live.window_key) {
-                let now = Instant::now();
-                let elapsed = now - live.last_tick;
-                if elapsed >= TICK_ANIM {
-                    let next = step_live_detached_window(
-                        live.current_pos,
-                        live.target_pos,
-                        elapsed.as_secs_f64(),
-                        desktop_scale(&win.window),
-                    );
-                    if next != live.current_pos {
-                        let position = next.physical_position(&win.window);
-                        if position != live.current_pos.physical_position(&win.window) {
-                            win.window.set_outer_position(Position::Physical(position));
-                        }
-                        live.current_pos = next;
-                    }
-                    live.last_tick = now;
-                }
-                delay = delay.min(TICK_ANIM.saturating_sub(live.last_tick.elapsed()));
-            }
-        }
         for win in &mut self.windows {
             delay = delay.min(WindowContext::new(win, shared).tick());
         }
@@ -946,15 +923,21 @@ impl App {
                     if let Some(live) = drag.live_detached.as_mut() {
                         live.follow(screen);
                         dragging_tab = None;
-                        drop_at = self.window_index(live.window_key)
-                            .and_then(|index| self.tab_bar_target(&self.windows[index], screen, true));
-                        if let Some((edge, vertical)) = drop_at.and_then(|(key, _)| self.tab_bar_edge(key)) {
-                            // Dégage le repère de dépôt pendant que la fenêtre suit la souris.
-                            live.target_pos = if vertical {
-                                live.target_pos.right_of(edge)
-                            } else {
-                                live.target_pos.below(edge)
-                            };
+                        if let Some(index) = self.window_index(live.window_key) {
+                            let detached_win = &self.windows[index];
+                            drop_at = self.tab_bar_target(detached_win, screen, true);
+                            if let Some((edge, vertical)) = drop_at.and_then(|(key, _)| self.tab_bar_edge(key)) {
+                                // Dégage le repère de dépôt pendant que la fenêtre suit la souris.
+                                live.target_pos = if vertical {
+                                    live.target_pos.right_of(edge)
+                                } else {
+                                    live.target_pos.below(edge)
+                                };
+                            }
+                            let next_physical = live.target_pos.physical_position(&detached_win.window);
+                            live.apply_position(next_physical, |position| {
+                                detached_win.window.set_outer_position(Position::Physical(position));
+                            });
                         }
                     } else {
                         match self.tab_drop(source, *tab, screen) {
@@ -1046,7 +1029,7 @@ impl App {
         }
     }
 
-    fn finish_live_drag(&mut self, live: LiveDetachedWindow, tab: TabId, target: Option<(u32, usize)>) {
+    fn finish_live_drag(&mut self, mut live: LiveDetachedWindow, tab: TabId, target: Option<(u32, usize)>) {
         if let Some((window_key, index)) = target {
             if self.move_tab_to_window(live.window_key, window_key, tab, Some(index), true) {
                 return;
@@ -1054,7 +1037,10 @@ impl App {
         }
         if let Some(index) = self.window_index(live.window_key) {
             let win = &self.windows[index];
-            win.window.set_outer_position(Position::Physical(live.target_pos.physical_position(&win.window)));
+            let position = live.target_pos.physical_position(&win.window);
+            live.apply_position(position, |position| {
+                win.window.set_outer_position(Position::Physical(position));
+            });
             self.show_window(index);
             self.save_session(false);
         }

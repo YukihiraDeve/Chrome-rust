@@ -1,7 +1,6 @@
 //! Seuils et géométrie des gestes de glisser-déposer.
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use imagine_core::{Bookmark, BrowserState, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
@@ -54,7 +53,7 @@ pub(super) struct LiveDetachedWindow {
     pub current_pos: ScreenPoint,
     pub target_pos: ScreenPoint,
     pub grab_offset: (f64, f64),
-    pub last_tick: Instant,
+    pub last_applied_pos: PhysicalPosition<i32>,
 }
 
 impl LiveDetachedWindow {
@@ -62,23 +61,17 @@ impl LiveDetachedWindow {
         self.cursor = cursor;
         self.target_pos = cursor.minus(self.grab_offset);
     }
-}
 
-pub(super) fn step_live_detached_window(
-    current: ScreenPoint,
-    target: ScreenPoint,
-    dt: f64,
-    desktop_scale: f64,
-) -> ScreenPoint {
-    let k = 1.0 - (-28.0 * dt).exp();
-    let next = ScreenPoint {
-        x: current.x + (target.x - current.x) * k,
-        y: current.y + (target.y - current.y) * k,
-    };
-    if (target.x - next.x).hypot(target.y - next.y) * desktop_scale < 0.5 {
-        target
-    } else {
-        next
+    pub fn apply_position(
+        &mut self,
+        position: PhysicalPosition<i32>,
+        set_outer_position: impl FnOnce(PhysicalPosition<i32>),
+    ) {
+        if position != self.last_applied_pos {
+            set_outer_position(position);
+            self.last_applied_pos = position;
+            self.current_pos = self.target_pos;
+        }
     }
 }
 
@@ -240,7 +233,7 @@ pub(super) struct ScreenPoint {
     y: f64,
 }
 
-pub(super) fn desktop_scale(window: &Window) -> f64 {
+fn desktop_scale(window: &Window) -> f64 {
     // AppKit expose des points globaux, Win32 des pixels globaux.
     if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 }
 }
@@ -259,7 +252,10 @@ impl ScreenPoint {
     }
 
     pub fn physical_position(self, window: &Window) -> PhysicalPosition<i32> {
-        let scale = desktop_scale(window);
+        self.physical_position_at_scale(desktop_scale(window))
+    }
+
+    fn physical_position_at_scale(self, scale: f64) -> PhysicalPosition<i32> {
         PhysicalPosition::new((self.x * scale).round() as i32, (self.y * scale).round() as i32)
     }
 
@@ -520,25 +516,55 @@ mod tests {
     }
 
     #[test]
-    fn live_window_moves_monotonically_and_snaps_within_half_a_physical_pixel() {
-        let target = ScreenPoint { x: 120.0, y: -76.0 };
-        let mut current = ScreenPoint { x: -180.0, y: 24.0 };
-        let mut last_distance = f64::INFINITY;
-        for _ in 0..40 {
-            let next = step_live_detached_window(current, target, 0.016, 2.0);
-            let distance = (target.x - next.x).hypot(target.y - next.y) * 2.0;
-            if next == target {
-                assert!(last_distance * (-28.0_f64 * 0.016).exp() < 0.5);
-                return;
-            }
-            assert!(next.x > current.x && next.x < target.x);
-            assert!(next.y < current.y && next.y > target.y);
-            assert!((distance - last_distance * (-28.0_f64 * 0.016).exp()).abs() < 1e-8
-                || last_distance.is_infinite());
-            current = next;
-            last_distance = distance;
-        }
-        panic!("la fenêtre n'a pas atteint la cible");
+    fn live_window_follows_the_cursor_and_only_applies_distinct_physical_positions() {
+        let grab_offset = (20.0, 12.0);
+        let cursor = ScreenPoint { x: 100.0, y: 80.0 };
+        let initial = cursor.minus(grab_offset);
+        let mut live = LiveDetachedWindow {
+            window_key: 2,
+            original_index: 0,
+            cursor,
+            current_pos: initial,
+            target_pos: initial,
+            grab_offset,
+            last_applied_pos: PhysicalPosition::new(160, 136),
+        };
+        let mut positions = Vec::new();
+        let mut apply = |live: &mut LiveDetachedWindow| {
+            let position = live.target_pos.physical_position_at_scale(2.0);
+            live.apply_position(position, |position| positions.push(position));
+        };
+
+        let cursor = ScreenPoint { x: 124.0, y: 90.0 };
+        live.follow(cursor);
+        assert_eq!(live.cursor, cursor);
+        apply(&mut live);
+        assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
+        assert_eq!(live.last_applied_pos, PhysicalPosition::new(208, 156));
+
+        live.follow(ScreenPoint { x: 124.125, y: 90.125 });
+        apply(&mut live);
+        assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
+
+        let edge = ScreenPoint { x: 116.0, y: 96.0 };
+        live.target_pos = live.target_pos.below(edge);
+        apply(&mut live);
+        assert_eq!(live.current_pos, ScreenPoint { x: 104.125, y: 96.0 });
+
+        live.follow(cursor);
+        live.target_pos = live.target_pos.right_of(edge);
+        apply(&mut live);
+        assert_eq!(live.current_pos, ScreenPoint { x: 116.0, y: 78.0 });
+
+        live.follow(cursor);
+        apply(&mut live);
+        assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
+        assert_eq!(positions, [
+            PhysicalPosition::new(208, 156),
+            PhysicalPosition::new(208, 192),
+            PhysicalPosition::new(232, 156),
+            PhysicalPosition::new(208, 156),
+        ]);
     }
 
     #[test]

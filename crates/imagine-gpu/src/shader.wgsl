@@ -7,9 +7,11 @@ struct Globals {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
+// Couleurs dans l'espace de mélange de la surface (sRGB pour Unorm, linéaire pour UnormSrgb).
+// L'entrée est non prémultipliée et la sortie du fragment est prémultipliée.
 struct Instance {
     @location(0) rect: vec4<f32>,          // x, y, w, h (physiques)
-    @location(1) fill: vec4<f32>,          // linéaire, non prémultiplié
+    @location(1) fill: vec4<f32>,
     @location(2) border_color: vec4<f32>,
     @location(3) shadow_color: vec4<f32>,
     @location(4) params: vec4<f32>,        // radius, border_width, shadow_blur, shadow_offset_y
