@@ -21,7 +21,7 @@ pub use os_vault::{
 };
 pub use window::{
     attach_overlay_window, configure_main_window, detach_overlay_window, focus_chrome,
-    resize_direction, set_overlay_clip_regions, set_window_translucent,
+    global_cursor_position, resize_direction, set_overlay_clip_regions, set_window_translucent,
 };
 
 /// Thème système courant.

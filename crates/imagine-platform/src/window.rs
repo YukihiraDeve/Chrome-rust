@@ -2,6 +2,23 @@
 
 use winit::window::{ResizeDirection, Window};
 
+/// Position du pointeur depuis le coin supérieur gauche de l'écran principal.
+/// L'unité est le point AppKit sur macOS et le pixel physique sur Windows.
+pub fn global_cursor_position() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::global_cursor_position()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::global_cursor_position()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 /// Détecte le coin ou le bord de redimensionnement à la position du pointeur.
 /// Si des zones se chevauchent, privilégie les côtés les plus proches.
 pub fn resize_direction(

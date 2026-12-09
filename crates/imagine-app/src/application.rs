@@ -417,13 +417,41 @@ impl App {
         win.window.set_outer_position(Position::Physical(position));
         Some(LiveDetachedWindow {
             window_key,
-            original_index,
+            reattach_origin: Some((source_key, original_index)),
+            initial_pos: target_pos,
             cursor: screen_cursor,
             current_pos: target_pos,
             target_pos,
             grab_offset,
             last_applied_pos: position,
         })
+    }
+
+    fn start_live_single_tab_window_drag(
+        &mut self,
+        source_key: u32,
+        grab_start: (f32, f32),
+        screen_cursor: ScreenPoint,
+    ) -> Option<LiveDetachedWindow> {
+        let source = &self.windows[self.window_index(source_key)?];
+        let outer = source.window.outer_position().ok()?;
+        let initial_pos = ScreenPoint::from_outer_position(outer, &source.window);
+        let (outer, grab_start) = if source.window.is_maximized() {
+            let first = source.last_frame.as_ref()?.tab_rects.first()?.1;
+            source.window.set_maximized(false);
+            let center = (first.x + first.width.min(100.0) / 2.0, first.y + first.height / 2.0);
+            (source.window.outer_position().ok()?, center)
+        } else {
+            (outer, grab_start)
+        };
+        let grab_offset = WindowBounds::of(&source.window)?.grab_offset(outer, grab_start);
+        Some(LiveDetachedWindow::for_single_tab_window(
+            source_key,
+            initial_pos,
+            outer,
+            screen_cursor,
+            grab_offset,
+        ))
     }
 
     fn move_tab_to_window(
@@ -790,7 +818,10 @@ impl App {
         let (key, point) = hit_window(bounds, screen)?;
         let target = &self.windows[self.window_index(key)?];
         let frame = target.last_frame.as_ref()?;
-        if target.key == source.key || target.ui.content_fullscreen || source.is_private != target.is_private
+        if target.key == source.key
+            || target.ui.content_fullscreen
+            || target.window.fullscreen().is_some()
+            || source.is_private != target.is_private
             || !contains(frame.tab_bar_rect, point)
         {
             return None;
@@ -804,6 +835,29 @@ impl App {
         let edge = winit::dpi::LogicalPosition::new(bar.x + bar.width + 4.0, bar.y + bar.height + 4.0)
             .to_physical(win.window.scale_factor());
         Some((WindowBounds::of(&win.window)?.screen(edge), bar.y > 0.0))
+    }
+
+    fn follow_live_detached_window(
+        &self,
+        live: &mut LiveDetachedWindow,
+        screen: ScreenPoint,
+    ) -> Option<(u32, usize)> {
+        live.follow(screen);
+        let win = &self.windows[self.window_index(live.window_key)?];
+        let drop_at = self.tab_bar_target(win, screen, true);
+        if let Some((edge, vertical)) = drop_at.and_then(|(key, _)| self.tab_bar_edge(key)) {
+            // Dégage le repère de dépôt pendant que la fenêtre suit la souris.
+            live.target_pos = if vertical {
+                live.target_pos.right_of(edge)
+            } else {
+                live.target_pos.below(edge)
+            };
+        }
+        let position = live.target_pos.physical_position(&win.window);
+        live.apply_position(position, |position| {
+            win.window.set_outer_position(Position::Physical(position));
+        });
+        drop_at
     }
 
     fn bookmark_drop(win: &WinState, shared: &Shared, preview: &BookmarkDragPreview) -> Option<BookmarkDrop> {
@@ -919,27 +973,21 @@ impl App {
                     native_started = imagine_platform::start_url_drag(&source.window, url, title);
                 }
                 DragKind::Tab(tab) => {
-                    dragging_tab = Some((source.key, *tab));
+                    if drag.live_detached.is_none()
+                        && !source.modifiers.alt_key()
+                        && source.browser.tabs.len() == 1
+                    {
+                        drag.live_detached = self.start_live_single_tab_window_drag(
+                            drag.window_key,
+                            drag.start(),
+                            screen,
+                        );
+                    }
                     if let Some(live) = drag.live_detached.as_mut() {
-                        live.follow(screen);
-                        dragging_tab = None;
-                        if let Some(index) = self.window_index(live.window_key) {
-                            let detached_win = &self.windows[index];
-                            drop_at = self.tab_bar_target(detached_win, screen, true);
-                            if let Some((edge, vertical)) = drop_at.and_then(|(key, _)| self.tab_bar_edge(key)) {
-                                // Dégage le repère de dépôt pendant que la fenêtre suit la souris.
-                                live.target_pos = if vertical {
-                                    live.target_pos.right_of(edge)
-                                } else {
-                                    live.target_pos.below(edge)
-                                };
-                            }
-                            let next_physical = live.target_pos.physical_position(&detached_win.window);
-                            live.apply_position(next_physical, |position| {
-                                detached_win.window.set_outer_position(Position::Physical(position));
-                            });
-                        }
+                        drop_at = self.follow_live_detached_window(live, screen);
                     } else {
+                        let source = &self.windows[index];
+                        dragging_tab = Some((source.key, *tab));
                         match self.tab_drop(source, *tab, screen) {
                             Some(TabDrop::External) => {
                                 if let Some(meta) = source.browser.tab(*tab) {
@@ -1090,8 +1138,7 @@ impl App {
         if invalid {
             let drag = shared.pointer_drag.take().expect("glissement actif");
             if let (DragKind::Tab(tab), Some(mut live)) = (drag.kind, drag.live_detached) {
-                live.follow(live.cursor);
-                let target = self.window_index(drag.window_key).map(|_| (drag.window_key, live.original_index));
+                let target = live.cancel().filter(|(key, _)| self.window_index(*key).is_some());
                 self.finish_live_drag(live, tab, target);
             }
         }
@@ -1228,9 +1275,16 @@ impl ApplicationHandler for App {
             let scale = window.scale_factor();
             PhysicalPosition::new(f64::from(x) * scale, f64::from(y) * scale)
         };
-        let screen = if shared.pointer_drag.as_ref().is_some_and(|drag| {
-            drag.live_detached.is_none() || (main && drag.window_key == key)
-        }) {
+        let screen = shared.pointer_drag.as_ref().and_then(|drag| {
+            if drag.live_detached.is_some() {
+                if !main || drag.window_key != key || (cursor_moved.is_none() && !left_released) {
+                    return None;
+                }
+                // La fenêtre qui capture la souris peut elle-même changer de position.
+                if let Some(position) = imagine_platform::global_cursor_position() {
+                    return Some(ScreenPoint::from_global(position));
+                }
+            }
             cursor_moved
                 .or_else(|| (main && left_released).then(|| local(win.cursor, &win.window)))
                 .and_then(|p| WindowBounds::of(&win.window).map(|bounds| bounds.screen(p)))
@@ -1242,9 +1296,7 @@ impl ApplicationHandler for App {
                     let position = win.last_overlay_pos?;
                     WindowBounds::of(overlay).map(|bounds| bounds.screen(position))
                 })
-        } else {
-            None
-        };
+        });
 
         if focused || left_pressed {
             self.bring_to_front(index);

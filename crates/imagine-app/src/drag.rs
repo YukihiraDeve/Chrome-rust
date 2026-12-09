@@ -36,6 +36,10 @@ impl PointerDrag {
         }
     }
 
+    pub fn start(&self) -> (f32, f32) {
+        self.start
+    }
+
     pub fn update_distance(&mut self, point: (f32, f32)) {
         let distance = (point.0 - self.start.0).hypot(point.1 - self.start.1);
         self.moved |= match self.kind {
@@ -48,7 +52,8 @@ impl PointerDrag {
 
 pub(super) struct LiveDetachedWindow {
     pub window_key: u32,
-    pub original_index: usize,
+    pub reattach_origin: Option<(u32, usize)>,
+    pub initial_pos: ScreenPoint,
     pub cursor: ScreenPoint,
     pub current_pos: ScreenPoint,
     pub target_pos: ScreenPoint,
@@ -57,9 +62,37 @@ pub(super) struct LiveDetachedWindow {
 }
 
 impl LiveDetachedWindow {
+    pub fn for_single_tab_window(
+        window_key: u32,
+        initial_pos: ScreenPoint,
+        outer: PhysicalPosition<i32>,
+        cursor: ScreenPoint,
+        grab_offset: (f64, f64),
+    ) -> Self {
+        Self {
+            window_key,
+            reattach_origin: None,
+            initial_pos,
+            cursor,
+            current_pos: initial_pos,
+            target_pos: cursor.minus(grab_offset),
+            grab_offset,
+            last_applied_pos: outer,
+        }
+    }
+
     pub fn follow(&mut self, cursor: ScreenPoint) {
         self.cursor = cursor;
         self.target_pos = cursor.minus(self.grab_offset);
+    }
+
+    pub fn cancel(&mut self) -> Option<(u32, usize)> {
+        if self.reattach_origin.is_some() {
+            self.follow(self.cursor);
+        } else {
+            self.target_pos = self.initial_pos;
+        }
+        self.reattach_origin
     }
 
     pub fn apply_position(
@@ -239,6 +272,18 @@ fn desktop_scale(window: &Window) -> f64 {
 }
 
 impl ScreenPoint {
+    pub fn from_global((x, y): (f64, f64)) -> Self {
+        Self { x, y }
+    }
+
+    pub fn from_outer_position(position: PhysicalPosition<i32>, window: &Window) -> Self {
+        Self::from_physical_position_at_scale(position, desktop_scale(window))
+    }
+
+    fn from_physical_position_at_scale(position: PhysicalPosition<i32>, scale: f64) -> Self {
+        Self::from_global((f64::from(position.x) / scale, f64::from(position.y) / scale))
+    }
+
     pub fn minus(self, (x, y): (f64, f64)) -> Self {
         Self { x: self.x - x, y: self.y - y }
     }
@@ -289,8 +334,8 @@ impl WindowBounds {
 
     pub fn grab_offset(self, outer: PhysicalPosition<i32>, (x, y): (f32, f32)) -> (f64, f64) {
         let global = self.screen(PhysicalPosition::new(f64::from(x) * self.scale, f64::from(y) * self.scale));
-        (global.x - f64::from(outer.x) / self.desktop_scale,
-            global.y - f64::from(outer.y) / self.desktop_scale)
+        let outer = ScreenPoint::from_physical_position_at_scale(outer, self.desktop_scale);
+        (global.x - outer.x, global.y - outer.y)
     }
 
     pub fn screen(self, local: PhysicalPosition<f64>) -> ScreenPoint {
@@ -522,7 +567,8 @@ mod tests {
         let initial = cursor.minus(grab_offset);
         let mut live = LiveDetachedWindow {
             window_key: 2,
-            original_index: 0,
+            reattach_origin: Some((1, 0)),
+            initial_pos: initial,
             cursor,
             current_pos: initial,
             target_pos: initial,
@@ -565,6 +611,75 @@ mod tests {
             PhysicalPosition::new(232, 156),
             PhysicalPosition::new(208, 156),
         ]);
+
+        live.target_pos = live.target_pos.below(edge);
+        assert_eq!(live.cancel(), Some((1, 0)));
+        assert_eq!(live.target_pos, cursor.minus(grab_offset));
+    }
+
+    #[test]
+    fn single_tab_window_tracks_the_original_grab_and_restores_its_position() {
+        let outer = PhysicalPosition::new(160, 136);
+        let bounds = WindowBounds {
+            origin: PhysicalPosition::new(164, 142),
+            size: PhysicalSize::new(800, 600),
+            scale: 2.0,
+            desktop_scale: 2.0,
+        };
+        let mut drag = PointerDrag::new(1, (42.5, 15.5), DragKind::Tab(TabId(1)));
+        let initial_pos = ScreenPoint::from_physical_position_at_scale(outer, 2.0);
+        let grab_offset = bounds.grab_offset(outer, drag.start());
+        let grab_cursor = ScreenPoint::from_global((124.5, 86.5));
+        assert_eq!(grab_cursor.minus(grab_offset), initial_pos);
+
+        drag.update_distance(bounds.local(ScreenPoint::from_global((132.0, 86.5))));
+        assert!(!drag.moved);
+        let threshold_cursor = ScreenPoint::from_global((132.5, 86.5));
+        drag.update_distance(bounds.local(threshold_cursor));
+        assert!(drag.moved);
+        let mut live = LiveDetachedWindow::for_single_tab_window(
+            drag.window_key, initial_pos, outer, threshold_cursor, grab_offset,
+        );
+        assert_eq!(live.window_key, drag.window_key);
+        assert_eq!(live.reattach_origin, None);
+        assert_eq!(live.current_pos, initial_pos);
+
+        let apply = |live: &mut LiveDetachedWindow, expected| {
+            let position = live.target_pos.physical_position_at_scale(2.0);
+            let mut applied = None;
+            live.apply_position(position, |position| applied = Some(position));
+            assert_eq!(applied, Some(expected));
+        };
+        apply(&mut live, PhysicalPosition::new(176, 136));
+
+        let cursor = ScreenPoint::from_global((144.5, 96.5));
+        live.follow(cursor);
+        apply(&mut live, PhysicalPosition::new(200, 156));
+
+        let edge = ScreenPoint::from_global((112.0, 102.0));
+        live.target_pos = live.target_pos.below(edge);
+        apply(&mut live, PhysicalPosition::new(200, 204));
+        live.follow(cursor);
+        live.target_pos = live.target_pos.right_of(edge);
+        apply(&mut live, PhysicalPosition::new(224, 156));
+        live.follow(cursor);
+        apply(&mut live, PhysicalPosition::new(200, 156));
+
+        assert_eq!(live.cancel(), None);
+        apply(&mut live, outer);
+        assert_eq!(live.current_pos, initial_pos);
+    }
+
+    #[test]
+    fn global_cursor_coordinates_match_physical_window_positions() {
+        for (global, scale, physical) in [
+            ((-520.0, -180.0), 1.0, PhysicalPosition::new(-520, -180)),
+            ((-260.5, 45.5), 2.0, PhysicalPosition::new(-521, 91)),
+        ] {
+            let point = ScreenPoint::from_global(global);
+            assert_eq!(point.physical_position_at_scale(scale), physical);
+            assert_eq!(ScreenPoint::from_physical_position_at_scale(physical, scale), point);
+        }
     }
 
     #[test]

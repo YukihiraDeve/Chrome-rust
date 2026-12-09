@@ -6,7 +6,7 @@ use imagine_core::{MemoryPressure, ResolvedTheme};
 use objc2::{rc::Retained, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAutoresizingMaskOptions, NSColor, NSPasteboard, NSPasteboardTypeString,
+    NSAutoresizingMaskOptions, NSColor, NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen,
     NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
     NSWindowTitleVisibility,
@@ -14,6 +14,13 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSString, NSUserDefaults};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+
+pub fn global_cursor_position() -> Option<(f64, f64)> {
+    let mtm = MainThreadMarker::new()?;
+    let point = NSEvent::mouseLocation();
+    let screen_height = NSScreen::screens(mtm).firstObject()?.frame().size.height;
+    Some((point.x, screen_height - point.y))
+}
 
 const RUSAGE_INFO_V4: c_int = 4;
 
