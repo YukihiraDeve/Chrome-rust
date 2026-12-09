@@ -433,11 +433,13 @@ struct Staging(PathBuf);
 
 impl Staging {
     fn new(parent: &Path) -> Result<Self, String> {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| format!("horloge système : {e}"))?
             .as_nanos();
-        let path = parent.join(format!(".imagine-{}-{timestamp}", std::process::id()));
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = parent.join(format!(".imagine-{}-{timestamp}-{seq}", std::process::id()));
         fs::create_dir(&path).map_err(|e| format!("création de {} : {e}", path.display()))?;
         Ok(Self(path))
     }
