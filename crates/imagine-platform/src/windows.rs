@@ -2,20 +2,22 @@
 
 use imagine_core::MemoryPressure;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
-    DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWM_SYSTEMBACKDROP_TYPE,
+    DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
 };
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCDESTROY,
+    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::DataExchange::{
@@ -34,6 +36,51 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use winit::window::Window;
+
+const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
+
+pub fn configure_main_window(window: &Window) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    // SAFETY: HWND winit valide, sur le thread UI qui a créé la fenêtre.
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(frame_subclass_proc), FRAME_SUBCLASS_ID, 0);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_SYSMENU.0 as isize));
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+unsafe extern "system" fn frame_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    // SAFETY: pour WM_STYLECHANGING, Win32 fournit un STYLESTRUCT modifiable.
+    // Les appels de sous-classement utilisent la fenêtre et l'ID fournis au callback.
+    unsafe {
+        if msg == WM_STYLECHANGING && wparam.0 as i32 == GWL_STYLE.0 && lparam.0 != 0 {
+            // Winit réapplique les styles lors des changements d'état de la fenêtre.
+            (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_SYSMENU.0;
+        }
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(frame_subclass_proc), uid);
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
 
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
     let Some(hwnd) = window_hwnd(window) else {
@@ -68,13 +115,30 @@ pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> boo
                 std::mem::size_of_val(&backdrop) as u32,
             )
         };
-        if enabled
-            && DwmExtendFrameIntoClientArea(hwnd, &glass).is_ok()
-            && set_backdrop(DWMSBT_TABBEDWINDOW)
-                .or_else(|_| set_backdrop(DWMSBT_MAINWINDOW))
-                .is_ok()
-        {
-            return true;
+        if enabled && DwmExtendFrameIntoClientArea(hwnd, &glass).is_ok() {
+            let backdrops = match std::env::var("IMAGINE_WIN_BACKDROP").as_deref() {
+                Ok("mica_alt") => [
+                    DWMSBT_TABBEDWINDOW,
+                    DWMSBT_TRANSIENTWINDOW,
+                    DWMSBT_MAINWINDOW,
+                ],
+                Ok("mica") => [
+                    DWMSBT_MAINWINDOW,
+                    DWMSBT_TRANSIENTWINDOW,
+                    DWMSBT_TABBEDWINDOW,
+                ],
+                _ => [
+                    DWMSBT_TRANSIENTWINDOW,
+                    DWMSBT_TABBEDWINDOW,
+                    DWMSBT_MAINWINDOW,
+                ],
+            };
+            if backdrops
+                .into_iter()
+                .any(|backdrop| set_backdrop(backdrop).is_ok())
+            {
+                return true;
+            }
         }
         let _ = set_backdrop(DWMSBT_NONE);
         let _ = DwmExtendFrameIntoClientArea(hwnd, &shadow);

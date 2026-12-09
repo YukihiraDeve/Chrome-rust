@@ -47,11 +47,13 @@ pub fn resize_direction(
     None
 }
 
-/// Configure la fenêtre principale (barre de titre transparente sur macOS).
+/// Configure la barre de titre de la fenêtre principale.
 pub fn configure_main_window(window: &Window) {
     #[cfg(target_os = "macos")]
     crate::macos::configure_main_window(window);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    crate::windows::configure_main_window(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = window;
 }
 

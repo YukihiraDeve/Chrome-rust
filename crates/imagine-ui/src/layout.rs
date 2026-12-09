@@ -162,7 +162,11 @@ pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let settings = &input.browser.settings;
     let pal = ThemePalette::for_theme_and_accent(input.theme, settings.accent)
-        .with_chrome_translucency(input.chrome_translucent_effective, settings.chrome_opacity);
+        .with_chrome_translucency(
+            input.chrome_translucent_effective,
+            settings.chrome_opacity,
+            input.platform,
+        );
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
     let content_rect = r(0.0, 0.0, w, h);
     let mut out = FrameOutput {

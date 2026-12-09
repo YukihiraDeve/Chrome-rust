@@ -1572,14 +1572,23 @@ fn accent_palettes_are_distinct_and_color_the_new_tab() {
 #[test]
 fn chrome_translucency_preserves_the_content_and_foreground_palette() {
     let base = ThemePalette::for_theme(ResolvedTheme::Dark);
-    let alpha = base.with_chrome_translucency(true, 84);
+    let alpha = base.with_chrome_translucency(true, 84, PlatformChrome::MacOs);
     assert_eq!(alpha.chrome_bg.a, 0.84);
     assert!((alpha.toolbar_bg.a - 0.89).abs() < f32::EPSILON);
     assert_eq!(alpha.content_bg.a, 1.0);
     assert_eq!(alpha, ThemePalette { chrome_bg: alpha.chrome_bg, toolbar_bg: alpha.toolbar_bg, ..base });
-    assert_eq!(base.with_chrome_translucency(false, 84), base);
-    assert_eq!(base.with_chrome_translucency(true, 0).chrome_bg.a, 0.6);
-    assert_eq!(base.with_chrome_translucency(true, 255).toolbar_bg.a, 0.96);
+    assert_eq!(
+        base.with_chrome_translucency(false, 84, PlatformChrome::MacOs),
+        base,
+    );
+    assert_eq!(
+        base.with_chrome_translucency(true, 0, PlatformChrome::MacOs).chrome_bg.a,
+        0.6,
+    );
+    assert_eq!(
+        base.with_chrome_translucency(true, 255, PlatformChrome::MacOs).toolbar_bg.a,
+        0.96,
+    );
 
     let mut b = browser(LayoutMode::Horizontal);
     b.navigate_active("https://example.com", 1);
@@ -1596,6 +1605,38 @@ fn chrome_translucency_preserves_the_content_and_foreground_palette() {
     assert_eq!(opaque.main_list.clear_color, base.chrome_bg);
     assert!(opaque.main_list.quads.iter().any(|q| q.y == 0.0 && q.fill == base.chrome_bg));
     assert!(opaque.main_list.quads.iter().any(|q| q.y == TAB_BAR_H && q.fill == base.toolbar_bg));
+}
+
+#[test]
+fn windows_chrome_translucency_uses_the_configured_opacity_tiers() {
+    for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+        let base = ThemePalette::for_theme(theme);
+        for (opacity, chrome, toolbar) in [
+            (92, 0.55, 0.85),
+            (88, 0.55, 0.85),
+            (87, 0.30, 0.70),
+            (84, 0.30, 0.70),
+            (78, 0.30, 0.70),
+            (77, 0.00, 0.48),
+            (74, 0.00, 0.48),
+        ] {
+            let palette = base.with_chrome_translucency(true, opacity, PlatformChrome::Windows);
+            assert_eq!(palette.content_bg.a, 1.0);
+            assert_eq!(
+                palette,
+                ThemePalette {
+                    chrome_bg: base.chrome_bg.with_alpha(chrome),
+                    toolbar_bg: base.toolbar_bg.with_alpha(toolbar),
+                    ..base
+                },
+                "thème {theme:?}, opacité {opacity}",
+            );
+        }
+        assert_eq!(
+            base.with_chrome_translucency(false, 74, PlatformChrome::Windows),
+            base,
+        );
+    }
 }
 
 #[test]

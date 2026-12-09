@@ -3,6 +3,8 @@
 use imagine_core::{AccentColor, ResolvedTheme};
 use imagine_gpu::Color;
 
+use crate::state::PlatformChrome;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemePalette {
     pub chrome_bg: Color,
@@ -29,11 +31,26 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    pub fn with_chrome_translucency(mut self, enabled: bool, opacity_pct: u8) -> Self {
+    pub fn with_chrome_translucency(
+        mut self,
+        enabled: bool,
+        opacity_pct: u8,
+        platform: PlatformChrome,
+    ) -> Self {
         if enabled {
-            let alpha = f32::from(opacity_pct.clamp(60, 100)) / 100.0;
-            self.chrome_bg = self.chrome_bg.with_alpha(alpha);
-            self.toolbar_bg = self.toolbar_bg.with_alpha((alpha + 0.05).min(0.96));
+            let (chrome_alpha, toolbar_alpha) = match platform {
+                PlatformChrome::MacOs => {
+                    let alpha = f32::from(opacity_pct.clamp(60, 100)) / 100.0;
+                    (alpha, (alpha + 0.05).min(0.96))
+                }
+                PlatformChrome::Windows => match opacity_pct {
+                    88.. => (0.55, 0.85),
+                    78..=87 => (0.30, 0.70),
+                    _ => (0.00, 0.48),
+                },
+            };
+            self.chrome_bg = self.chrome_bg.with_alpha(chrome_alpha);
+            self.toolbar_bg = self.toolbar_bg.with_alpha(toolbar_alpha);
         }
         self
     }
