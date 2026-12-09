@@ -343,6 +343,16 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
     match section {
         General => vec![Group::Rows(vec![
             row(
+                "Navigateur par défaut",
+                "Ouvrir les liens des autres applications avec Imagine",
+                Button("Définir par défaut", UiAction::RequestDefaultBrowser),
+            ),
+            row(
+                "Ouvrir au démarrage de l'ordinateur",
+                "Imagine se lance avec votre session",
+                Switch(s.launch_at_login, UiAction::ToggleLaunchAtLogin),
+            ),
+            row(
                 "Au démarrage",
                 "Choisissez ce qu'Imagine ouvre au lancement",
                 Choice(
@@ -372,6 +382,11 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 "Personnaliser Imagine",
                 "",
                 Button("Personnaliser", UiAction::OpenCustomize),
+            ),
+            row(
+                "Assistant de première utilisation",
+                "",
+                Button("Revoir l'assistant de bienvenue", UiAction::OpenOnboarding),
             ),
         ])],
         SearchEngine => {

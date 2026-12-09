@@ -15,7 +15,7 @@ impl Default for Color {
     }
 }
 
-fn srgb_to_linear(c: f32) -> f32 {
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -234,10 +234,27 @@ impl TextSpan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageId {
+    Mascot,
+}
+
+/// Image en pixels logiques, dessinée entre les quads et les textes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageQuad {
+    pub id: ImageId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub opacity: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DrawList {
     pub clear_color: Color,
     pub quads: Vec<Quad>,
+    pub images: Vec<ImageQuad>,
     pub texts: Vec<TextSpan>,
     /// Couche 1 : quads dessinés par-dessus tout le contenu de la couche 0.
     pub overlay_quads: Vec<Quad>,
@@ -249,10 +266,7 @@ impl DrawList {
     pub fn new(clear_color: Color) -> Self {
         Self {
             clear_color,
-            quads: Vec::new(),
-            texts: Vec::new(),
-            overlay_quads: Vec::new(),
-            overlay_texts: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -280,6 +294,7 @@ impl DrawList {
     pub fn clear(&mut self, clear_color: Color) {
         self.clear_color = clear_color;
         self.quads.clear();
+        self.images.clear();
         self.texts.clear();
         self.overlay_quads.clear();
         self.overlay_texts.clear();
@@ -287,6 +302,7 @@ impl DrawList {
 
     pub fn estimated_bytes(&self) -> usize {
         self.quads.capacity() * std::mem::size_of::<Quad>()
+            + self.images.capacity() * std::mem::size_of::<ImageQuad>()
             + self.texts.capacity() * std::mem::size_of::<TextSpan>()
             + self.overlay_quads.capacity() * std::mem::size_of::<Quad>()
             + self.overlay_texts.capacity() * std::mem::size_of::<TextSpan>()
@@ -375,6 +391,28 @@ mod tests {
         assert!(l.estimated_bytes() > 0);
         l.clear(Color::TRANSPARENT);
         assert!(l.quads.is_empty() && l.texts.is_empty());
+    }
+
+    #[test]
+    fn draw_list_images_are_empty_by_default_and_reused_on_clear() {
+        assert!(DrawList::default().images.is_empty());
+        let mut list = DrawList::new(Color::TRANSPARENT);
+        assert!(list.images.is_empty());
+        let quad = ImageQuad {
+            id: ImageId::Mascot,
+            x: 1.0,
+            y: 2.0,
+            w: 64.0,
+            h: 64.0,
+            opacity: 0.5,
+        };
+        list.images.push(quad);
+        assert_eq!(list.images, [quad]);
+        let bytes = list.estimated_bytes();
+        assert!(bytes >= std::mem::size_of::<ImageQuad>());
+        list.clear(Color::TRANSPARENT);
+        assert!(list.images.is_empty());
+        assert_eq!(list.estimated_bytes(), bytes);
     }
 
     #[test]

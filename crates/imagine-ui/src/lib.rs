@@ -8,6 +8,7 @@ mod draw;
 pub mod layout;
 mod menu;
 pub mod omnibox;
+pub mod onboarding;
 pub mod pages;
 mod settings_page;
 pub mod state;
@@ -15,6 +16,7 @@ pub mod theme;
 
 pub use bookmarks_page::BOOKMARK_MANAGER_ROW_H;
 pub use layout::{build_frame, FrameOutput, PageData, RenderInput};
+pub use onboarding::{OnboardingImportSource, OnboardingState, OnboardingStep};
 pub use state::{
     BookmarkDragPreview, BookmarkDragSurface, BookmarkPopoverState, ContextMenuItem, ContextMenuState, HitBox, MainSubmenu, PendingPassword,
     PlatformChrome, SettingsSection, UiAction, UiState,

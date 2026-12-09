@@ -31,6 +31,8 @@ use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
 mod application;
 #[path = "bookmarks.rs"]
 mod bookmarks;
+#[path = "onboarding.rs"]
+mod onboarding;
 #[path = "page_tools.rs"]
 mod page_tools;
 #[path = "drag.rs"]
@@ -148,7 +150,7 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
         UiAction::CycleSafeBrowsing => settings.safe_browsing = settings.safe_browsing.next(),
         UiAction::ToggleAlwaysHttps => settings.always_https = !settings.always_https,
         UiAction::ToggleDoNotTrack => settings.do_not_track = !settings.do_not_track,
-        UiAction::CycleStartupBehavior => {
+        UiAction::CycleStartupBehavior | UiAction::ToggleRestoreTabs => {
             settings.startup_behavior = match settings.startup_behavior {
                 StartupBehavior::NewTab => StartupBehavior::RestoreSession,
                 StartupBehavior::RestoreSession => StartupBehavior::NewTab,
@@ -157,6 +159,10 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
         _ => return false,
     }
     true
+}
+
+fn pick_import_file(title: &str, extensions: &[&str]) -> std::io::Result<Option<String>> {
+    imagine_platform::pick_file_dialog(title, extensions).map(std::fs::read_to_string).transpose()
 }
 
 fn clear_imported_cookies(storage: &Storage) -> rusqlite::Result<()> {
@@ -228,6 +234,7 @@ struct Shared {
     tabs: TabManager,
     owner: HashMap<TabId, u32>,
     gpu: GpuContext,
+    onboarding_windows: usize,
     storage: Storage,
     settings: AppSettings,
     shortcuts: Vec<Shortcut>,
@@ -358,6 +365,10 @@ impl<'a> WindowContext<'a> {
     /// Rafraîchit favori/identifiants de l'onglet actif et les listes de la page interne ouverte.
     /// Hors `imagine://passwords`, plus aucun secret n'est conservé en mémoire.
     fn refresh_page_data(&mut self) {
+        self.win.dirty = true;
+        if self.win.ui.onboarding.is_some() {
+            return;
+        }
         let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
         let is_web = url.starts_with("http://") || url.starts_with("https://");
         self.refresh_bookmark_data();
@@ -406,7 +417,6 @@ impl<'a> WindowContext<'a> {
                 }
             }
         }
-        self.win.dirty = true;
     }
 
     fn show_toast(&mut self, msg: impl Into<String>) {
@@ -458,7 +468,7 @@ impl<'a> WindowContext<'a> {
                     }
                 }
                 TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable } => {
-                    if self.win.ui.content_fullscreen {
+                    if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                         continue;
                     }
                     let content = self.win.last_frame.as_ref().map(|f| f.content_rect);
@@ -481,7 +491,7 @@ impl<'a> WindowContext<'a> {
                     }
                 }
                 TabSideEffect::CredentialsSubmitted { origin, username, password } => {
-                    if self.win.is_private { continue; }
+                    if self.win.is_private || self.win.ui.onboarding.is_some() { continue; }
                     let known = self.shared.storage
                         .find_passwords_for_origin(&origin)
                         .unwrap_or_default()
@@ -543,13 +553,17 @@ impl<'a> WindowContext<'a> {
 
     // ---------- Persistance ----------
 
-    fn save_settings(&mut self) {
+    fn publish_settings(&mut self) {
         let settings = self.win.browser.settings.clone();
         self.win.browser.settings.clone_from(&self.shared.settings);
         self.shared.tabs.apply_settings(&mut self.win.browser, &settings);
         self.shared.settings = settings;
         self.win.apply_chrome_translucency();
         self.shared.preferences_changed = true;
+    }
+
+    fn save_settings(&mut self) {
+        self.publish_settings();
         if !self.shared.smoke {
             if let Err(e) = self.shared.storage.save_settings(&self.shared.settings) {
                 tracing::warn!("sauvegarde des réglages : {e}");
@@ -572,6 +586,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn fullscreen_changed(&mut self, tab: TabId, active: bool) {
+        if self.win.ui.onboarding.is_some() {
+            return;
+        }
         if !active {
             if self.win.pre_fullscreen.as_ref().is_some_and(|fs| fs.tab == tab) {
                 self.leave_fullscreen(false);
@@ -638,6 +655,10 @@ impl<'a> WindowContext<'a> {
     }
 
     fn open_url_in_new_tab(&mut self, url: &str, now: u64) {
+        if InternalPage::from_url(url) == Some(InternalPage::Welcome) {
+            self.dispatch(UiAction::OpenOnboarding);
+            return;
+        }
         self.leave_fullscreen(true);
         let id = open_tab(&mut self.win.browser, url, now);
         self.register_tab(id);
@@ -799,7 +820,7 @@ impl<'a> WindowContext<'a> {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 self.on_right_click(other_windows);
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, .. } if self.win.ui.onboarding.is_none() => {
                 let dy = scroll_delta(delta, self.win.window.scale_factor());
                 // Sur Windows, la molette peut être envoyée à la fenêtre qui conserve le focus.
                 let point = self.win.last_overlay_pos.and_then(|_| self.win.last_frame.as_ref()?.overlay_rect)
@@ -950,7 +971,7 @@ impl<'a> WindowContext<'a> {
 
     /// Clic droit sur la fenêtre principale : menu contextuel selon la zone survolée.
     fn on_right_click(&mut self, other_windows: &[(u32, String)]) {
-        if self.win.ui.content_fullscreen {
+        if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
             return;
         }
         imagine_platform::focus_chrome(&self.win.window);
@@ -1178,6 +1199,18 @@ impl<'a> WindowContext<'a> {
         if event.state != ElementState::Pressed {
             return;
         }
+        if let Some(state) = &self.win.ui.onboarding {
+            if map_shortcut_event(event, self.win.modifiers) == Some(ShortcutCmd::Quit) {
+                self.dispatch(UiAction::QuitApp);
+            } else if self.win.modifiers.is_empty() && !event.repeat {
+                match event.logical_key {
+                    Key::Named(NamedKey::Enter) => self.dispatch(state.step.primary_action()),
+                    Key::Named(NamedKey::Escape) => self.dispatch(UiAction::OnboardingBack),
+                    _ => {}
+                }
+            }
+            return;
+        }
         let editing = self.win.ui.omnibox_open
             || self.win.ui.add_shortcut_open
             || self.win.ui.add_password_open
@@ -1260,6 +1293,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn run_shortcut(&mut self, cmd: ShortcutCmd) {
+        if self.win.ui.onboarding.is_some() && cmd != ShortcutCmd::Quit {
+            return;
+        }
         let action = match cmd {
             ShortcutCmd::OpenOmnibox => UiAction::OpenOmnibox,
             ShortcutCmd::NewTab => UiAction::NewTab,
@@ -1604,6 +1640,10 @@ impl<'a> WindowContext<'a> {
     }
 
     fn navigate_active(&mut self, raw: &str) {
+        if InternalPage::from_url(raw) == Some(InternalPage::Welcome) {
+            self.dispatch(UiAction::OpenOnboarding);
+            return;
+        }
         self.leave_fullscreen(true);
         if self.win.browser.navigate_active(raw, now_ms()).is_some() {
             self.clear_internal_editors();
@@ -1867,6 +1907,9 @@ impl<'a> WindowContext<'a> {
             UiAction::ToggleAdblock => {
                 let s = &mut self.win.browser.settings;
                 s.adblock_enabled = !s.adblock_enabled;
+                if self.win.ui.onboarding.is_some() {
+                    s.block_third_party_cookies = s.adblock_enabled;
+                }
                 self.save_settings();
             }
             UiAction::ToggleGoogleSuggestions => {
@@ -2096,6 +2139,24 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::ImportPasswordsCsv => self.import_passwords_csv(now),
             UiAction::ImportCookiesFile => self.import_cookies_file(),
+            UiAction::ImportBookmarksHtml => self.import_bookmarks_html(),
+            UiAction::OpenOnboarding => {
+                if let Err(e) = self.open_onboarding() {
+                    tracing::warn!("chargement de l'assistant : {e}");
+                    self.show_toast("Impossible d’ouvrir l’assistant de bienvenue.");
+                }
+            }
+            UiAction::OnboardingNext | UiAction::OnboardingBack | UiAction::OnboardingSkip => {
+                self.change_onboarding_step(action);
+            }
+            UiAction::OnboardingSelectImportSource(_) | UiAction::OnboardingToggleImportBookmarks
+            | UiAction::OnboardingToggleImportHistory | UiAction::OnboardingToggleImportPasswords => {
+                self.change_onboarding_import(action);
+            }
+            UiAction::OnboardingRunImport => self.run_onboarding_import(now),
+            UiAction::OnboardingFinish => self.finish_onboarding(),
+            UiAction::RequestDefaultBrowser => self.request_default_browser(),
+            UiAction::ToggleLaunchAtLogin => self.toggle_launch_at_login(),
             UiAction::ToggleOsKeychainSync => {
                 let s = &mut self.win.browser.settings;
                 s.sync_os_keychain = !s.sync_os_keychain;
@@ -2169,7 +2230,7 @@ impl<'a> WindowContext<'a> {
             | UiAction::ResetAppearanceDefaults | UiAction::SetSearchEngine(_) | UiAction::ToggleAutocompleteUrls
             | UiAction::CycleFontSize | UiAction::CycleDefaultZoom | UiAction::ToggleThirdPartyCookies
             | UiAction::CycleSafeBrowsing | UiAction::ToggleAlwaysHttps | UiAction::ToggleDoNotTrack
-            | UiAction::CycleStartupBehavior => self.update_preferences(action),
+            | UiAction::CycleStartupBehavior | UiAction::ToggleRestoreTabs => self.update_preferences(action),
             UiAction::GoHome => self.navigate_active(InternalPage::NewTab.url()),
             UiAction::ClearBrowsingData => self.clear_browsing_data(),
             UiAction::FocusSettingsSearch => self.win.ui.settings_search_focused = true,
@@ -2312,9 +2373,8 @@ impl<'a> WindowContext<'a> {
     }
 
     fn read_picked_file(&mut self, title: &str, exts: &[&str]) -> Option<String> {
-        let path = imagine_platform::pick_file_dialog(title, exts)?;
-        match std::fs::read_to_string(&path) {
-            Ok(txt) => Some(txt),
+        match pick_import_file(title, exts) {
+            Ok(contents) => contents,
             Err(e) => {
                 tracing::warn!("lecture du fichier d'import : {e}");
                 self.show_toast("Lecture du fichier impossible");
@@ -2483,9 +2543,10 @@ impl<'a> WindowContext<'a> {
 
         // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
         // l'omnibox et le menu utilisent l'overlay.
-        let wants_overlay = !self.win.ui.content_fullscreen && self.win.wants_overlay();
-        let active_is_webview = self.shared.tabs.active_is_webview(&self.win.browser);
-        let drag_overlay = self.win.ui.bookmark_drag.is_some() && !wants_overlay;
+        let onboarding = self.win.ui.onboarding.is_some();
+        let wants_overlay = !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
+        let active_is_webview = !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
+        let drag_overlay = !onboarding && self.win.ui.bookmark_drag.is_some() && !wants_overlay;
         let use_window = (wants_overlay || drag_overlay) && active_is_webview && !self.win.overlay_failed;
         let mut inline = !use_window;
         if self.win.bookmark_animation_active() {
@@ -2523,10 +2584,12 @@ impl<'a> WindowContext<'a> {
         let hide = (wants_overlay || drag_overlay) && active_is_webview && inline;
         let key = self.win.key;
         let owner = &self.shared.owner;
-        self.shared.tabs.sync_active(
-            &mut self.win.browser, &self.win.window, out.content_rect, hide, self.win.is_private,
-            |id| owner.get(&id) == Some(&key),
-        );
+        if !onboarding {
+            self.shared.tabs.sync_active(
+                &mut self.win.browser, &self.win.window, out.content_rect, hide, self.win.is_private,
+                |id| owner.get(&id) == Some(&key),
+            );
+        }
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
         if self.win.focus_chrome_pending {
             self.win.focus_chrome_pending = false;
@@ -2544,7 +2607,7 @@ impl<'a> WindowContext<'a> {
         if let Some(panel) = out.customize_panel_rect {
             self.win.ui.customize_scroll_y = self.win.ui.customize_scroll_y.clamp(0.0, imagine_ui::customize::customize_scroll_limit(panel));
         }
-        if self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
+        if !onboarding && self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
             self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
         }
         self.win.last_frame = Some(out);
@@ -2737,7 +2800,7 @@ impl WinState {
     fn apply_chrome_translucency(&mut self) {
         self.chrome_backdrop_supported = imagine_platform::set_window_translucent(
             &self.window,
-            self.browser.settings.chrome_translucent,
+            self.ui.onboarding.is_none() && self.browser.settings.chrome_translucent,
             self.resolved_theme() == imagine_core::ResolvedTheme::Dark,
         );
     }

@@ -1,6 +1,9 @@
 //! Implémentation macOS (libproc, sysctl, AppKit).
 
 use std::ffi::{c_char, c_int, c_void, CString};
+use std::fs;
+use std::io::ErrorKind;
+use std::process::Command;
 
 use imagine_core::{MemoryPressure, ResolvedTheme};
 use objc2::{rc::Retained, MainThreadOnly};
@@ -11,7 +14,9 @@ use objc2_app_kit::{
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
-use objc2_foundation::{MainThreadMarker, NSString, NSUserDefaults};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSDictionary, NSNumber, NSObject, NSString, NSUserDefaults, NSURL,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
@@ -196,6 +201,71 @@ pub fn detect_theme() -> ResolvedTheme {
         // Clé absente : macOS est en mode clair.
         None => ResolvedTheme::Light,
     }
+}
+
+const BUNDLE_ID: &str = "dev.imagine.browser";
+
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let agents = dirs::home_dir()
+        .ok_or("Dossier personnel introuvable.")?
+        .join("Library/LaunchAgents");
+    let path = agents.join(format!("{BUNDLE_ID}.plist"));
+    if !enabled {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Impossible de supprimer le LaunchAgent : {e}")),
+        };
+    }
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe
+        .to_str()
+        .ok_or("Le chemin d’Imagine ne peut pas être encodé en UTF-8.")?;
+    let label = NSString::from_str(BUNDLE_ID);
+    let args = NSArray::from_retained_slice(&[NSString::from_str(exe)]);
+    let run_at_load = NSNumber::numberWithBool(true);
+    let values: [&NSObject; 3] = [&label, &args, &run_at_load];
+    let keys = ["Label", "ProgramArguments", "RunAtLoad"].map(NSString::from_str);
+    let plist = NSDictionary::from_slices(&keys.each_ref().map(|key| &**key), &values);
+    let url = NSURL::from_file_path(&path).ok_or("Chemin du LaunchAgent invalide.")?;
+    fs::create_dir_all(agents)
+        .map_err(|e| format!("Impossible de créer le dossier LaunchAgents : {e}"))?;
+    // SAFETY: le dictionnaire ne contient que des types plist et l'URL désigne un fichier.
+    unsafe { plist.writeToURL_error(&url) }
+        .map_err(|e| format!("Impossible d’enregistrer le LaunchAgent : {e}"))
+}
+
+#[link(name = "CoreServices", kind = "framework")]
+extern "C" {
+    fn LSSetDefaultHandlerForURLScheme(scheme: *const c_void, bundle_id: *const c_void) -> i32;
+}
+
+pub fn request_default_browser() -> Result<String, String> {
+    let bundle_id = NSString::from_str(BUNDLE_ID);
+    let statuses = ["http", "https"].map(|scheme| {
+        let scheme = NSString::from_str(scheme);
+        // SAFETY: NSString est compatible avec CFString via le pont Core Foundation.
+        // Les deux chaînes restent en vie pendant l'appel.
+        unsafe {
+            LSSetDefaultHandlerForURLScheme(
+                Retained::as_ptr(&scheme).cast(),
+                Retained::as_ptr(&bundle_id).cast(),
+            )
+        }
+    });
+    if statuses != [0, 0] {
+        let status = Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.Desktop-Settings.extension")
+            .status()
+            .map_err(|e| format!("Impossible d’ouvrir les Réglages Système : {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "Impossible d’ouvrir les Réglages Système ({status})."
+            ));
+        }
+    }
+    Ok("Confirmez Imagine comme navigateur par défaut dans la boîte de dialogue ou les Réglages Système.".into())
 }
 
 pub fn read_clipboard_text() -> Option<String> {

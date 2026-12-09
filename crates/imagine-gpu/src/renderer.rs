@@ -1,7 +1,8 @@
 //! Contexte GPU partagé et surfaces de rendu.
 
+use crate::image_pipeline::ImagePipeline;
 use crate::pipeline::{QuadInstance, QuadPipeline};
-use crate::scene::{DrawList, FontWeight, TextAlign, TextSpan};
+use crate::scene::{DrawList, FontWeight, ImageId, TextAlign, TextSpan};
 use glyphon::cosmic_text::Hinting;
 use glyphon::{
     Attrs, Buffer, Cache, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
@@ -35,6 +36,8 @@ pub enum GpuError {
     TextPrepare(String),
     #[error("rendu du texte : {0}")]
     TextRender(String),
+    #[error("décodage de l’image PNG : {0}")]
+    ImageDecode(#[from] image::ImageError),
     #[error("erreur de validation GPU lors de l'acquisition de la frame")]
     Validation,
 }
@@ -62,6 +65,7 @@ pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: QuadPipeline,
+    image_pipeline: Option<Box<ImagePipeline>>,
     font_system: FontSystem,
     swash_cache: SwashCache,
     glyph_cache: Cache,
@@ -242,6 +246,7 @@ impl GpuContext {
             instance,
             adapter,
             pipeline,
+            image_pipeline: None,
             font_system,
             swash_cache: SwashCache::new(),
             glyph_cache: Cache::new(&device),
@@ -362,6 +367,40 @@ impl GpuContext {
         &self.queue
     }
 
+    /// Charge ou remplace une image PNG. Le pipeline d'images est créé au premier chargement.
+    pub fn upload_image_png(&mut self, id: ImageId, png_bytes: &[u8]) -> GpuResult<()> {
+        let mut reader = image::ImageReader::with_format(
+            std::io::Cursor::new(png_bytes),
+            image::ImageFormat::Png,
+        );
+        let max_size = self.device.limits().max_texture_dimension_2d;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(max_size);
+        limits.max_image_height = Some(max_size);
+        reader.limits(limits);
+        let rgba = reader.decode()?.into_rgba8();
+        self.image_pipeline
+            .get_or_insert_with(|| Box::new(ImagePipeline::new(&self.device, self.pipeline.format)))
+            .upload(&self.device, &self.queue, id, rgba);
+        Ok(())
+    }
+
+    pub fn unload_image(&mut self, id: ImageId) {
+        if self
+            .image_pipeline
+            .as_mut()
+            .is_some_and(|pipeline| !pipeline.remove(id))
+        {
+            self.image_pipeline = None;
+        }
+    }
+
+    pub fn has_image(&self, id: ImageId) -> bool {
+        self.image_pipeline
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.contains(id))
+    }
+
     fn ensure_instance_buffer(&mut self, count: u64) {
         if self.instance_buffer.is_some() && self.instance_capacity >= count {
             return;
@@ -474,6 +513,13 @@ impl GpuContext {
             }
         }
         self.pipeline.set_resolution(&self.queue, w, h);
+        if let Some(pipeline) = self
+            .image_pipeline
+            .as_deref_mut()
+            .filter(|_| !list.images.is_empty())
+        {
+            pipeline.prepare(&self.device, &self.queue, &list.images, scale, [w, h]);
+        }
 
         // Texte.
         self.prepare_text_buffers(list, scale);
@@ -566,6 +612,13 @@ impl GpuContext {
                 if let Some(buf) = &self.instance_buffer {
                     self.pipeline.draw_range(&mut pass, buf, 0..base_count);
                 }
+            }
+            if let Some(pipeline) = self
+                .image_pipeline
+                .as_deref()
+                .filter(|_| !list.images.is_empty())
+            {
+                pipeline.draw(&mut pass, &list.images);
             }
             if base_text_count > 0 {
                 if let Err(e) =

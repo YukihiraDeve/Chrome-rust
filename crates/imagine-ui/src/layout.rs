@@ -192,6 +192,13 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         overlay_hit_boxes: Vec::new(),
         inline_menu_backdrop: None,
     };
+    if let Some(state) = &input.ui.onboarding {
+        let painter = crate::onboarding::draw(input, state);
+        out.main_list = painter.list;
+        out.hit_boxes = painter.hits;
+        out.content_rect = Rect::default();
+        return out;
+    }
     if input.ui.content_fullscreen {
         return out;
     }
@@ -802,7 +809,7 @@ fn tab_title(tab: &TabMeta) -> String {
     }
 }
 
-fn draw_window_controls(p: &mut Painter, right: f32, top: f32, bw: f32, bh: f32) {
+pub(crate) fn draw_window_controls(p: &mut Painter, right: f32, top: f32, bw: f32, bh: f32) {
     let c = p.pal.text_secondary;
     let x0 = right - 3.0 * bw;
     p.icon_button(r(x0, top, bw, bh), "—", c, UiAction::WindowMinimize);

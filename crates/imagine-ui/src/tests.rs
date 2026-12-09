@@ -501,6 +501,7 @@ fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
         (General, "Général", vec![
             UiAction::CycleStartupBehavior, UiAction::ToggleEcoMode, UiAction::AdjustMaxLiveWebviews(-1),
             UiAction::AdjustMaxLiveWebviews(1), UiAction::OpenInternalPage(InternalPage::Memory), UiAction::OpenCustomize,
+            UiAction::RequestDefaultBrowser, UiAction::ToggleLaunchAtLogin, UiAction::OpenOnboarding,
         ]),
         (SearchEngine, "Moteur de recherche", SearchEngineId::ALL.into_iter()
             .map(UiAction::SetSearchEngine)
@@ -1459,6 +1460,7 @@ fn import_page_renders_cards_and_report() {
         UiAction::OpenGooglePasswordManager,
         UiAction::ImportPasswordsCsv,
         UiAction::ImportCookiesFile,
+        UiAction::ImportBookmarksHtml,
         UiAction::ImportFromOsKeychain,
     ] {
         assert!(has(&f, &a), "{a:?}");
@@ -1473,7 +1475,7 @@ fn import_page_renders_cards_and_report() {
     assert!(texts.contains(&"Google Password Manager"));
     // État vide.
     let f = frame_data(&b, &ui, true, PageData::default());
-    assert!(f.main_list.texts.iter().any(|t| t.text.contains("Aucun profil Chrome")));
+    assert!(f.main_list.texts.iter().any(|t| t.text.contains("Aucun profil de navigateur")));
     assert!(!f.hit_boxes.iter().any(|h| matches!(h.action, UiAction::ImportBrowserProfile(_))));
 
     let ui = UiState { page_scroll_y: 48.0, ..UiState::default() };
@@ -2144,5 +2146,149 @@ fn customize_and_new_menus_fit_the_responsive_grid() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn onboarding_steps_fill_the_window_without_web_content() {
+    use crate::{OnboardingImportSource, OnboardingState, OnboardingStep};
+    use imagine_gpu::ImageId;
+    use OnboardingStep::*;
+    use UiAction::*;
+
+    for (step, mascot_sizes, mut actions) in [
+        (Welcome, vec![104.0], vec![OnboardingNext]),
+        (Import, vec![22.0], vec![
+            OnboardingBack, OnboardingSkip, OnboardingRunImport, OnboardingToggleImportBookmarks,
+            OnboardingToggleImportHistory, OnboardingToggleImportPasswords,
+        ]),
+        (Personalization, vec![22.0, 40.0], vec![
+            OnboardingBack, OnboardingNext, SetTheme(ThemeMode::System), SetTheme(ThemeMode::Light),
+            SetTheme(ThemeMode::Dark), SetLayout(LayoutMode::Horizontal), SetLayout(LayoutMode::Vertical),
+        ]),
+        (SearchEngine, vec![22.0], vec![OnboardingBack, OnboardingNext]),
+        (FinalSettings, vec![22.0], vec![
+            OnboardingBack, OnboardingNext, RequestDefaultBrowser, ToggleRestoreTabs,
+            ToggleLaunchAtLogin, ToggleAdblock,
+        ]),
+        (Ready, vec![96.0], vec![OnboardingFinish]),
+    ] {
+        match step {
+            Import => actions.extend(OnboardingImportSource::ALL.map(OnboardingSelectImportSource)),
+            Personalization => actions.extend(AccentColor::ALL.map(SetAccent)),
+            SearchEngine => actions.extend(SearchEngineId::ALL.map(SetSearchEngine)),
+            _ => {}
+        }
+        let ui = UiState {
+            onboarding: Some(OnboardingState { step, ..OnboardingState::default() }),
+            content_fullscreen: true,
+            ..UiState::default()
+        };
+        for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+            let mut b = browser(layout);
+            b.navigate_active("https://example.org/", 1);
+            for (width, height) in [(1280.0, 800.0), (1024.0, 700.0)] {
+                for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+                    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+                        let f = build_frame(&RenderInput { width, height, theme, platform, ..test_input(&b, &ui) });
+                        assert_eq!(f.content_rect, Rect::default(), "{step:?}");
+                        assert_eq!(f.main_list.clear_color.a, 1.0);
+                        assert!(f.overlay_list.is_none() && f.tab_rects.is_empty());
+                        let images = &f.main_list.images;
+                        assert_eq!(images.len(), mascot_sizes.len(), "{step:?}");
+                        for (image, size) in images.iter().zip(&mascot_sizes) {
+                            assert_eq!((image.id, image.w, image.h), (ImageId::Mascot, *size, *size));
+                            assert!(image.x >= 0.0 && image.x + image.w <= width);
+                            assert!(image.y >= 0.0 && image.y + image.h <= height);
+                        }
+                        for text in &f.main_list.texts {
+                            assert!(text.x >= 0.0 && text.x + text.max_width <= width + 0.01, "{step:?}: {}", text.text);
+                            assert!(text.y >= 0.0 && text.y + text.max_height <= height + 0.01, "{step:?}: {}", text.text);
+                        }
+                        for action in &actions {
+                            let rect = find(&f, action);
+                            let (x, y) = center(&rect);
+                            assert!(rect.x >= 0.0 && rect.x + rect.width <= width + 0.01);
+                            assert!(rect.y >= 0.0 && rect.y + rect.height <= height + 0.01);
+                            assert_eq!(f.hit_test_main(x, y).as_ref(), Some(action), "{step:?}");
+                        }
+                        assert_eq!(f.hit_test_main(width / 2.0, 10.0), Some(StartWindowDrag));
+                        if platform == PlatformChrome::MacOs {
+                            assert_eq!(f.hit_test_main(20.0, 10.0), None);
+                        } else {
+                            assert_eq!(f.hit_test_main(width - 20.0, 10.0), Some(WindowClose));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn onboarding_import_respects_platform_and_disables_history_for_html() {
+    use crate::{OnboardingImportSource, OnboardingState, OnboardingStep};
+    use imagine_core::{BrowserSource, DetectedBrowser};
+    let b = browser(LayoutMode::Horizontal);
+    let ui = UiState {
+        onboarding: Some(OnboardingState {
+            step: OnboardingStep::Import,
+            selected_source: OnboardingImportSource::BookmarksHtml,
+            import_status: Some("Import annulé.".into()),
+            ..OnboardingState::default()
+        }),
+        ..UiState::default()
+    };
+    let detected = [DetectedBrowser {
+        source: BrowserSource::Firefox,
+        profile_name: "Default".into(),
+        has_history: true,
+        has_bookmarks: true,
+        history_path: None,
+        bookmarks_path: None,
+        note: None,
+    }];
+    for (platform, browser) in [(PlatformChrome::MacOs, "Safari"), (PlatformChrome::Windows, "Microsoft Edge")] {
+        let f = build_frame(&RenderInput {
+            platform,
+            data: PageData { detected_browsers: &detected, ..PageData::default() },
+            ..test_input(&b, &ui)
+        });
+        assert!(!has(&f, &UiAction::OnboardingToggleImportHistory));
+        for label in [browser, "Firefox", "Détecté sur cet ordinateur", "Format HTML exporté", "Import annulé."] {
+            assert!(f.main_list.texts.iter().any(|t| t.text == label), "{label}");
+        }
+    }
+}
+
+#[test]
+fn onboarding_preview_and_summary_follow_current_settings() {
+    use crate::{OnboardingState, OnboardingStep};
+    let mut b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState {
+        onboarding: Some(OnboardingState { step: OnboardingStep::Personalization, ..OnboardingState::default() }),
+        ..UiState::default()
+    };
+    let horizontal = build_frame(&test_input(&b, &ui));
+    b.settings.layout = LayoutMode::Vertical;
+    b.settings.theme = ThemeMode::Dark;
+    b.settings.accent = AccentColor::Purple;
+    b.settings.search_engine = SearchEngineId::Ecosia;
+    b.settings.adblock_enabled = false;
+    let frame = |ui: &UiState| frame(&b, ui, ResolvedTheme::Dark, PlatformChrome::Windows, true, None);
+    let vertical = frame(&ui);
+    assert_ne!(horizontal.main_list.images[1].x, vertical.main_list.images[1].x);
+    assert_ne!(horizontal.main_list.clear_color, vertical.main_list.clear_color);
+    let accent = ThemePalette::for_theme_and_accent(ResolvedTheme::Dark, AccentColor::Purple).accent;
+    assert!(vertical.main_list.quads.iter().any(|q| q.width == 25.0 && q.height == 25.0 && q.fill == accent));
+
+    let state = ui.onboarding.as_mut().unwrap();
+    state.step = OnboardingStep::Ready;
+    state.import_summary = Some("Google Chrome · 42 favoris, 120 entrées".into());
+    let ready = frame(&ui);
+    for label in ["Sombre", "Violet", "Barre latérale verticale", "Ecosia", "Désactivée",
+                  "Google Chrome · 42 favoris, 120 entrées",
+                  "Astuce : Ctrl+L place le curseur dans la barre d'adresse."] {
+        assert!(ready.main_list.texts.iter().any(|t| t.text == label), "{label}");
     }
 }

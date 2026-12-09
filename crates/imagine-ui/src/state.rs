@@ -6,6 +6,8 @@ use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, Sear
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
+use crate::onboarding::{OnboardingImportSource, OnboardingState};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlatformChrome {
     MacOs,
@@ -180,6 +182,20 @@ pub enum UiAction {
     OpenGooglePasswordManager,
     ImportPasswordsCsv,
     ImportCookiesFile,
+    ImportBookmarksHtml,
+    OpenOnboarding,
+    OnboardingNext,
+    OnboardingBack,
+    OnboardingSkip,
+    OnboardingFinish,
+    OnboardingSelectImportSource(OnboardingImportSource),
+    OnboardingToggleImportBookmarks,
+    OnboardingToggleImportHistory,
+    OnboardingToggleImportPasswords,
+    OnboardingRunImport,
+    RequestDefaultBrowser,
+    ToggleLaunchAtLogin,
+    ToggleRestoreTabs,
     ToggleOsKeychainSync,
     LookupOsKeychain,
     ImportFromOsKeychain,
@@ -294,6 +310,7 @@ pub struct HitBox {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiState {
+    pub onboarding: Option<OnboardingState>,
     pub content_fullscreen: bool,
     pub dragging_tab: Option<TabId>,
     /// Position d'insertion dans la liste complète des onglets.

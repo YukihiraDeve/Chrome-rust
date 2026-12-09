@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use imagine_core::{BrowserState, InternalPage, MemoryAction, MemoryPressure, TabId};
+use imagine_core::{AppSettings, BrowserState, InternalPage, MemoryAction, MemoryPressure, TabId};
 use imagine_engine::EngineEvent;
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{GpuContext, GpuSurface};
@@ -16,7 +16,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
 
 use super::drag::{
     bookmark_drag_offsets, bookmark_storage_index, contains, drop_index, hit_window,
@@ -27,7 +27,7 @@ use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
     TICK_IDLE,
 };
-use crate::tabs::{event_tab_id, open_tab, restore_browser_with_id_base, session_from_browser, TabManager};
+use crate::tabs::{event_tab_id, restore_browser_with_id_base, session_from_browser, TabManager};
 use crate::Args;
 
 pub struct App {
@@ -70,7 +70,7 @@ impl App {
             })
         }
         .map_err(|e| format!("stockage : {e}"))?;
-        let settings = storage.load_settings();
+        let (settings, onboarding) = startup_settings(&storage, &self.args);
         let saved = if smoke || settings.startup_behavior == imagine_core::StartupBehavior::NewTab {
             None
         } else {
@@ -84,7 +84,7 @@ impl App {
         let first = if sessions.is_empty() {
             None
         } else {
-            Some(sessions.remove(0))
+            Some(sessions.remove(if onboarding { focused } else { 0 }))
         };
         let browser = restore_browser_with_id_base(
             first,
@@ -110,6 +110,7 @@ impl App {
             tabs: TabManager::new(hub, tx, rx),
             owner: HashMap::new(),
             gpu,
+            onboarding_windows: 0,
             storage,
             settings,
             shortcuts,
@@ -136,14 +137,23 @@ impl App {
             pointer_drag: None,
             native_url_drag: None,
         });
-        self.shared.as_mut().expect("application initialisée").reload_bookmarks();
-        self.register_window(WinState::new(1, window, surface, browser));
+        let shared = self.shared.as_mut().expect("application initialisée");
+        shared.reload_bookmarks();
+        let mut win = WinState::new(1, window, surface, browser);
+        let onboarding_open = onboarding
+            && try_open_startup_onboarding(|| {
+                WindowContext::new(&mut win, shared).open_onboarding()
+            });
+        if onboarding_open {
+            shared.unrestored_sessions = std::mem::take(&mut sessions);
+        }
+        self.register_window(win);
 
         let mut focus_key = 1;
         for (index, session) in sessions.into_iter().enumerate() {
             match self.make_window(el, None, Some(session.clone()), false, true) {
                 Ok(win) => {
-                    if index + 1 == focused {
+                    if !onboarding && index + 1 == focused {
                         focus_key = win.key;
                     }
                     self.register_window(win);
@@ -161,10 +171,12 @@ impl App {
         let index = self.window_index(focus_key).expect("fenêtre restaurée");
         let win = self.windows.remove(index);
         self.windows.push(win);
-        let shared = self.shared.as_mut().expect("application initialisée");
-        let win = self.windows.last_mut().expect("première fenêtre");
-        let mut cx = WindowContext::new(win, shared);
-        if let Some(url) = &self.args.url {
+        if let Some(url) = self.args.url.as_deref().filter(|url| {
+            !onboarding_open && InternalPage::from_url(url) != Some(InternalPage::Welcome)
+        }) {
+            let shared = self.shared.as_mut().expect("application initialisée");
+            let win = self.windows.last_mut().expect("première fenêtre");
+            let mut cx = WindowContext::new(win, shared);
             cx.open_url_in_new_tab(url, now_ms());
             cx.reset_active_tab_ui();
         }
@@ -281,8 +293,13 @@ impl App {
                     if private {
                         win.window.set_title("Imagine — Navigation privée");
                     }
+                    let shared = self.shared.as_mut().expect("application initialisée");
+                    let mut cx = WindowContext::new(&mut win, shared);
                     for url in urls {
-                        open_tab(&mut win.browser, &url, now_ms());
+                        cx.open_url_in_new_tab(&url, now_ms());
+                    }
+                    if cx.win.browser.tabs.is_empty() && cx.win.ui.onboarding.is_none() {
+                        cx.open_url_in_new_tab(InternalPage::NewTab.url(), now_ms());
                     }
                     if let Some(first) = win.browser.tabs.first() {
                         win.browser.activate_tab(first.id, now_ms());
@@ -351,7 +368,9 @@ impl App {
         let win = &mut self.windows[index];
         win.destroy_overlay();
         let shared = self.shared.as_mut().expect("application initialisée");
-        WindowContext::new(win, shared).leave_fullscreen(true);
+        let mut cx = WindowContext::new(win, shared);
+        cx.leave_fullscreen(true);
+        cx.close_onboarding();
         for tab in &win.browser.tabs {
             shared.tabs.drop_tab(tab.id);
             shared.owner.remove(&tab.id);
@@ -466,6 +485,8 @@ impl App {
             return false;
         };
         if from == to
+            || self.windows[from].ui.onboarding.is_some()
+            || self.windows[to].ui.onboarding.is_some()
             || self.windows[from].is_private != self.windows[to].is_private
             || self.windows[from].browser.tab(tab).is_none()
         {
@@ -1222,7 +1243,8 @@ impl ApplicationHandler for App {
             self.windows
                 .iter()
                 .rev()
-                .filter(|win| win.key != key && win.is_private == self.windows[index].is_private)
+                .filter(|win| win.key != key && win.ui.onboarding.is_none()
+                    && win.is_private == self.windows[index].is_private)
                 .map(|win| (win.key, win.display_title()))
                 .collect()
         } else {
@@ -1357,8 +1379,17 @@ fn is_http_url(url: &str) -> bool {
 }
 
 fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool) -> Result<Arc<Window>, String> {
+    let icon = image::load_from_memory_with_format(
+        include_bytes!("../../../assets/mascot-64.png"),
+        image::ImageFormat::Png,
+    ).ok().and_then(|image| {
+        let rgba = image.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        Icon::from_rgba(rgba.into_raw(), width, height).ok()
+    });
     let attrs = Window::default_attributes()
         .with_title("Imagine")
+        .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(240.0, 180.0))
         .with_decorations(cfg!(target_os = "macos"))
@@ -1446,9 +1477,72 @@ impl WinState {
     }
 }
 
+fn startup_settings(storage: &Storage, args: &Args) -> (AppSettings, bool) {
+    let mut settings = storage.load_settings();
+    let has_saved_settings = storage.has_saved_settings();
+    let onboarding = args.opens_onboarding(has_saved_settings, settings.onboarding_completed);
+    if onboarding && !has_saved_settings {
+        settings.onboarding_completed = false;
+    }
+    (settings, onboarding)
+}
+
+fn try_open_startup_onboarding(open: impl FnOnce() -> Result<(), String>) -> bool {
+    if let Err(e) = open() {
+        tracing::warn!("chargement de l’assistant : {e}");
+        return false;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::onboarding::save_onboarding_completion;
+    use imagine_core::ThemeMode;
+
+    #[test]
+    fn new_profile_reopens_onboarding_after_saving_a_theme_until_completion() {
+        let dir =
+            std::env::temp_dir().join(format!("imagine-onboarding-test-{}", std::process::id()));
+        let args = Args::default();
+        let storage = Storage::open_at(&dir).unwrap();
+        assert!(!storage.has_saved_settings());
+        let (settings, onboarding) = startup_settings(&storage, &args);
+        assert!(onboarding);
+
+        let mut browser = restore_browser_with_id_base(None, settings, Vec::new(), tab_id_base(1), 0);
+        assert!(super::super::change_preferences(
+            &mut browser.settings,
+            UiAction::SetTheme(ThemeMode::Dark),
+        ));
+        storage.save_settings(&browser.settings).unwrap();
+        drop(storage);
+
+        let storage = Storage::open_at(&dir).unwrap();
+        let (settings, onboarding) = startup_settings(&storage, &args);
+        assert!(storage.has_saved_settings());
+        assert_eq!(settings.theme, ThemeMode::Dark);
+        assert!(!settings.onboarding_completed);
+        assert!(onboarding);
+
+        save_onboarding_completion(&storage, &settings).unwrap();
+        drop(storage);
+
+        let storage = Storage::open_at(&dir).unwrap();
+        let (settings, onboarding) = startup_settings(&storage, &args);
+        assert!(settings.onboarding_completed);
+        assert_eq!(settings.theme, ThemeMode::Dark);
+        assert!(!onboarding);
+        drop(storage);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_continues_without_onboarding_if_it_cannot_open() {
+        assert!(!try_open_startup_onboarding(|| Err("image indisponible".into())));
+        assert!(try_open_startup_onboarding(|| Ok(())));
+    }
 
     #[test]
     fn sessions_keep_only_public_windows_in_focus_order() {

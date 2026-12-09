@@ -2,6 +2,19 @@
 
 Navigateur web desktop écrit en Rust pour **macOS ARM64 (Apple Silicon)** et **Windows**, conçu autour d'un objectif prioritaire : **consommer le moins de RAM possible** tout en conservant le confort d'un navigateur quotidien (Google par défaut, YouTube, X/Twitter, Three.js / WebGL, onglets horizontaux et verticaux, thèmes clair et sombre).
 
+## Installation
+
+Téléchargez l’artefact correspondant à votre système. Les fichiers `.sha256` et `SHA256SUMS.txt` permettent de vérifier les téléchargements. [Release v0.1.0](https://github.com/YukihiraDeve/Chrome-rust/releases/tag/v0.1.0)
+
+- **macOS 13 ou ultérieur (Apple Silicon)**. Ouvrez `Imagine-0.1.0-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez Imagine depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous avez vérifié l’empreinte du téléchargement, exécutez `xattr -cr /Applications/Imagine.app`, puis relancez Imagine.
+- **Windows x64**. Extrayez `Imagine-0.1.0-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
+
+L’icône officielle s’affiche dans le Finder grâce à `assets/Imagine.icns` et dans l’Explorateur Windows grâce à `assets/imagine.ico`, intégrée à l’exécutable avec ses métadonnées de version.
+
+## Première utilisation
+
+L’assistant 100 % local s’ouvre au premier lancement. Il permet de choisir ses préférences, d’importer des données et d’accéder aux réglages du navigateur par défaut. Pour le rouvrir, saisissez `imagine://welcome` dans la barre d’adresse ou lancez Imagine avec `--onboarding`.
+
 ## Architecture hybride (« Mix B + C »)
 
 | Couche | Implémentation | Empreinte |
@@ -67,10 +80,20 @@ cargo run --release -p imagine-app -- --smoke-test
 # Benchmark RAM (comparatif Chrome si lancé)
 cargo run --release -p xtask -- bench-ram
 
-# Empaqueter Imagine.app sur macOS ARM64
+# Créer et signer Imagine.app sur macOS
 cargo run --release -p xtask -- bundle-macos
+
+# Créer le DMG et son empreinte sur macOS ARM64
+cargo run --release -p xtask -- package-macos
+
+# Créer le ZIP et son empreinte sous Windows x64
+cargo run --release -p xtask -- package-windows
 ```
+
+Les commandes d’empaquetage réutilisent le binaire release présent dans `target/release/` ou le compilent s’il manque. Après une modification du navigateur, exécutez `cargo build --release -p imagine-app` avant de refaire le paquet. Les paquets et leurs fichiers `.sha256` sont générés dans `target/release/`.
 
 ## CI multi-plateforme (macOS ARM64 & Windows x64)
 
-Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) exécute `cargo check`, `cargo test`, `cargo clippy -- -D warnings` et publie les binaires release (`imagine-macos-arm64` et `imagine-windows-x64.exe`) sur `macos-14` et `windows-latest`.
+Le workflow CI exécute `cargo check --workspace`, `cargo test --workspace` et `cargo clippy --workspace --all-targets -- -D warnings` sur `macos-latest` et `windows-latest`. Il dépose les binaires de compilation dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
+
+Le workflow de release teste les deux plateformes et produit le DMG, le ZIP et leurs empreintes. Il publie la GitHub Release sur un tag `v*` correspondant à la version du workspace. Un lancement manuel sur une branche produit les artefacts téléchargeables depuis l’exécution du workflow. [Workflow de release](.github/workflows/release.yml)

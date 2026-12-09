@@ -140,6 +140,7 @@ impl Painter {
     /// Ajoute `other` (coordonnées déjà dans le même repère) au-dessus.
     pub fn append(&mut self, other: Painter) {
         self.list.quads.extend(other.list.quads);
+        self.list.images.extend(other.list.images);
         self.list.texts.extend(other.list.texts);
         self.hits.extend(other.hits);
     }
@@ -160,6 +161,10 @@ impl Painter {
         for t in &mut self.list.texts {
             t.x += dx;
             t.y += dy;
+        }
+        for image in &mut self.list.images {
+            image.x += dx;
+            image.y += dy;
         }
         for h in &mut self.hits {
             h.rect.x += dx;

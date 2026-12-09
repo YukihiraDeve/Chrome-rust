@@ -30,9 +30,46 @@ pub fn detect_system_theme() -> ResolvedTheme {
     {
         macos::detect_theme()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::detect_theme()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         ResolvedTheme::Dark
+    }
+}
+
+/// Configure le lancement d'Imagine à l'ouverture de session.
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_launch_at_login(enabled)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_launch_at_login(enabled)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = enabled;
+        Ok(())
+    }
+}
+
+/// Demande à l'OS de proposer Imagine comme navigateur par défaut.
+pub fn request_default_browser() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_default_browser()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::request_default_browser()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok("Sélectionnez Imagine dans les applications par défaut de votre système.".into())
     }
 }
 

@@ -250,6 +250,14 @@ impl TabManager {
     }
 
     /// Synchronise les vues avec l'onglet actif (création paresseuse, visibilité, bornes).
+    pub fn hide_webviews(&mut self, browser: &BrowserState) {
+        for tab in &browser.tabs {
+            if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab.id) {
+                let _ = view.set_visible(false);
+            }
+        }
+    }
+
     pub fn sync_active(
         &mut self,
         b: &mut BrowserState,

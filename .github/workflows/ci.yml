@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
       - run: cargo test --workspace
-      - run: cargo clippy --workspace -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build-release:
     name: build-release (${{ matrix.os }})
@@ -39,7 +39,7 @@ jobs:
             artifact: imagine-macos-arm64
           - os: windows-latest
             binary: target/release/imagine-app.exe
-            artifact: imagine-windows-x64.exe
+            artifact: imagine-windows-x64
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

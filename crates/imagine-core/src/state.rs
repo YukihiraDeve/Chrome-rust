@@ -58,6 +58,10 @@ pub struct AppSettings {
     pub do_not_track: bool,
     #[serde(default)]
     pub startup_behavior: StartupBehavior,
+    #[serde(default = "default_true")]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
     #[serde(default = "default_language")]
     pub language: String,
 }
@@ -111,6 +115,8 @@ impl Default for AppSettings {
             always_https: true,
             do_not_track: false,
             startup_behavior: StartupBehavior::default(),
+            onboarding_completed: true,
+            launch_at_login: false,
             language: default_language(),
         }
     }
@@ -537,6 +543,7 @@ fn internal_title(p: InternalPage) -> &'static str {
         InternalPage::Passwords => "Mots de passe",
         InternalPage::Downloads => "Téléchargements",
         InternalPage::Import => "Importer",
+        InternalPage::Welcome => "Bienvenue",
     }
 }
 

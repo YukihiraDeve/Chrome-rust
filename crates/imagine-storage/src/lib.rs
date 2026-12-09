@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use imagine_core::password_site::PasswordSite;
 use imagine_core::{
-    default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder, EngineKind,
-    ImportedCookie, PasswordMeta, Shortcut, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
+    default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder, DetectedBrowser,
+    EngineKind, ImportReport, ImportedCookie, PasswordMeta, Shortcut, BOOKMARKS_BAR_FOLDER_ID,
+    OTHER_BOOKMARKS_FOLDER_ID,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
@@ -19,6 +20,7 @@ pub mod vault;
 pub use import::{
     detect_installed_browsers, import_browser_profile, import_chromium_bookmarks,
     import_chromium_history, import_cookies_content, import_passwords_csv, import_safari_history,
+    ImportSelection,
 };
 pub use vault::VaultKey;
 
@@ -1096,8 +1098,35 @@ impl Storage {
         self.read_json("settings.json").unwrap_or_default()
     }
 
+    pub fn has_saved_settings(&self) -> bool {
+        self.dir
+            .as_ref()
+            .is_some_and(|dir| dir.join("settings.json").is_file())
+    }
+
     pub fn save_settings(&self, settings: &AppSettings) -> StorageResult<()> {
         self.write_json("settings.json", settings)
+    }
+
+    pub fn import_browser_profile(&self, browser: &DetectedBrowser) -> StorageResult<ImportReport> {
+        self.import_browser_profile_with_selection(browser, ImportSelection::default())
+    }
+
+    pub fn import_browser_profile_with_selection(
+        &self,
+        browser: &DetectedBrowser,
+        selection: ImportSelection,
+    ) -> StorageResult<ImportReport> {
+        Ok(import::import_profile(
+            self,
+            browser,
+            selection,
+            import::now_ms(),
+        ))
+    }
+
+    pub fn import_bookmarks_html(&self, html: &str) -> StorageResult<ImportReport> {
+        import::import_bookmarks_html(self, html)
     }
 
     pub fn load_shortcuts(&self) -> Vec<Shortcut> {
@@ -1138,7 +1167,7 @@ impl Storage {
 mod tests {
     use super::*;
 
-    fn tmpdir(name: &str) -> PathBuf {
+    pub(super) fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("imagine-storage-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
@@ -1321,6 +1350,10 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert!(settings.onboarding_completed);
+        assert!(!settings.launch_at_login);
+        assert!(AppSettings::default().onboarding_completed);
+        assert!(!AppSettings::default().launch_at_login);
         assert_eq!(
             settings,
             AppSettings {
@@ -1339,6 +1372,23 @@ mod tests {
         .unwrap();
         assert_eq!(bookmark.folder_id, BOOKMARKS_BAR_FOLDER_ID);
         assert_eq!(bookmark.position, 0);
+    }
+
+    #[test]
+    fn saved_settings_require_a_file_in_the_profile() {
+        let memory = Storage::open_in_memory().unwrap();
+        memory.save_settings(&AppSettings::default()).unwrap();
+        assert!(!memory.has_saved_settings());
+
+        let dir = tmpdir("saved-settings");
+        let storage = Storage::open_at(&dir).unwrap();
+        assert!(!storage.has_saved_settings());
+        storage.save_settings(&AppSettings::default()).unwrap();
+        assert!(storage.has_saved_settings());
+        fs::write(dir.join("settings.json"), "invalid json").unwrap();
+        assert!(storage.has_saved_settings());
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

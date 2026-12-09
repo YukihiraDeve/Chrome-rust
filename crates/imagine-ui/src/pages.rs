@@ -631,7 +631,7 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let head = r(col.x, y, col.width, 34.0);
     if fits(rc, head) {
         p.text_ex(head, "Importer dans Imagine", 22.0, pal.text_primary, FontWeight::Bold, TextAlign::Left);
-        p.label(r(col.x, y + 34.0, col.width, 20.0), "Chrome · Safari · Arc · Edge · Mots de passe CSV · Cookies", 12.5, pal.text_muted);
+        p.label(r(col.x, y + 34.0, col.width, 20.0), "Navigateurs · Favoris HTML · Mots de passe CSV · Cookies", 12.5, pal.text_muted);
     }
     y += 70.0;
 
@@ -665,7 +665,7 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         let card = r(col.x, y, col.width, 56.0);
         if fits(rc, card) {
             p.bordered(card, pal.surface, 12.0, pal.border);
-            p.centered(card, "Aucun profil Chrome / Arc / Safari détecté automatiquement", 13.0, pal.text_muted, FontWeight::Medium);
+            p.centered(card, "Aucun profil de navigateur détecté automatiquement", 13.0, pal.text_muted, FontWeight::Medium);
         }
         y += 56.0 + 12.0;
     }
@@ -716,6 +716,12 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             UiAction::ImportPasswordsCsv,
         ),
         ("Cookies".to_string(), cookies_desc, "Choisir un fichier…", UiAction::ImportCookiesFile),
+        (
+            "Favoris (.html)".to_string(),
+            "Fichier de favoris exporté depuis un navigateur".to_string(),
+            "Choisir un fichier…",
+            UiAction::ImportBookmarksHtml,
+        ),
         (vault.to_string(), "Identifiants enregistrés dans le coffre du système".to_string(), "Importer", UiAction::ImportFromOsKeychain),
     ];
     let compact = col.width < 360.0;

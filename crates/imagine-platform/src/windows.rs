@@ -1,7 +1,12 @@
 //! Implémentation Windows (Win32).
 
-use imagine_core::MemoryPressure;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::null_mut;
+
+use imagine_core::{MemoryPressure, ResolvedTheme};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
@@ -12,14 +17,19 @@ use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
 };
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_NCDESTROY,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCDESTROY,
     WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GlobalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -30,6 +40,9 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::Registry::{
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD,
+};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -38,6 +51,147 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use winit::window::Window;
 
 const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
+
+pub fn detect_theme() -> ResolvedTheme {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: chemins UTF-16 terminés par NUL et buffer de taille DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").0,
+            w!("AppsUseLightTheme").0,
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == ERROR_SUCCESS && size == size_of::<u32>() as u32 && value == 0 {
+        ResolvedTheme::Dark
+    } else {
+        ResolvedTheme::Light
+    }
+}
+
+pub fn set_launch_at_login(enabled: bool) -> Result<(), String> {
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Run").0;
+    let name = w!("Imagine").0;
+    let status = if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let command: Vec<u16> = std::iter::once(b'"' as u16)
+            .chain(exe.as_os_str().encode_wide())
+            .chain([b'"' as u16, 0])
+            .collect();
+        // SAFETY: la commande UTF-16 est entre guillemets et terminée par NUL.
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                REG_SZ,
+                command.as_ptr().cast(),
+                size_of_val(command.as_slice()) as u32,
+            )
+        }
+    } else {
+        // SAFETY: noms UTF-16 terminés par NUL et handle prédéfini.
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name) }
+    };
+    if status == ERROR_SUCCESS
+        || (!enabled && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND))
+    {
+        Ok(())
+    } else {
+        Err(format!(
+            "Impossible de modifier le lancement à l’ouverture de session : {}",
+            std::io::Error::from_raw_os_error(status as i32)
+        ))
+    }
+}
+
+fn write_default_browser_registration(exe: &Path, mut write: impl FnMut(&str, &str, &[u16])) {
+    const CLIENT: &str = r"Software\Clients\StartMenuInternet\Imagine";
+    const CAPABILITIES: &str = r"Software\Clients\StartMenuInternet\Imagine\Capabilities";
+    const URL_ASSOCIATIONS: &str =
+        r"Software\Clients\StartMenuInternet\Imagine\Capabilities\URLAssociations";
+    const FILE_ASSOCIATIONS: &str =
+        r"Software\Clients\StartMenuInternet\Imagine\Capabilities\FileAssociations";
+    const DESCRIPTION: &str = "Imagine, navigateur web";
+    const PROG_ID: &str = "ImagineHTML";
+
+    let command: Vec<u16> = std::iter::once(u16::from(b'"'))
+        .chain(exe.as_os_str().encode_wide())
+        .chain(r#"" --url "%1""#.encode_utf16())
+        .chain(std::iter::once(0))
+        .collect();
+    write(
+        r"Software\Clients\StartMenuInternet\Imagine\shell\open\command",
+        "",
+        &command,
+    );
+    write(r"Software\Classes\ImagineHTML\shell\open\command", "", &command);
+
+    for (key, name, value) in [
+        (CLIENT, "", "Imagine"),
+        (CLIENT, "Description", DESCRIPTION),
+        (CAPABILITIES, "ApplicationName", "Imagine"),
+        (CAPABILITIES, "ApplicationDescription", DESCRIPTION),
+        (URL_ASSOCIATIONS, "http", PROG_ID),
+        (URL_ASSOCIATIONS, "https", PROG_ID),
+        (FILE_ASSOCIATIONS, ".htm", PROG_ID),
+        (FILE_ASSOCIATIONS, ".html", PROG_ID),
+        (r"Software\RegisteredApplications", "Imagine", CAPABILITIES),
+    ] {
+        let value: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
+        write(key, name, &value);
+    }
+}
+
+fn set_default_browser_registry_value(key: &str, name: &str, value: &[u16]) {
+    let key_utf16: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+    let name_utf16: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: clé, nom et valeur UTF-16 terminés par NUL. La taille est exprimée en octets.
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            key_utf16.as_ptr(),
+            name_utf16.as_ptr(),
+            REG_SZ,
+            value.as_ptr().cast(),
+            size_of_val(value) as u32,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        let error = std::io::Error::from_raw_os_error(status as i32);
+        tracing::warn!(key, name, %error, "enregistrement d’Imagine dans le registre utilisateur");
+    }
+}
+
+pub fn request_default_browser() -> Result<String, String> {
+    match std::env::current_exe() {
+        Ok(exe) => write_default_browser_registration(&exe, set_default_browser_registry_value),
+        Err(e) => tracing::warn!("emplacement d’Imagine pour l’enregistrement dans Windows : {e}"),
+    }
+    // SAFETY: URI et verbe UTF-16 statiques. Aucun exécutable de console n'est lancé.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let status = result.0 as isize;
+    if status <= 32 {
+        return Err(format!(
+            "Impossible d’ouvrir les Applications par défaut de Windows ({status})."
+        ));
+    }
+    Ok("Sélectionnez Imagine dans les Applications par défaut de Windows.".into())
+}
 
 pub fn global_cursor_position() -> Option<(f64, f64)> {
     let mut point = POINT::default();
@@ -412,5 +566,50 @@ pub fn focus_chrome(window: &Window) {
     // depuis le thread qui possède la fenêtre (thread UI).
     unsafe {
         SetFocus(hwnd.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_browser_registration_records_associations_and_quoted_executable() {
+        let mut entries = std::collections::BTreeMap::new();
+        write_default_browser_registration(
+            Path::new(r"C:\Applications web\Imaginé.exe"),
+            |key, name, value| {
+                let value = String::from_utf16(value.strip_suffix(&[0]).unwrap()).unwrap();
+                assert!(entries
+                    .insert((key.to_owned(), name.to_owned()), value)
+                    .is_none());
+            },
+        );
+        let get = |key: &str, name: &str| entries[&(key.to_owned(), name.to_owned())].as_str();
+        let capabilities = get(r"Software\RegisteredApplications", "Imagine");
+        assert_eq!(
+            capabilities,
+            r"Software\Clients\StartMenuInternet\Imagine\Capabilities"
+        );
+        assert_eq!(get(capabilities, "ApplicationName"), "Imagine");
+        assert!(!get(capabilities, "ApplicationDescription").is_empty());
+        for protocol in ["http", "https"] {
+            assert_eq!(
+                get(&format!(r"{capabilities}\URLAssociations"), protocol),
+                "ImagineHTML"
+            );
+        }
+        for extension in [".htm", ".html"] {
+            assert_eq!(
+                get(&format!(r"{capabilities}\FileAssociations"), extension),
+                "ImagineHTML"
+            );
+        }
+        for key in [
+            r"Software\Clients\StartMenuInternet\Imagine\shell\open\command",
+            r"Software\Classes\ImagineHTML\shell\open\command",
+        ] {
+            assert_eq!(get(key, ""), r#""C:\Applications web\Imaginé.exe" --url "%1""#);
+        }
     }
 }

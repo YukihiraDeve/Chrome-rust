@@ -1,9 +1,9 @@
-//! Outillage de développement : `bench-ram` et `bundle-macos`.
+//! Mesure de la mémoire et empaquetage des distributions Imagine.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use imagine_platform::{format_bytes, now_ms, sample_memory};
 
@@ -17,13 +17,18 @@ COMMANDES:
   bench-ram [--csv <path>] [--duration-secs <n>] [--launch-imagine]
                                mesure la RAM (processus courant, Chrome, imagine-app)
   bundle-macos                 construit target/release/Imagine.app
+  package-macos                crée le DMG macOS ARM64 et son fichier SHA-256
+  package-windows              crée le ZIP Windows x64 et son fichier SHA-256
 ";
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
     Help,
     BenchRam(BenchOpts),
     BundleMacos,
+    PackageMacos,
+    PackageWindows,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -37,10 +42,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cmd, String> {
     let mut it = args.into_iter();
     match it.next().as_deref() {
         None | Some("help" | "--help" | "-h") => Ok(Cmd::Help),
-        Some("bundle-macos") => match it.next() {
-            None => Ok(Cmd::BundleMacos),
-            Some(x) => Err(format!("argument inattendu : {x}")),
-        },
+        Some("bundle-macos") => no_extra_args(Cmd::BundleMacos, it.next()),
+        Some("package-macos") => no_extra_args(Cmd::PackageMacos, it.next()),
+        Some("package-windows") => no_extra_args(Cmd::PackageWindows, it.next()),
         Some("bench-ram") => {
             let mut o = BenchOpts {
                 csv: None,
@@ -54,9 +58,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cmd, String> {
                     }
                     "--duration-secs" => {
                         let v = it.next().ok_or("--duration-secs attend un entier")?;
-                        o.duration_secs = v
-                            .parse()
-                            .map_err(|_| format!("durée invalide : {v}"))?;
+                        o.duration_secs = v.parse().map_err(|_| format!("durée invalide : {v}"))?;
                     }
                     "--launch-imagine" => o.launch = true,
                     other => return Err(format!("option inconnue : {other}")),
@@ -65,6 +67,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cmd, String> {
             Ok(Cmd::BenchRam(o))
         }
         Some(other) => Err(format!("commande inconnue : {other}")),
+    }
+}
+
+fn no_extra_args(cmd: Cmd, extra: Option<String>) -> Result<Cmd, String> {
+    match extra {
+        None => Ok(cmd),
+        Some(x) => Err(format!("argument inattendu : {x}")),
     }
 }
 
@@ -137,7 +146,10 @@ fn parse_ps(output: &str) -> Vec<(u32, u64, String)> {
 
 /// Agrège les processus dont la commande contient `needle`.
 fn aggregate(procs: &[(u32, u64, String)], needle: &str, target: &str) -> Option<Measure> {
-    let m: Vec<_> = procs.iter().filter(|(_, _, c)| c.contains(needle)).collect();
+    let m: Vec<_> = procs
+        .iter()
+        .filter(|(_, _, c)| c.contains(needle))
+        .collect();
     if m.is_empty() {
         return None;
     }
@@ -271,10 +283,11 @@ fn bench_ram(o: &BenchOpts) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- bundle
+// ---------------------------------------------------------------- empaquetage
 
 fn info_plist() -> String {
-    r#"<?xml version="1.0" encoding="UTF-8"?>
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -284,14 +297,44 @@ fn info_plist() -> String {
     <string>Imagine</string>
     <key>CFBundleDisplayName</key>
     <string>Imagine</string>
+    <key>CFBundleIconFile</key>
+    <string>Imagine</string>
     <key>CFBundleExecutable</key>
     <string>imagine-app</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>{VERSION}</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>{VERSION}</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>Web site URL</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>http</string>
+                <string>https</string>
+            </array>
+        </dict>
+    </array>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>HTML document</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.html</string>
+                <string>public.xhtml</string>
+            </array>
+        </dict>
+    </array>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
@@ -306,31 +349,255 @@ fn info_plist() -> String {
 </dict>
 </plist>
 "#
-    .to_string()
+    )
 }
 
-fn bundle_macos() -> Result<(), String> {
+fn with_packaging_lock(
+    task: impl FnOnce(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
     let root = workspace_root();
-    let bin = root.join("target/release/imagine-app");
+    let release = root.join("target/release");
+    fs::create_dir_all(&release).map_err(|e| format!("création de {} : {e}", release.display()))?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(release.join(".imagine-packaging.lock"))
+        .map_err(|e| format!("ouverture du verrou d’empaquetage : {e}"))?;
+    lock.try_lock()
+        .map_err(|e| format!("verrouillage de l’empaquetage Imagine : {e}"))?;
+    task(&root, &release)
+}
+
+fn run_command(command: &mut Command) -> Result<(), String> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let status = command
+        .status()
+        .map_err(|e| format!("lancement de {program} impossible : {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} a échoué ({status})"))
+    }
+}
+
+fn release_binary(root: &Path, release: &Path, name: &str) -> Result<PathBuf, String> {
+    let bin = release.join(name);
     if !bin.is_file() {
-        println!("imagine-app absent : cargo build --release -p imagine-app");
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let st = Command::new(cargo)
-            .args(["build", "--release", "-p", "imagine-app"])
-            .current_dir(&root)
-            .status()
-            .map_err(|e| format!("cargo build impossible : {e}"))?;
-        if !st.success() {
-            return Err("cargo build --release -p imagine-app a échoué".into());
+        println!("{name} absent : cargo build --release -p imagine-app");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        run_command(
+            Command::new(cargo)
+                .args(["build", "--release", "-p", "imagine-app", "--target-dir"])
+                .arg(root.join("target"))
+                .current_dir(root),
+        )?;
+        if !bin.is_file() {
+            return Err(format!("binaire introuvable : {}", bin.display()));
         }
     }
-    let app = root.join("target/release/Imagine.app");
+    Ok(bin)
+}
+
+fn bundle_macos(root: &Path, release: &Path) -> Result<PathBuf, String> {
+    if !cfg!(target_os = "macos") {
+        return Err("bundle-macos requiert macOS et codesign".into());
+    }
+
+    let bin = release_binary(root, release, "imagine-app")?;
+    let app = release.join("Imagine.app");
     let macos = app.join("Contents/MacOS");
-    fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
-    fs::copy(&bin, macos.join("imagine-app")).map_err(|e| format!("copie du binaire : {e}"))?;
-    fs::write(app.join("Contents/Info.plist"), info_plist()).map_err(|e| e.to_string())?;
+    let resources = app.join("Contents/Resources");
+    fs::create_dir_all(&macos).map_err(|e| format!("création de Contents/MacOS : {e}"))?;
+    fs::create_dir_all(&resources).map_err(|e| format!("création de Contents/Resources : {e}"))?;
+    fs::copy(bin, macos.join("imagine-app")).map_err(|e| format!("copie du binaire : {e}"))?;
+    fs::copy(
+        root.join("assets/Imagine.icns"),
+        resources.join("Imagine.icns"),
+    )
+    .map_err(|e| format!("copie de Imagine.icns : {e}"))?;
+    fs::write(app.join("Contents/Info.plist"), info_plist())
+        .map_err(|e| format!("écriture de Info.plist : {e}"))?;
+    run_command(
+        Command::new("codesign")
+            .args(["--force", "--deep", "--sign", "-"])
+            .arg(&app),
+    )?;
     println!("Bundle créé : {}", app.display());
+    Ok(app)
+}
+
+struct Staging(PathBuf);
+
+impl Staging {
+    fn new(parent: &Path) -> Result<Self, String> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("horloge système : {e}"))?
+            .as_nanos();
+        let path = parent.join(format!(".imagine-{}-{timestamp}", std::process::id()));
+        fs::create_dir(&path).map_err(|e| format!("création de {} : {e}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Err(e) = fs::remove_dir_all(&self.0) {
+            eprintln!("nettoyage de {} impossible : {e}", self.0.display());
+        }
+    }
+}
+
+fn powershell(script: &str) -> Command {
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+    command
+}
+
+fn sha256(path: &Path) -> Result<String, String> {
+    let mut command = if cfg!(windows) {
+        let mut command = powershell(
+            "$ErrorActionPreference = 'Stop'; (Get-FileHash -Algorithm SHA256 -LiteralPath $env:IMAGINE_HASH_FILE).Hash",
+        );
+        command.env("IMAGINE_HASH_FILE", path);
+        command
+    } else {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut command = Command::new("shasum");
+            command.args(["-a", "256"]);
+            command
+        } else {
+            Command::new("sha256sum")
+        };
+        let file =
+            fs::File::open(path).map_err(|e| format!("lecture de {} : {e}", path.display()))?;
+        command.stdin(Stdio::from(file));
+        command
+    };
+    let program = command.get_program().to_string_lossy().into_owned();
+    let output = command
+        .output()
+        .map_err(|e| format!("lancement de {program} impossible : {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{program} a échoué : {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let hash = stdout.split_ascii_whitespace().next().unwrap_or_default();
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "empreinte SHA-256 invalide pour {}",
+            path.display()
+        ));
+    }
+    Ok(hash.to_ascii_lowercase())
+}
+
+fn finish_package(staging: &Staging, release: &Path, name: &str) -> Result<(), String> {
+    let checksum_name = format!("{name}.sha256");
+    let hash = sha256(&staging.0.join(name))?;
+    fs::write(staging.0.join(&checksum_name), format!("{hash}  {name}\n"))
+        .map_err(|e| format!("écriture de {checksum_name} : {e}"))?;
+    for file in [name, &checksum_name] {
+        let output = release.join(file);
+        fs::rename(staging.0.join(file), &output)
+            .map_err(|e| format!("création de {} : {e}", output.display()))?;
+        println!("Fichier créé : {}", output.display());
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn package_macos(root: &Path, release: &Path) -> Result<(), String> {
+    if !cfg!(target_arch = "aarch64") {
+        return Err("package-macos requiert macOS ARM64".into());
+    }
+
+    let app = bundle_macos(root, release)?;
+    let staging = Staging::new(release)?;
+    let volume = staging.0.join("volume");
+    fs::create_dir(&volume).map_err(|e| format!("création du dossier du DMG : {e}"))?;
+    run_command(
+        Command::new("ditto")
+            .arg(app)
+            .arg(volume.join("Imagine.app")),
+    )?;
+    std::os::unix::fs::symlink("/Applications", volume.join("Applications"))
+        .map_err(|e| format!("création du lien Applications : {e}"))?;
+    let name = format!("Imagine-{VERSION}-macos-arm64.dmg");
+    let dmg = staging.0.join(&name);
+    if let Err(e) = run_command(
+        Command::new("hdiutil")
+            .args(["create", "-volname", "Imagine", "-srcfolder"])
+            .arg(&volume)
+            .args(["-ov", "-format", "UDZO"])
+            .arg(&dmg),
+    ) {
+        // La création depuis un dossier peut nécessiter un périphérique disque intermédiaire.
+        eprintln!("{e}. Création d’une image HFS+ sans montage intermédiaire.");
+        let raw = staging.0.join("intermediate.dmg");
+        run_command(
+            Command::new("hdiutil")
+                .args(["makehybrid", "-hfs", "-hfs-volume-name", "Imagine", "-o"])
+                .arg(&raw)
+                .arg(&volume),
+        )?;
+        run_command(
+            Command::new("hdiutil")
+                .arg("convert")
+                .arg(raw)
+                .args(["-ov", "-format", "UDZO", "-o"])
+                .arg(dmg),
+        )?;
+    }
+    finish_package(&staging, release, &name)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn package_macos(_: &Path, _: &Path) -> Result<(), String> {
+    Err("package-macos requiert macOS ARM64".into())
+}
+
+fn package_windows(root: &Path, release: &Path) -> Result<(), String> {
+    if cfg!(windows) && !cfg!(target_arch = "x86_64") {
+        return Err("package-windows requiert Windows x64".into());
+    }
+    let bin = if cfg!(windows) {
+        release_binary(root, release, "imagine-app.exe")?
+    } else {
+        let bin = release.join("imagine-app.exe");
+        if !bin.is_file() {
+            return Err(
+                "package-windows requiert un binaire imagine-app.exe compilé pour Windows x64"
+                    .into(),
+            );
+        }
+        bin
+    };
+    let staging = Staging::new(release)?;
+    let stem = format!("Imagine-{VERSION}-windows-x64");
+    let folder = staging.0.join(&stem);
+    fs::create_dir(&folder).map_err(|e| format!("création de {stem} : {e}"))?;
+    fs::copy(bin, folder.join("Imagine.exe")).map_err(|e| format!("copie de Imagine.exe : {e}"))?;
+
+    let name = format!("{stem}.zip");
+    if cfg!(windows) {
+        run_command(
+            powershell("$ErrorActionPreference = 'Stop'; Compress-Archive -LiteralPath $env:IMAGINE_ZIP_SOURCE -DestinationPath $env:IMAGINE_ZIP_DESTINATION")
+                .env("IMAGINE_ZIP_SOURCE", folder)
+                .env("IMAGINE_ZIP_DESTINATION", staging.0.join(&name)),
+        )?;
+    } else {
+        run_command(
+            Command::new("zip")
+                .args(["-r", &name, &stem])
+                .current_dir(&staging.0),
+        )?;
+    }
+    finish_package(&staging, release, &name)
 }
 
 fn main() {
@@ -340,7 +607,11 @@ fn main() {
             Ok(())
         }
         Ok(Cmd::BenchRam(o)) => bench_ram(&o),
-        Ok(Cmd::BundleMacos) => bundle_macos(),
+        Ok(Cmd::BundleMacos) => {
+            with_packaging_lock(|root, release| bundle_macos(root, release).map(drop))
+        }
+        Ok(Cmd::PackageMacos) => with_packaging_lock(package_macos),
+        Ok(Cmd::PackageWindows) => with_packaging_lock(package_windows),
         Err(e) => Err(format!("{e}\n\n{USAGE}")),
     };
     if let Err(e) = result {
@@ -401,6 +672,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_package_commands() {
+        for (name, command) in [
+            ("package-macos", Cmd::PackageMacos),
+            ("package-windows", Cmd::PackageWindows),
+        ] {
+            assert_eq!(parse_args(args(&[name])), Ok(command));
+            assert!(parse_args(args(&[name, "x"])).is_err());
+        }
+    }
+
+    #[test]
     fn plist_contents() {
         let p = info_plist();
         for needle in [
@@ -408,11 +690,40 @@ mod tests {
             "<key>NSHighResolutionCapable</key>\n    <true/>",
             "<key>NSSupportsAutomaticGraphicsSwitching</key>\n    <true/>",
             "<key>LSMinimumSystemVersion</key>\n    <string>13.0</string>",
-            "NSAppTransportSecurity",
-            "<string>imagine-app</string>",
+            "<key>NSAppTransportSecurity</key>\n    <dict>\n        <key>NSAllowsArbitraryLoads</key>\n        <false/>",
+            "<key>CFBundleName</key>\n    <string>Imagine</string>",
+            "<key>CFBundleDisplayName</key>\n    <string>Imagine</string>",
+            "<key>CFBundleExecutable</key>\n    <string>imagine-app</string>",
+            "<key>CFBundlePackageType</key>\n    <string>APPL</string>",
+            "<key>CFBundleIconFile</key>\n    <string>Imagine</string>",
+            &format!("<key>CFBundleVersion</key>\n    <string>{VERSION}</string>"),
+            &format!("<key>CFBundleShortVersionString</key>\n    <string>{VERSION}</string>"),
+            "<key>CFBundleURLTypes</key>\n    <array>",
+            "<key>CFBundleURLName</key>\n            <string>Web site URL</string>",
+            "<key>CFBundleURLSchemes</key>\n            <array>\n                <string>http</string>\n                <string>https</string>",
+            "<key>CFBundleDocumentTypes</key>\n    <array>\n        <dict>\n            <key>CFBundleTypeName</key>\n            <string>HTML document</string>\n            <key>CFBundleTypeRole</key>\n            <string>Viewer</string>",
+            "<key>LSItemContentTypes</key>\n            <array>\n                <string>public.html</string>\n                <string>public.xhtml</string>",
         ] {
             assert!(p.contains(needle), "manquant : {needle}");
         }
+    }
+
+    #[test]
+    fn sha256_and_checksum_file() {
+        let output = Staging::new(&std::env::temp_dir()).unwrap();
+        let staging = Staging::new(&output.0).unwrap();
+        let name = "Imagine (exemple).zip";
+        let artifact = staging.0.join(name);
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        fs::write(&artifact, b"abc").unwrap();
+        assert_eq!(sha256(&artifact).unwrap(), expected);
+
+        finish_package(&staging, &output.0, name).unwrap();
+        assert_eq!(fs::read(output.0.join(name)).unwrap(), b"abc");
+        assert_eq!(
+            fs::read_to_string(output.0.join(format!("{name}.sha256"))).unwrap(),
+            format!("{expected}  {name}\n")
+        );
     }
 
     #[test]

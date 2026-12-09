@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  package-macos:
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -p xtask -- package-macos
+      - run: codesign --verify --deep --strict target/release/Imagine.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagine-macos-arm64
+          path: |
+            target/release/Imagine-*-macos-arm64.dmg
+            target/release/Imagine-*-macos-arm64.dmg.sha256
+          if-no-files-found: error
+
+  package-windows:
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p imagine-app
+      - run: cargo run --release -p xtask -- package-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imagine-windows-x64
+          path: |
+            target/release/Imagine-*-windows-x64.zip
+            target/release/Imagine-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+  publish-release:
+    needs: [package-macos, package-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: imagine-*
+          path: dist
+          merge-multiple: true
+      - name: Vérifier les empreintes et publier la release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          dmg="Imagine-${version}-macos-arm64.dmg"
+          zip="Imagine-${version}-windows-x64.zip"
+          cat "$dmg.sha256" "$zip.sha256" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+
+          cat > release-notes.md <<EOF
+          Imagine ${GITHUB_REF_NAME} est un navigateur web léger en Rust. Au premier lancement,
+          un assistant 100 % local accompagne la configuration et l’import des données.
+
+          ### macOS (Apple Silicon)
+
+          Ouvrez \`${dmg}\`, glissez Imagine dans Applications, puis lancez-le depuis ce dossier.
+          Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous
+          avez vérifié l’empreinte du téléchargement, exécutez \`xattr -cr /Applications/Imagine.app\`, puis relancez Imagine.
+
+          ### Windows (x64)
+
+          Extrayez \`${zip}\` et lancez \`Imagine.exe\` dans le dossier extrait.
+          EOF
+
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Imagine $GITHUB_REF_NAME" \
+            --notes-file release-notes.md --generate-notes \
+            "$dmg" "$dmg.sha256" "$zip" "$zip.sha256" SHA256SUMS.txt

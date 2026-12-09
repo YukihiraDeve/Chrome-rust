@@ -5,14 +5,41 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use imagine_core::{BrowserSource, DetectedBrowser, ImportReport, ImportedCookie};
-use rusqlite::{Connection, OpenFlags};
+pub use imagine_core::BrowserSource;
+use imagine_core::{
+    DetectedBrowser, ImportReport, ImportedCookie, BOOKMARKS_BAR_FOLDER_ID,
+    OTHER_BOOKMARKS_FOLDER_ID,
+};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{params, Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::Value;
 
-use crate::{Storage, StorageError, StorageResult};
+use crate::{
+    bookmark_folder_name, get_or_create_bookmark_folder, Storage, StorageError, StorageResult,
+};
+
+mod bookmarks_html;
+pub(crate) use bookmarks_html::import_bookmarks_html;
 
 const SAFARI_PERMISSION_NOTE: &str =
     "Accès complet au disque requis dans Réglages Système → Confidentialité";
+const FIREFOX_ACCESS_NOTE: &str =
+    "Impossible de lire Firefox tant qu’il est ouvert. Fermez Firefox puis réessayez.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportSelection {
+    pub bookmarks: bool,
+    pub history: bool,
+}
+
+impl Default for ImportSelection {
+    fn default() -> Self {
+        Self {
+            bookmarks: true,
+            history: true,
+        }
+    }
+}
 
 // ---------- Détection ----------
 
@@ -48,7 +75,38 @@ fn chromium_candidate(
     })
 }
 
-/// Détecte les profils Chrome, Arc, Edge et Safari présents sur la machine.
+fn firefox_candidate(profiles: &Path) -> Option<DetectedBrowser> {
+    let (_, _, profile_name, path) = fs::read_dir(profiles)
+        .ok()?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let profile_name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path().join("places.sqlite");
+            let metadata = path.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let priority = match profile_name.split_once('.') {
+                Some((_, suffix)) if suffix.starts_with("default-release") => 2,
+                Some((_, suffix)) if suffix.starts_with("default") => 1,
+                _ => 0,
+            };
+            Some((priority, metadata.modified().ok(), profile_name, path))
+        })
+        .max()?;
+    let path = path.to_string_lossy().into_owned();
+    Some(DetectedBrowser {
+        source: BrowserSource::Firefox,
+        profile_name,
+        has_history: true,
+        has_bookmarks: true,
+        history_path: Some(path.clone()),
+        bookmarks_path: Some(path),
+        note: None,
+    })
+}
+
+/// Détecte les profils Chrome, Arc, Edge, Safari et Firefox présents sur la machine.
 pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
     let mut out = Vec::new();
     if let Some(base) = dirs::data_local_dir() {
@@ -120,6 +178,14 @@ pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
             }
         }
     }
+    let firefox_profiles = if cfg!(target_os = "macos") {
+        dirs::home_dir().map(|home| home.join("Library/Application Support/Firefox/Profiles"))
+    } else if cfg!(target_os = "windows") {
+        dirs::config_dir().map(|config| config.join("Mozilla/Firefox/Profiles"))
+    } else {
+        None
+    };
+    out.extend(firefox_profiles.as_deref().and_then(firefox_candidate));
     out
 }
 
@@ -128,19 +194,35 @@ pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Copie temporaire supprimée à la destruction.
-struct TempCopy(PathBuf);
+struct TempCopy {
+    dir: PathBuf,
+    path: PathBuf,
+}
 
 impl TempCopy {
-    fn new(src: &Path) -> StorageResult<Self> {
+    fn staging(file_name: &str) -> StorageResult<Self> {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dst = std::env::temp_dir().join(format!(
-            "imagine-import-{}-{nanos}-{n}.sqlite3",
-            std::process::id()
-        ));
-        fs::copy(src, &dst).map_err(|e| {
+        let dir =
+            std::env::temp_dir().join(format!("imagine-import-{}-{nanos}-{n}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir(&dir)?;
+        Ok(Self {
+            path: dir.join(file_name),
+            dir,
+        })
+    }
+
+    fn new(src: &Path) -> StorageResult<Self> {
+        let tmp = Self::staging("database.sqlite3")?;
+        fs::copy(src, &tmp.path).map_err(|e| {
             if e.kind() == ErrorKind::PermissionDenied {
                 StorageError::Io(std::io::Error::new(
                     ErrorKind::PermissionDenied,
@@ -153,14 +235,52 @@ impl TempCopy {
                 StorageError::Io(e)
             }
         })?;
-        Ok(Self(dst))
+        Ok(tmp)
+    }
+
+    fn sqlite_snapshot(src: &Path) -> StorageResult<Self> {
+        let source = open_ro(src)?;
+        source.busy_timeout(std::time::Duration::ZERO)?;
+        let tmp = Self::staging("places.sqlite")?;
+        let mut destination = Connection::open(&tmp.path)?;
+        // Le snapshot inclut les écritures validées encore dans le WAL de Firefox.
+        if Backup::new(&source, &mut destination)?.step(-1)? != StepResult::Done {
+            return Err(StorageError::Invalid("La base Firefox est occupée.".into()));
+        }
+        Ok(tmp)
+    }
+
+    fn firefox_files(src: &Path) -> StorageResult<Self> {
+        let tmp = Self::staging("places.sqlite")?;
+        fs::copy(src, &tmp.path)?;
+        for suffix in ["-wal", "-shm"] {
+            match fs::copy(
+                sqlite_sidecar(src, suffix),
+                sqlite_sidecar(&tmp.path, suffix),
+            ) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(tmp)
+    }
+
+    fn firefox(src: &Path) -> StorageResult<Self> {
+        Self::sqlite_snapshot(src).or_else(|_| Self::firefox_files(src))
     }
 }
 
 impl Drop for TempCopy {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 fn open_ro(path: &Path) -> StorageResult<Connection> {
@@ -168,6 +288,34 @@ fn open_ro(path: &Path) -> StorageResult<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?)
+}
+
+fn firefox_read_warning(error: StorageError) -> String {
+    let access_error = match &error {
+        StorageError::Io(e) => {
+            matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::WouldBlock)
+                // ERROR_SHARING_VIOLATION et ERROR_LOCK_VIOLATION.
+                || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33)))
+        }
+        StorageError::Sqlite(e) => matches!(
+            e.sqlite_error_code(),
+            Some(
+                ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::FileLockingProtocolFailed
+            )
+        ),
+        _ => false,
+    };
+    if access_error {
+        FIREFOX_ACCESS_NOTE.into()
+    } else {
+        format!("Firefox : {error}")
+    }
 }
 
 // ---------- Historique ----------
@@ -192,7 +340,7 @@ pub fn import_chromium_history(
     limit: usize,
 ) -> StorageResult<usize> {
     let tmp = TempCopy::new(path)?;
-    let conn = open_ro(&tmp.0)?;
+    let conn = open_ro(&tmp.path)?;
     let mut stmt = conn.prepare(
         "SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT ?1",
     )?;
@@ -222,7 +370,7 @@ pub fn import_chromium_history(
 /// Importe `~/Library/Safari/History.db`.
 pub fn import_safari_history(storage: &Storage, path: &Path, limit: usize) -> StorageResult<usize> {
     let tmp = TempCopy::new(path)?;
-    let conn = open_ro(&tmp.0)?;
+    let conn = open_ro(&tmp.path)?;
     let mut stmt = conn.prepare(
         "SELECT hi.url, COALESCE(hv.title, ''), hi.visit_count, hv.visit_time \
          FROM history_items hi LEFT JOIN history_visits hv ON hv.history_item = hi.id \
@@ -305,28 +453,217 @@ pub fn import_chromium_bookmarks(
     Ok(n)
 }
 
+fn insert_imported_bookmark(
+    conn: &Connection,
+    url: &str,
+    title: &str,
+    folder_id: i64,
+    now_ms: u64,
+) -> StorageResult<usize> {
+    let folder = bookmark_folder_name(conn, folder_id)?;
+    Ok(conn
+        .prepare_cached(
+            "INSERT INTO bookmarks(url, title, folder, created_at_ms, folder_id, position)
+             VALUES (?1, COALESCE(NULLIF(?2, ''), ?1), ?3, ?4, ?5,
+                     (SELECT COALESCE(MAX(position), -1) + 1 FROM bookmarks WHERE folder_id = ?5))
+             ON CONFLICT(url) DO NOTHING",
+        )?
+        .execute(params![url, title.trim(), folder, now_ms as i64, folder_id])?)
+}
+
+fn is_web_bookmark(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, rest)| {
+        !rest.is_empty()
+            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+    })
+}
+
+fn import_firefox_history(storage: &Storage, conn: &Connection) -> StorageResult<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT url, title, visit_count, last_visit_date FROM moz_places
+         WHERE hidden = 0 AND url LIKE 'http%' ORDER BY last_visit_date DESC LIMIT 50000",
+    )?;
+    let tx = Transaction::new_unchecked(&storage.conn, TransactionBehavior::Immediate)?;
+    let mut rows = stmt.query([])?;
+    let mut imported = 0;
+    while let Some(row) = rows.next()? {
+        let url: String = row.get(0)?;
+        let title: Option<String> = row.get(1)?;
+        let count: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+        let time: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
+        // Firefox ajoute aussi des pages visitées zéro fois (par ex. un favori créé manuellement).
+        if count > 0
+            && storage.import_history_row(
+                &url,
+                title.as_deref().unwrap_or_default(),
+                count.min(i64::from(u32::MAX)) as u32,
+                (time / 1000).max(0) as u64,
+            )?
+        {
+            imported += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(imported)
+}
+
+fn import_firefox_bookmarks(
+    storage: &Storage,
+    conn: &Connection,
+    now_ms: u64,
+) -> StorageResult<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT b.title, p.url, parent.title FROM moz_bookmarks b
+         JOIN moz_places p ON b.fk = p.id LEFT JOIN moz_bookmarks parent ON b.parent = parent.id
+         WHERE b.type = 1 AND p.url LIKE 'http%'",
+    )?;
+    let tx = Transaction::new_unchecked(&storage.conn, TransactionBehavior::Immediate)?;
+    let mut rows = stmt.query([])?;
+    let mut imported = 0;
+    while let Some(row) = rows.next()? {
+        let title: Option<String> = row.get(0)?;
+        let url: String = row.get(1)?;
+        let url = url.trim();
+        if !is_web_bookmark(url) {
+            continue;
+        }
+        let parent: Option<String> = row.get(2)?;
+        let parent = parent.as_deref().unwrap_or_default().trim();
+        let folder_id = match parent.to_ascii_lowercase().as_str() {
+            "toolbar" => BOOKMARKS_BAR_FOLDER_ID,
+            "" | "root" | "menu" | "unfiled" | "mobile" | "tags" => OTHER_BOOKMARKS_FOLDER_ID,
+            _ => get_or_create_bookmark_folder(&tx, parent, BOOKMARKS_BAR_FOLDER_ID, now_ms)?,
+        };
+        imported += insert_imported_bookmark(
+            &tx,
+            url,
+            title.as_deref().unwrap_or_default(),
+            folder_id,
+            now_ms,
+        )?;
+    }
+    tx.commit()?;
+    Ok(imported)
+}
+
+fn import_firefox_database(
+    storage: &Storage,
+    path: &str,
+    selection: ImportSelection,
+    now_ms: u64,
+    report: &mut ImportReport,
+) {
+    let copy = match TempCopy::firefox(Path::new(path)) {
+        Ok(copy) => copy,
+        Err(e) => {
+            report.warnings.push(firefox_read_warning(e));
+            return;
+        }
+    };
+    let conn = match open_ro(&copy.path).and_then(|conn| {
+        // SQLite peut différer la lecture du WAL jusqu'à la première requête.
+        conn.pragma_query_value(None, "schema_version", |row| row.get::<_, i64>(0))?;
+        Ok(conn)
+    }) {
+        Ok(conn) => conn,
+        Err(e) => {
+            report.warnings.push(firefox_read_warning(e));
+            return;
+        }
+    };
+    if selection.history {
+        match import_firefox_history(storage, &conn) {
+            Ok(n) => report.history_imported = n,
+            Err(e) => report.warnings.push(format!("Historique : {e}")),
+        }
+    }
+    if selection.bookmarks {
+        match import_firefox_bookmarks(storage, &conn, now_ms) {
+            Ok(n) => report.bookmarks_imported = n,
+            Err(e) => report.warnings.push(format!("Favoris : {e}")),
+        }
+    }
+}
+
+fn empty_report(source_label: &str) -> ImportReport {
+    ImportReport {
+        source_label: source_label.into(),
+        history_imported: 0,
+        bookmarks_imported: 0,
+        passwords_imported: 0,
+        cookies_imported: 0,
+        warnings: Vec::new(),
+    }
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Importe le profil détecté ; ne panique jamais, les échecs deviennent des avertissements.
 pub fn import_browser_profile(
     storage: &Storage,
     browser: &DetectedBrowser,
     now_ms: u64,
 ) -> ImportReport {
-    const LIMIT: usize = 50_000;
-    let mut report = ImportReport {
-        source_label: browser.source.label().to_string(),
-        history_imported: 0,
-        bookmarks_imported: 0,
-        passwords_imported: 0,
-        cookies_imported: 0,
-        warnings: Vec::new(),
-    };
-    if let Some(note) = &browser.note {
+    import_profile(storage, browser, ImportSelection::default(), now_ms)
+}
+
+pub(crate) fn import_profile(
+    storage: &Storage,
+    browser: &DetectedBrowser,
+    selection: ImportSelection,
+    now_ms: u64,
+) -> ImportReport {
+    let mut report = empty_report(browser.source.label());
+    if let Some(note) = browser
+        .note
+        .as_ref()
+        .filter(|_| selection.history || selection.bookmarks)
+    {
         report.warnings.push(note.clone());
     }
-    if let Some(p) = &browser.history_path {
+    let history = browser
+        .history_path
+        .as_deref()
+        .filter(|_| selection.history);
+    let bookmarks = browser
+        .bookmarks_path
+        .as_deref()
+        .filter(|_| selection.bookmarks);
+    if browser.source == BrowserSource::Firefox {
+        if let Some(path) = history.filter(|_| history == bookmarks) {
+            import_firefox_database(storage, path, selection, now_ms, &mut report);
+        } else {
+            for (path, selection) in [
+                (
+                    history,
+                    ImportSelection {
+                        history: true,
+                        bookmarks: false,
+                    },
+                ),
+                (
+                    bookmarks,
+                    ImportSelection {
+                        history: false,
+                        bookmarks: true,
+                    },
+                ),
+            ] {
+                if let Some(path) = path {
+                    import_firefox_database(storage, path, selection, now_ms, &mut report);
+                }
+            }
+        }
+        return report;
+    }
+    if let Some(p) = history {
         let res = match browser.source {
-            BrowserSource::Safari => import_safari_history(storage, Path::new(p), LIMIT),
-            _ => import_chromium_history(storage, Path::new(p), LIMIT),
+            BrowserSource::Safari => import_safari_history(storage, Path::new(p), 50_000),
+            _ => import_chromium_history(storage, Path::new(p), 50_000),
         };
         match res {
             Ok(n) => report.history_imported = n,
@@ -338,7 +675,7 @@ pub fn import_browser_profile(
             Err(e) => report.warnings.push(format!("Historique : {e}")),
         }
     }
-    if let Some(p) = &browser.bookmarks_path {
+    if let Some(p) = bookmarks {
         match import_chromium_bookmarks(storage, Path::new(p), now_ms) {
             Ok(n) => report.bookmarks_imported = n,
             Err(e) => report.warnings.push(format!("Favoris : {e}")),
@@ -499,6 +836,175 @@ mod tests {
     }
 
     #[test]
+    fn firefox_detection_prefers_release_then_default_then_recency() {
+        let profiles = crate::tests::tmpdir("firefox-profiles");
+        fs::create_dir(&profiles).unwrap();
+        let add_profile = |name: &str, seconds| {
+            let profile = profiles.join(name);
+            fs::create_dir(&profile).unwrap();
+            if let Some(seconds) = seconds {
+                fs::File::create(profile.join("places.sqlite"))
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                    .unwrap();
+            }
+        };
+        let selected = || firefox_candidate(&profiles).unwrap().profile_name;
+        add_profile("a.default-release", None);
+        add_profile("b.work", Some(200));
+        add_profile("c.personal", Some(300));
+        assert_eq!(selected(), "c.personal");
+        add_profile("d.default", Some(150));
+        assert_eq!(selected(), "d.default");
+        add_profile("e.default-release-1", Some(100));
+        add_profile("f.default-release", Some(110));
+        assert_eq!(selected(), "f.default-release");
+        fs::remove_dir_all(profiles).unwrap();
+    }
+
+    #[test]
+    fn firefox_imports_live_places_and_respects_selection() {
+        let dir = crate::tests::tmpdir("firefox-places");
+        let profile = dir.join("a.default-release");
+        fs::create_dir_all(&profile).unwrap();
+        let conn = Connection::open(profile.join("places.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT,
+                 visit_count INTEGER, last_visit_date INTEGER, hidden INTEGER);
+             CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER,
+                 fk INTEGER, parent INTEGER, title TEXT);
+             INSERT INTO moz_places VALUES
+               (1, 'https://rust-lang.org/', 'Rust', 3, 1700000000123456, 0),
+               (2, 'https://hidden.example/', NULL, 2, 1700000000123400, 1),
+               (3, 'about:config', 'Firefox', 4, 1700000000123300, 0),
+               (4, 'https://bookmarked.example/', NULL, 0, NULL, 0),
+               (5, 'https://toolbar.example/', NULL, 0, NULL, 0),
+               (6, 'https://menu.example/', NULL, 0, NULL, 0);
+             INSERT INTO moz_bookmarks VALUES
+               (1, 2, NULL, 0, 'Dev'),
+               (2, 2, NULL, 0, 'toolbar'),
+               (3, 2, NULL, 0, 'menu'),
+               (4, 1, 4, 1, 'Favori'),
+               (5, 1, 5, 2, 'Barre'),
+               (6, 1, 6, 3, NULL),
+               (7, 1, 3, 1, 'Interne');",
+        )
+        .unwrap();
+        let browser = firefox_candidate(&dir).unwrap();
+        assert_eq!(browser.source, BrowserSource::Firefox);
+        assert_eq!(browser.source.monogram(), "F");
+        assert_eq!(browser.history_path, browser.bookmarks_path);
+
+        let storage = Storage::open_in_memory().unwrap();
+        let report = storage
+            .import_browser_profile_with_selection(
+                &browser,
+                ImportSelection {
+                    history: false,
+                    bookmarks: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(report, empty_report("Firefox"));
+        let report = storage
+            .import_browser_profile_with_selection(
+                &browser,
+                ImportSelection {
+                    history: false,
+                    bookmarks: true,
+                },
+            )
+            .unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(report.bookmarks_imported, 3);
+        assert_eq!(report.history_imported, 0);
+        assert!(storage.recent_history(10).unwrap().is_empty());
+        let bookmarks = storage.list_bookmarks().unwrap();
+        assert_eq!(bookmarks.len(), 3);
+        let dev = bookmarks.iter().find(|b| b.title == "Favori").unwrap();
+        assert_eq!(dev.folder, "Dev");
+        let bar = bookmarks.iter().find(|b| b.title == "Barre").unwrap();
+        assert_eq!(bar.folder_id, BOOKMARKS_BAR_FOLDER_ID);
+        let menu = bookmarks
+            .iter()
+            .find(|b| b.url == "https://menu.example/")
+            .unwrap();
+        assert_eq!(menu.folder_id, OTHER_BOOKMARKS_FOLDER_ID);
+
+        let history_only = Storage::open_in_memory().unwrap();
+        let report = history_only
+            .import_browser_profile_with_selection(
+                &browser,
+                ImportSelection {
+                    history: true,
+                    bookmarks: false,
+                },
+            )
+            .unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!(report.history_imported, 1);
+        assert_eq!(report.bookmarks_imported, 0);
+        assert!(history_only.list_bookmarks().unwrap().is_empty());
+        let history = history_only.recent_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].title, "Rust");
+        assert_eq!(history[0].visit_count, 3);
+        assert_eq!(history[0].last_visited_ms, 1_700_000_000_123);
+
+        let both = Storage::open_in_memory().unwrap();
+        let report = both.import_browser_profile(&browser).unwrap();
+        assert!(report.warnings.is_empty(), "{report:?}");
+        assert_eq!((report.history_imported, report.bookmarks_imported), (1, 3));
+        drop(conn);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn firefox_falls_back_to_copying_a_locked_database_and_its_wal() {
+        let profile = crate::tests::tmpdir("firefox-exclusive");
+        fs::create_dir(&profile).unwrap();
+        let path = profile.join("places.sqlite");
+        let source = Connection::open(&path).unwrap();
+        source.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE moz_places (url TEXT);
+             INSERT INTO moz_places VALUES ('https://example.org/');",
+        )
+        .unwrap();
+        assert!(TempCopy::sqlite_snapshot(&path).is_err());
+
+        let copy = TempCopy::firefox(&path).unwrap();
+        assert_eq!(copy.path.file_name(), path.file_name());
+        assert!(sqlite_sidecar(&copy.path, "-wal").is_file());
+        let reader = open_ro(&copy.path).unwrap();
+        let url: String = reader
+            .query_row("SELECT url FROM moz_places", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(url, "https://example.org/");
+        assert!(sqlite_sidecar(&copy.path, "-shm").is_file());
+        let staging = copy.dir.clone();
+        drop(reader);
+        drop(copy);
+        assert!(!staging.exists());
+        drop(source);
+        fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn firefox_reports_lock_and_access_errors_in_french() {
+        for code in [rusqlite::ffi::SQLITE_BUSY, rusqlite::ffi::SQLITE_LOCKED] {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            assert_eq!(firefox_read_warning(error.into()), FIREFOX_ACCESS_NOTE);
+        }
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(firefox_read_warning(denied.into()), FIREFOX_ACCESS_NOTE);
+    }
+
+    #[test]
     fn chromium_history_converts_and_filters() {
         let p = tmp("chrome-history");
         let _ = fs::remove_file(&p);
@@ -524,7 +1030,7 @@ mod tests {
             13_300_000_000_000 - 11_644_473_600_000
         );
         let tc = TempCopy::new(&p).unwrap();
-        let tmp_path = tc.0.clone();
+        let tmp_path = tc.path.clone();
         assert!(tmp_path.exists());
         drop(tc);
         assert!(!tmp_path.exists(), "temporaire non supprimé");

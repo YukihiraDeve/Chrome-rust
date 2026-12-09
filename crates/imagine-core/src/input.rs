@@ -176,6 +176,7 @@ mod tests {
             "https://www.bing.com/search?q=",
             "https://duckduckgo.com/?q=",
             "https://www.qwant.com/?q=",
+            "https://www.ecosia.org/search?q=",
         ]) {
             assert_eq!(
                 classify_input_with_engine(" café & thé+ ", engine),

@@ -105,10 +105,17 @@ pub enum SearchEngineId {
     Bing,
     DuckDuckGo,
     Qwant,
+    Ecosia,
 }
 
 impl SearchEngineId {
-    pub const ALL: [Self; 4] = [Self::Google, Self::Bing, Self::DuckDuckGo, Self::Qwant];
+    pub const ALL: [Self; 5] = [
+        Self::Google,
+        Self::Bing,
+        Self::DuckDuckGo,
+        Self::Qwant,
+        Self::Ecosia,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -116,6 +123,7 @@ impl SearchEngineId {
             Self::Bing => "Bing",
             Self::DuckDuckGo => "DuckDuckGo",
             Self::Qwant => "Qwant",
+            Self::Ecosia => "Ecosia",
         }
     }
 
@@ -125,6 +133,7 @@ impl SearchEngineId {
             Self::Bing => "bing.com",
             Self::DuckDuckGo => "duckduckgo.com",
             Self::Qwant => "qwant.com",
+            Self::Ecosia => "ecosia.org",
         }
     }
 
@@ -134,6 +143,7 @@ impl SearchEngineId {
             Self::Bing => "B",
             Self::DuckDuckGo => "D",
             Self::Qwant => "Q",
+            Self::Ecosia => "E",
         }
     }
 
@@ -143,6 +153,7 @@ impl SearchEngineId {
             Self::Bing => "https://www.bing.com/search?q=",
             Self::DuckDuckGo => "https://duckduckgo.com/?q=",
             Self::Qwant => "https://www.qwant.com/?q=",
+            Self::Ecosia => "https://www.ecosia.org/search?q=",
         };
         let mut url = String::with_capacity(base.len() + query.len());
         url.push_str(base);
@@ -241,6 +252,7 @@ pub enum InternalPage {
     Passwords,
     Downloads,
     Import,
+    Welcome,
 }
 
 impl InternalPage {
@@ -254,6 +266,7 @@ impl InternalPage {
             InternalPage::Passwords => "imagine://passwords",
             InternalPage::Downloads => "imagine://downloads",
             InternalPage::Import => "imagine://import",
+            InternalPage::Welcome => "imagine://welcome",
         }
     }
 
@@ -268,6 +281,7 @@ impl InternalPage {
             "imagine://passwords" => Some(InternalPage::Passwords),
             "imagine://downloads" => Some(InternalPage::Downloads),
             "imagine://import" => Some(InternalPage::Import),
+            "imagine://welcome" => Some(InternalPage::Welcome),
             _ => None,
         }
     }
@@ -279,6 +293,7 @@ pub enum BrowserSource {
     Safari,
     Arc,
     Edge,
+    Firefox,
 }
 
 impl BrowserSource {
@@ -288,6 +303,17 @@ impl BrowserSource {
             BrowserSource::Safari => "Safari",
             BrowserSource::Arc => "Arc",
             BrowserSource::Edge => "Microsoft Edge",
+            BrowserSource::Firefox => "Firefox",
+        }
+    }
+
+    pub fn monogram(&self) -> &'static str {
+        match self {
+            Self::Chrome => "C",
+            Self::Safari => "S",
+            Self::Arc => "A",
+            Self::Edge => "E",
+            Self::Firefox => "F",
         }
     }
 }
@@ -452,6 +478,7 @@ mod tests {
             InternalPage::Passwords,
             InternalPage::Downloads,
             InternalPage::Import,
+            InternalPage::Welcome,
         ] {
             assert_eq!(InternalPage::from_url(p.url()), Some(p));
         }
@@ -486,15 +513,21 @@ mod tests {
     fn search_engines_match_the_available_choices() {
         assert_eq!(
             SearchEngineId::ALL.map(SearchEngineId::label),
-            ["Google", "Bing", "DuckDuckGo", "Qwant"],
+            ["Google", "Bing", "DuckDuckGo", "Qwant", "Ecosia"],
         );
         assert_eq!(
             SearchEngineId::ALL.map(SearchEngineId::domain),
-            ["google.com", "bing.com", "duckduckgo.com", "qwant.com"],
+            [
+                "google.com",
+                "bing.com",
+                "duckduckgo.com",
+                "qwant.com",
+                "ecosia.org"
+            ],
         );
         assert_eq!(
             SearchEngineId::ALL.map(SearchEngineId::monogram),
-            ["G", "B", "D", "Q"],
+            ["G", "B", "D", "Q", "E"],
         );
     }
 
