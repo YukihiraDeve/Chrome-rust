@@ -3,18 +3,18 @@
 use std::borrow::Cow;
 
 use imagine_core::{
-    extract_monogram, Bookmark, InternalPage, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
+    extract_monogram, Bookmark, BookmarksBarMode, InternalPage, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
 
-use crate::draw::{approx_text_width, r, truncate, Painter};
+use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
 use crate::layout::{BookmarkDropdownPanel, RenderInput};
 use crate::pages::{append_page_view, page_intersection, page_painter};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction};
 
 const MAIN_W: f32 = 288.0;
-const SUBMENU_W: f32 = 316.0;
+const SUBMENU_W: f32 = 354.0;
 const ROW_H: f32 = 34.0;
 const ZOOM_H: f32 = 38.0;
 const PAD: f32 = 6.0;
@@ -417,10 +417,11 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
     let keys = |mac, windows| shortcut(input.platform, mac, windows);
     match submenu {
         MainSubmenu::Bookmarks => {
-            let mark = if input.browser.settings.show_bookmarks_bar {
-                "✓"
-            } else {
-                ""
+            let mode = input.browser.settings.bookmarks_bar_mode;
+            let mark = match mode {
+                BookmarksBarMode::Always => "✓",
+                BookmarksBarMode::NewTabOnly => "•",
+                BookmarksBarMode::Never => "",
             };
             let mut rows = vec![
                 item(
@@ -438,7 +439,7 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
                 Row::Separator,
                 item(
                     mark,
-                    "Afficher la barre de favoris",
+                    format!("Barre de favoris : {}", mode.label()),
                     bookmarks_bar_shortcut(input.platform),
                     UiAction::ToggleBookmarksBar,
                 ),
@@ -532,7 +533,7 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
             item(
                 "‹›",
                 "Outils de développement",
-                keys("⌥⌘I", "Ctrl+Maj+I"),
+                "F12",
                 UiAction::OpenDevTools,
             ),
             item(
@@ -1034,6 +1035,74 @@ pub(crate) fn draw_bookmark_popover(
         x += footer.width * fraction;
     }
     panel
+}
+
+pub(crate) fn draw_password_picker(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    bar: Rect,
+    viewport: Rect,
+) -> (Rect, f32) {
+    const ACCOUNT_H: f32 = 44.0;
+    let accounts = input.data.matching_passwords;
+    let accounts_h = accounts.len() as f32 * ACCOUNT_H;
+    let actions = [
+        Row::Separator,
+        item("⚿", format!("Chercher dans {}", input.data.os_vault_name), "", UiAction::LookupOsKeychain),
+        item("⚙", "Gérer les mots de passe…", "", UiAction::OpenInternalPage(InternalPage::Passwords)),
+    ];
+    let actions_h = rows_height(&actions) - 2.0 * PAD;
+    let y = bar.y + bar.height + 5.0;
+    let available = (viewport.height - margin(viewport.height) - y).max(actions_h + 2.0 * PAD + 20.0);
+    let panel = panel_at(
+        bar.x + bar.width - 360.0,
+        y,
+        360.0,
+        (accounts_h + actions_h + 2.0 * PAD).min(available),
+        viewport.width,
+        viewport.height,
+    );
+    surface(p, panel, UiAction::NoOp);
+    let pal = p.pal;
+    let content_h = (panel.height - 2.0 * PAD).max(0.0);
+    let actions_h = actions_h.min(content_h * 0.75);
+    let view = r(panel.x + PAD, panel.y + PAD, (panel.width - 2.0 * PAD).max(0.0), content_h - actions_h);
+    let limit = (accounts_h - view.height).max(0.0);
+    let scroll = input.ui.password_picker_scroll_y.clamp(0.0, limit);
+    let mut list = page_painter(p, input);
+    let first = (scroll / ACCOUNT_H).floor() as usize;
+    for (i, account) in accounts.iter().enumerate().skip(first) {
+        let row = r(view.x, view.y + i as f32 * ACCOUNT_H - scroll, view.width, ACCOUNT_H);
+        if row.y >= view.y + view.height {
+            break;
+        }
+        let action = UiAction::AutofillPassword(account.id);
+        if p.is_hovered(&action) {
+            list.quad(row, pal.overlay_selected, 7.0);
+        }
+        list.hit(row, action);
+        let host = short_host(&account.origin);
+        let domain = if host.is_empty() { &account.origin } else { &host };
+        let text_w = (row.width - 20.0).max(0.0);
+        list.label(r(row.x + 10.0, row.y + 3.0, text_w, 20.0),
+            &truncate(&account.username, (text_w / 7.0) as usize), 13.0, pal.text_primary);
+        list.label(r(row.x + 10.0, row.y + 22.0, text_w, 18.0),
+            &truncate(domain, (text_w / 6.0) as usize), 11.5, pal.text_secondary);
+    }
+    append_page_view(p, list, view);
+
+    let mut y = view.y + view.height;
+    let scale = actions_h / (SEP_H + 2.0 * ROW_H);
+    for action in &actions {
+        let row = r(view.x, y, view.width, action.height() * scale);
+        y += row.height;
+        match action {
+            Row::Separator => p.separator_h(row.x, row.y + row.height / 2.0, row.width),
+            Row::Item { icon, label, end, action } => draw_item(p, row, icon, label, end, action, false),
+            _ => {}
+        }
+    }
+    (panel, limit)
 }
 
 fn folders_root(id: i64) -> bool {

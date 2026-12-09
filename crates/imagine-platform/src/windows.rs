@@ -3,6 +3,10 @@
 use imagine_core::MemoryPressure;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
 };
@@ -28,6 +32,34 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use winit::window::Window;
+
+pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    let dark = i32::from(dark);
+    let backdrop = if enabled {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_NONE
+    };
+    // SAFETY: handle winit valide, valeurs de la taille attendue par chaque attribut.
+    // Les versions de Windows qui ignorent ces attributs conservent le fond système.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&backdrop).cast(),
+            std::mem::size_of_val(&backdrop) as u32,
+        );
+    }
+}
 
 /// Mémoire privée (ou working set à défaut) d'un handle de processus.
 fn private_bytes(h: HANDLE) -> u64 {

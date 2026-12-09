@@ -228,6 +228,7 @@ pub fn web_menu(
             item("Copier l'URL", None, UiAction::CopyText(url)),
         ],
     );
+    v.push(sep(item("Inspecter l'élément", Some("F12".into()), UiAction::OpenDevTools)));
     v
 }
 
@@ -306,11 +307,16 @@ mod tests {
         assert!(m.iter().any(|i| i.label == "Retirer des favoris"));
         let g = m.iter().find(|i| matches!(i.action, UiAction::SearchGoogleInNewTab(_))).unwrap();
         assert!(g.label.starts_with("Rechercher « ") && g.label.chars().count() <= 52);
-        // Page nue : seulement navigation + page.
+        // Les outils restent accessibles sans lien ni sélection.
         let m = web_menu(&b, false, None, None, None, false);
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
+        let inspect = m.last().unwrap();
+        assert_eq!(inspect.action, UiAction::OpenDevTools);
+        assert_eq!(inspect.label, "Inspecter l'élément");
+        assert_eq!(inspect.shortcut.as_deref(), Some("F12"));
+        assert!(inspect.separator_before);
     }
 
     #[test]

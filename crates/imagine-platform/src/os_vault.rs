@@ -3,7 +3,9 @@
 //! `osascript` et `powershell` sont lancés en sous-processus, Windows utilise `windows-sys`.
 //! Les mots de passe ne sont jamais journalisés.
 
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
+
+use imagine_core::password_site::PasswordSite;
 
 /// Nom lisible du coffre du système.
 pub fn os_vault_name() -> &'static str {
@@ -23,17 +25,7 @@ pub fn os_vault_name() -> &'static str {
 
 /// Extrait l'hôte propre d'une origine/URL : `https://GitHub.com:443/login` → `github.com`.
 pub fn extract_host(origin: &str) -> String {
-    let s = origin.trim();
-    let s = s.split_once("://").map_or(s, |(_, rest)| rest);
-    let s = s.split(['/', '?', '#']).next().unwrap_or("");
-    let s = s.rsplit_once('@').map_or(s, |(_, h)| h);
-    let host = if let Some(rest) = s.strip_prefix('[') {
-        // IPv6 : [::1]:8080
-        rest.split(']').next().unwrap_or(rest)
-    } else {
-        s.split(':').next().unwrap_or(s)
-    };
-    host.to_lowercase()
+    PasswordSite::parse(origin).map_or_else(String::new, |site| site.host().to_owned())
 }
 
 /// Décode une chaîne hexadécimale (sans préfixe) en octets.
@@ -93,13 +85,50 @@ pub fn os_vault_save(origin: &str, username: &str, password: &str) -> Result<(),
     save_impl(&host, username, password)
 }
 
-/// Identifiants `(utilisateur, mot de passe)` enregistrés pour l'hôte de `origin`.
+/// Identifiants `(utilisateur, mot de passe)` enregistrés pour l'hôte exact et les hôtes liés.
 pub fn os_vault_lookup(origin: &str) -> Result<Vec<(String, String)>, String> {
-    let host = extract_host(origin);
-    if host.is_empty() {
+    let Some(site) = PasswordSite::parse(origin) else {
         return Ok(Vec::new());
+    };
+    lookup_related(&site, lookup_impl, saved_hosts)
+}
+
+fn lookup_related(
+    site: &PasswordSite,
+    mut lookup: impl FnMut(&str) -> Result<Vec<(String, String)>, String>,
+    saved_hosts: impl FnOnce() -> Vec<String>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut queried_hosts = HashSet::new();
+    let mut credentials = Vec::new();
+    let mut query = |host: String| -> Result<(), String> {
+        if queried_hosts.insert(host.clone()) {
+            for entry in lookup(&host)? {
+                if !credentials.contains(&entry) {
+                    credentials.push(entry);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for host in site.related_hosts() {
+        query(host)?;
     }
-    lookup_impl(&host)
+    if matches!(site.domain(), Some("google.com" | "gmail.com")) {
+        for host in ["accounts.google.com", "mail.google.com", "www.google.com"] {
+            query(host.to_owned())?;
+        }
+    }
+    if site.domain().is_some() {
+        for host in saved_hosts() {
+            if !host.contains(['/', '?', '#', '@', ':'])
+                && PasswordSite::parse(&host).is_some_and(|candidate| site.matches(&candidate))
+            {
+                query(host)?;
+            }
+        }
+    }
+    Ok(credentials)
 }
 
 /// Tous les identifiants Imagine `(origine, utilisateur, mot de passe)`.
@@ -151,6 +180,37 @@ fn lookup_impl(host: &str) -> Result<Vec<(String, String)>, String> {
         return Ok(Vec::new());
     }
     Ok(parse_security_output(&stdout, &stderr).into_iter().collect())
+}
+
+#[cfg(target_os = "macos")]
+fn saved_hosts() -> Vec<String> {
+    // Sans -d, security liste les métadonnées sans demander les mots de passe.
+    std::process::Command::new(SECURITY)
+        .arg("dump-keychain")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map_or_else(Vec::new, |out| {
+            keychain_hosts(&String::from_utf8_lossy(&out.stdout))
+        })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn keychain_hosts(dump: &str) -> Vec<String> {
+    let mut is_internet_password = false;
+    dump.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if let Some(class) = line.strip_prefix("class: ") {
+                is_internet_password = class == "\"inet\"";
+            }
+            if is_internet_password {
+                parse_security_value(line.strip_prefix("\"srvr\"<blob>=")?)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -212,34 +272,38 @@ mod win {
         }
     }
 
-    /// Énumère `(TargetName, UserName, mot de passe)` pour un filtre donné.
-    pub fn enumerate(filter: &str) -> Result<Vec<(String, String, String)>, String> {
+    fn for_each_credential(filter: &str, mut visit: impl FnMut(&CREDENTIALW)) {
         let filter = wide(filter);
         let mut count: u32 = 0;
         let mut creds: *mut *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: pointeurs de sortie valides ; `filter` est nul-terminé.
         let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut creds) };
         if ok == 0 || creds.is_null() {
-            return Ok(Vec::new());
+            return;
         }
-        let mut res = Vec::with_capacity(count as usize);
         for i in 0..count as usize {
             // SAFETY: `creds` contient `count` pointeurs valides jusqu'à `CredFree`.
-            unsafe {
-                let c = *creds.add(i);
-                if c.is_null() {
-                    continue;
-                }
-                let c = &*c;
+            if let Some(credential) = unsafe { (*creds.add(i)).as_ref() } {
+                visit(credential);
+            }
+        }
+        // SAFETY: `creds` vient de `CredEnumerateW`.
+        unsafe { CredFree(creds.cast()) };
+    }
+
+    /// Énumère `(TargetName, UserName, mot de passe)` pour un filtre donné.
+    pub fn enumerate(filter: &str) -> Vec<(String, String, String)> {
+        let mut result = Vec::new();
+        for_each_credential(filter, |c| {
+            // SAFETY: les champs référencent des données détenues par `CredEnumerateW`.
+            let (target, user, pass) = unsafe {
                 let target = read_wstr(c.TargetName);
                 let user = read_wstr(c.UserName);
                 let pass = if c.CredentialBlob.is_null() || c.CredentialBlobSize < 2 {
                     String::new()
                 } else {
-                    let bytes = std::slice::from_raw_parts(
-                        c.CredentialBlob,
-                        c.CredentialBlobSize as usize,
-                    );
+                    let bytes =
+                        std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
                     let units: Vec<u16> = bytes
                         .as_chunks::<2>()
                         .0
@@ -248,14 +312,31 @@ mod win {
                         .collect();
                     String::from_utf16_lossy(&units)
                 };
-                res.push((target, user, pass));
+                (target, user, pass)
+            };
+            result.push((target, user, pass));
+        });
+        result
+    }
+
+    pub fn saved_hosts() -> Vec<String> {
+        let mut hosts = Vec::new();
+        for_each_credential("Imagine:*", |credential| {
+            // SAFETY: les champs référencent des données détenues par `CredEnumerateW`.
+            let target = unsafe { read_wstr(credential.TargetName) };
+            if let Some((host, _)) = target
+                .strip_prefix("Imagine:")
+                .and_then(|target| target.split_once('|'))
+            {
+                hosts.push(host.to_owned());
             }
-        }
-        // SAFETY: `creds` vient de `CredEnumerateW`.
-        unsafe { CredFree(creds.cast()) };
-        Ok(res)
+        });
+        hosts
     }
 }
+
+#[cfg(target_os = "windows")]
+use win::saved_hosts;
 
 #[cfg(target_os = "windows")]
 fn save_impl(host: &str, username: &str, password: &str) -> Result<(), String> {
@@ -264,7 +345,7 @@ fn save_impl(host: &str, username: &str, password: &str) -> Result<(), String> {
 
 #[cfg(target_os = "windows")]
 fn lookup_impl(host: &str) -> Result<Vec<(String, String)>, String> {
-    Ok(win::enumerate(&format!("Imagine:{host}|*"))?
+    Ok(win::enumerate(&format!("Imagine:{host}|*"))
         .into_iter()
         .map(|(_, u, p)| (u, p))
         .collect())
@@ -272,7 +353,7 @@ fn lookup_impl(host: &str) -> Result<Vec<(String, String)>, String> {
 
 #[cfg(target_os = "windows")]
 fn list_all_impl() -> Result<Vec<(String, String, String)>, String> {
-    Ok(win::enumerate("Imagine:*")?
+    Ok(win::enumerate("Imagine:*")
         .into_iter()
         .filter_map(|(target, user, pass)| {
             let rest = target.strip_prefix("Imagine:")?;
@@ -292,6 +373,11 @@ fn save_impl(_host: &str, _username: &str, _password: &str) -> Result<(), String
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn lookup_impl(_host: &str) -> Result<Vec<(String, String)>, String> {
     Ok(Vec::new())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn saved_hosts() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -397,7 +483,86 @@ mod tests {
         assert_eq!(extract_host("example.org"), "example.org");
         assert_eq!(extract_host("https://user:pw@sub.Site.io:443"), "sub.site.io");
         assert_eq!(extract_host("http://[::1]:3000/x"), "::1");
+        assert_eq!(extract_host("https://Gmail.com./"), "gmail.com");
+        assert_eq!(extract_host("https://evil-google.com\\@google.com"), "");
         assert_eq!(extract_host(""), "");
+    }
+
+    #[test]
+    fn resolves_google_aliases_and_deduplicates_credentials() {
+        let site = PasswordSite::parse("https://mail.google.com/inbox").unwrap();
+        let mut queries = Vec::new();
+        let credentials = lookup_related(
+            &site,
+            |host| {
+                queries.push(host.to_owned());
+                let entry = match host {
+                    "mail.google.com" | "gmail.com" => Some(("alice", "mail-pw")),
+                    "accounts.google.com" => Some(("alice", "account-pw")),
+                    "workspace.google.com" => Some(("bob", "workspace-pw")),
+                    _ => None,
+                };
+                Ok(entry
+                    .into_iter()
+                    .map(|(user, pass)| (user.into(), pass.into()))
+                    .collect())
+            },
+            || {
+                [
+                    "workspace.google.com",
+                    "mail.google.com",
+                    "evil-google.com",
+                    "google.com.evil-google.com",
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            queries,
+            [
+                "mail.google.com",
+                "google.com",
+                "gmail.com",
+                "accounts.google.com",
+                "www.google.com",
+                "workspace.google.com"
+            ]
+        );
+        assert_eq!(
+            credentials,
+            [
+                ("alice".into(), "mail-pw".into()),
+                ("alice".into(), "account-pw".into()),
+                ("bob".into(), "workspace-pw".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn unrelated_vault_hosts_never_trigger_google_lookups() {
+        let site = PasswordSite::parse("https://evil-google.com").unwrap();
+        let credentials = lookup_related(
+            &site,
+            |host| {
+                assert_eq!(host, "evil-google.com");
+                Ok(Vec::new())
+            },
+            || {
+                ["gmail.com", "mail.google.com", "accounts.google.com"]
+                    .map(str::to_owned)
+                    .to_vec()
+            },
+        )
+        .unwrap();
+        assert!(credentials.is_empty());
+    }
+
+    #[test]
+    fn parses_only_internet_password_server_attributes() {
+        let dump = "keychain: \"/tmp/example.keychain-db\"\nclass: \"inet\"\nattributes:\n    \"acct\"<blob>=\"alice\"\n    \"srvr\"<blob>=\"accounts.example.com\"\nclass: \"genp\"\nattributes:\n    \"srvr\"<blob>=\"ignored.example.com\"\nclass: \"inet\"\nattributes:\n    \"srvr\"<blob>=0x746573742e6f7267  \"test.org\"\n";
+        assert_eq!(keychain_hosts(dump), ["accounts.example.com", "test.org"]);
     }
 
     #[test]

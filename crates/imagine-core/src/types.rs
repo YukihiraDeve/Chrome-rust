@@ -24,6 +24,34 @@ pub enum LayoutMode {
     Vertical,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum BookmarksBarMode {
+    #[default]
+    NewTabOnly,
+    Always,
+    Never,
+}
+
+impl BookmarksBarMode {
+    pub const ALL: [Self; 3] = [Self::NewTabOnly, Self::Always, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NewTabOnly => "Nouvel onglet",
+            Self::Always => "Toujours",
+            Self::Never => "Masquée",
+        }
+    }
+
+    pub fn is_visible(self, on_new_tab: bool) -> bool {
+        match self {
+            Self::NewTabOnly => on_new_tab,
+            Self::Always => true,
+            Self::Never => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeMode {
     System,

@@ -327,9 +327,16 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
     // Le formatage dynamique partage les mêmes lignes et règles de recherche.
     let bookmarks_bar = || {
         Setting::new(
-            "Afficher la barre de favoris",
+            "Barre de favoris",
             format!("Raccourci : {}", bookmarks_bar_shortcut(input.platform)),
-            Switch(s.show_bookmarks_bar, UiAction::ToggleBookmarksBar),
+            Choice(s.bookmarks_bar_mode.label().into(), UiAction::ToggleBookmarksBar),
+        )
+    };
+    let chrome_translucency = || {
+        row(
+            "Transparence de la barre",
+            "Effet verre léger sur la barre de navigation",
+            Switch(s.chrome_translucent, UiAction::ToggleChromeTranslucency),
         )
     };
     let memory = || Button("Ouvrir", OpenInternalPage(InternalPage::Memory));
@@ -406,6 +413,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             Group::Layouts,
             Group::Rows(vec![
                 bookmarks_bar(),
+                chrome_translucency(),
                 row(
                     "Taille de la police",
                     "S'applique aux pages qui ne la fixent pas",
@@ -428,6 +436,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
         ],
         Bookmarks => vec![Group::Rows(vec![
             bookmarks_bar(),
+            chrome_translucency(),
             row(
                 "Gestionnaire de favoris",
                 "Organisez vos favoris et vos dossiers",

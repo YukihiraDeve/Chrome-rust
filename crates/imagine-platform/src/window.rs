@@ -55,6 +55,16 @@ pub fn configure_main_window(window: &Window) {
     let _ = window;
 }
 
+/// Configure le fond translucide natif sur macOS et Windows.
+pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
+    #[cfg(target_os = "macos")]
+    crate::macos::set_window_translucent(window, enabled, dark);
+    #[cfg(target_os = "windows")]
+    crate::windows::set_window_translucent(window, enabled, dark);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (window, enabled, dark);
+}
+
 /// Attache `overlay` au-dessus de `parent` (et de ses vues enfants).
 pub fn attach_overlay_window(parent: &Window, overlay: &Window) {
     #[cfg(target_os = "macos")]

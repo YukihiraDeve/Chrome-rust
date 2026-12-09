@@ -3,10 +3,13 @@
 use std::ffi::{c_char, c_int, c_void, CString};
 
 use imagine_core::{MemoryPressure, ResolvedTheme};
-use objc2::rc::Retained;
+use objc2::{rc::Retained, MainThreadOnly};
 use objc2_app_kit::{
-    NSColor, NSPasteboard, NSPasteboardTypeString, NSView, NSWindow, NSWindowOrderingMode,
-    NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
+    NSAutoresizingMaskOptions, NSColor, NSPasteboard, NSPasteboardTypeString,
+    NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
+    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
 use objc2_foundation::{MainThreadMarker, NSString, NSUserDefaults};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -223,6 +226,64 @@ pub fn configure_main_window(window: &Window) {
     w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     let mask = w.styleMask() | NSWindowStyleMask::FullSizeContentView;
     w.setStyleMask(mask);
+}
+
+pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(w) = ns_window(window) else { return };
+    let Some(content) = w.contentView() else {
+        return;
+    };
+
+    // winit conserve sa vue Metal dans contentView. Le fond est placé juste en dessous,
+    // dans le même parent AppKit, pour que la couche Metal se compose au-dessus de l'effet.
+    // SAFETY: `content` est une vue AppKit vivante, consultée sur le thread principal.
+    let Some(parent) = (unsafe { content.superview() }) else {
+        return;
+    };
+    let id = NSString::from_str("imagine.window.visual-effect");
+    let effect = parent.subviews().iter().find_map(|view| {
+        view.downcast::<NSVisualEffectView>()
+            .ok()
+            .filter(|view| view.identifier().as_deref() == Some(id.as_ref()))
+    });
+
+    w.setOpaque(!enabled);
+    if !enabled {
+        if let Some(effect) = effect {
+            effect.removeFromSuperview();
+        }
+        w.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+        return;
+    }
+
+    w.setBackgroundColor(Some(&NSColor::clearColor()));
+    let effect = effect.unwrap_or_else(|| {
+        let view =
+            NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content.frame());
+        view.setIdentifier(Some(&id));
+        view.setMaterial(NSVisualEffectMaterial::Titlebar);
+        view.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        view.setState(NSVisualEffectState::Active);
+        view.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewWidthSizable
+                | NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        parent.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, Some(&content));
+        view
+    });
+    effect.setFrame(content.frame());
+    // SAFETY: ces noms d'apparence sont des constantes AppKit.
+    let name = unsafe {
+        if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        }
+    };
+    effect.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
 }
 
 /// Fait de la vue racine winit le first responder (retire le clavier à la `WKWebView`).

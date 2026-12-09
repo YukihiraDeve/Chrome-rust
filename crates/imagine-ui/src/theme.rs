@@ -29,6 +29,15 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    pub fn with_chrome_translucency(mut self, enabled: bool, opacity_pct: u8) -> Self {
+        if enabled {
+            let alpha = f32::from(opacity_pct.clamp(60, 100)) / 100.0;
+            self.chrome_bg = self.chrome_bg.with_alpha(alpha);
+            self.toolbar_bg = self.toolbar_bg.with_alpha((alpha + 0.05).min(0.96));
+        }
+        self
+    }
+
     pub fn for_theme(theme: ResolvedTheme) -> Self {
         Self::for_theme_and_accent(theme, AccentColor::Rust)
     }

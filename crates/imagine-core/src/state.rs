@@ -1,11 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::input::{classify_input, classify_input_with_engine, extract_monogram, InputIntent};
 use crate::memory::MemoryPolicy;
 use crate::types::{
-    default_shortcuts, AccentColor, EngineKind, FontSizeSetting, InternalPage, LayoutMode, Lifecycle,
-    SafeBrowsingMode, SearchEngineId, Shortcut, StartupBehavior, TabId, TabMeta, TabProtection,
-    ThemeMode,
+    default_shortcuts, AccentColor, BookmarksBarMode, EngineKind, FontSizeSetting, InternalPage,
+    LayoutMode, Lifecycle, SafeBrowsingMode, SearchEngineId, Shortcut, StartupBehavior, TabId,
+    TabMeta, TabProtection, ThemeMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +27,15 @@ pub struct AppSettings {
     pub show_downloads_button: bool,
     #[serde(default = "default_true")]
     pub show_bookmarks_bar: bool,
+    #[serde(default)]
+    pub bookmarks_bar_mode: BookmarksBarMode,
+    #[serde(default = "default_true")]
+    pub chrome_translucent: bool,
+    #[serde(
+        default = "default_chrome_opacity",
+        deserialize_with = "deserialize_chrome_opacity"
+    )]
+    pub chrome_opacity: u8,
     #[serde(default = "default_true")]
     pub show_newtab_shortcuts: bool,
     #[serde(default)]
@@ -61,6 +70,15 @@ fn default_zoom() -> u16 {
     100
 }
 
+fn default_chrome_opacity() -> u8 {
+    84
+}
+
+fn deserialize_chrome_opacity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let opacity = i64::deserialize(deserializer)?;
+    Ok(opacity.clamp(60, 100) as u8)
+}
+
 fn default_language() -> String {
     "Français (France)".into()
 }
@@ -79,6 +97,9 @@ impl Default for AppSettings {
             show_home_button: false,
             show_downloads_button: false,
             show_bookmarks_bar: true,
+            bookmarks_bar_mode: BookmarksBarMode::default(),
+            chrome_translucent: true,
+            chrome_opacity: default_chrome_opacity(),
             show_newtab_shortcuts: true,
             newtab_tinted_bg: false,
             search_engine: SearchEngineId::default(),
@@ -104,6 +125,9 @@ impl AppSettings {
         self.show_home_button = defaults.show_home_button;
         self.show_downloads_button = defaults.show_downloads_button;
         self.show_bookmarks_bar = defaults.show_bookmarks_bar;
+        self.bookmarks_bar_mode = defaults.bookmarks_bar_mode;
+        self.chrome_translucent = defaults.chrome_translucent;
+        self.chrome_opacity = defaults.chrome_opacity;
         self.show_newtab_shortcuts = defaults.show_newtab_shortcuts;
         self.newtab_tinted_bg = defaults.newtab_tinted_bg;
     }
@@ -582,6 +606,22 @@ mod tests {
         assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
         assert_eq!(s.settings.search_engine_name, "Google");
+        assert_eq!(s.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
+        assert!(s.settings.chrome_translucent);
+        assert_eq!(s.settings.chrome_opacity, 84);
+    }
+
+    #[test]
+    fn bookmarks_bar_modes_follow_the_active_page() {
+        let [new_tab, always, never] = BookmarksBarMode::ALL;
+        assert_eq!(BookmarksBarMode::default(), new_tab);
+        assert_eq!(new_tab.label(), "Nouvel onglet");
+        assert_eq!(always.label(), "Toujours");
+        assert_eq!(never.label(), "Masquée");
+        assert!(new_tab.is_visible(true));
+        assert!(!new_tab.is_visible(false));
+        assert!(always.is_visible(true) && always.is_visible(false));
+        assert!(!never.is_visible(true) && !never.is_visible(false));
     }
 
     #[test]
@@ -602,6 +642,9 @@ mod tests {
             show_home_button: true,
             show_downloads_button: true,
             show_bookmarks_bar: false,
+            bookmarks_bar_mode: BookmarksBarMode::Never,
+            chrome_translucent: false,
+            chrome_opacity: 60,
             show_newtab_shortcuts: false,
             newtab_tinted_bg: true,
             ..expected.clone()

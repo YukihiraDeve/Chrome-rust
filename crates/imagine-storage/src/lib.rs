@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use imagine_core::password_site::PasswordSite;
 use imagine_core::{
     default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder, EngineKind,
     ImportedCookie, PasswordMeta, Shortcut, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
@@ -429,7 +430,17 @@ fn row_to_pwmeta(r: &rusqlite::Row<'_>) -> rusqlite::Result<PasswordMeta> {
 }
 
 fn normalize_origin(s: &str) -> String {
-    extract_origin(s).unwrap_or_else(|| s.trim().to_lowercase())
+    let s = s.trim();
+    // Dans une URL HTTP(S), un antislash peut terminer l'autorité avant un « @ ».
+    if s.contains('\\') || s.contains(char::is_control) {
+        return s.to_lowercase();
+    }
+    extract_origin(s).unwrap_or_else(|| s.to_lowercase())
+}
+
+/// Hôte normalisé, domaine enregistrable et domaines racines de la même famille.
+pub fn related_password_hosts(origin_or_url: &str) -> Vec<String> {
+    PasswordSite::parse(origin_or_url).map_or_else(Vec::new, |site| site.related_hosts())
 }
 
 impl Storage {
@@ -910,13 +921,25 @@ impl Storage {
         &self,
         origin_or_url: &str,
     ) -> StorageResult<Vec<PasswordMeta>> {
+        let site = PasswordSite::parse(origin_or_url);
         let origin = normalize_origin(origin_or_url);
         let mut stmt = self.conn.prepare(
             "SELECT id, origin, username, updated_at_ms FROM passwords
-             WHERE origin = ?1 ORDER BY updated_at_ms DESC, id DESC",
+             ORDER BY (origin = ?1) DESC, updated_at_ms DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![origin], row_to_pwmeta)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut matches = Vec::new();
+        for row in rows {
+            let row = row?;
+            if row.origin == origin
+                || site.as_ref().is_some_and(|site| {
+                    PasswordSite::parse(&row.origin).is_some_and(|saved| site.matches(&saved))
+                })
+            {
+                matches.push(row);
+            }
+        }
+        Ok(matches)
     }
 
     /// Déchiffre à la demande le mot de passe d'une entrée.
@@ -1293,6 +1316,7 @@ mod tests {
                 "theme": "Dark",
                 "google_suggestions_enabled": false,
                 "adblock_enabled": false,
+                "show_bookmarks_bar": false,
                 "search_engine_name": "Google"
             }"#,
         )
@@ -1304,6 +1328,7 @@ mod tests {
                 theme: imagine_core::ThemeMode::Dark,
                 google_suggestions_enabled: false,
                 adblock_enabled: false,
+                show_bookmarks_bar: false,
                 ..AppSettings::default()
             }
         );
@@ -1314,6 +1339,26 @@ mod tests {
         .unwrap();
         assert_eq!(bookmark.folder_id, BOOKMARKS_BAR_FOLDER_ID);
         assert_eq!(bookmark.position, 0);
+    }
+
+    #[test]
+    fn appearance_settings_roundtrip_and_clamp_chrome_opacity() {
+        let settings = AppSettings {
+            bookmarks_bar_mode: imagine_core::BookmarksBarMode::Always,
+            chrome_translucent: false,
+            chrome_opacity: 75,
+            ..AppSettings::default()
+        };
+        let mut json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
+            settings
+        );
+        for (input, expected) in [(0, 60), (60, 60), (100, 100), (255, 100), (-10, 60)] {
+            json["chrome_opacity"] = serde_json::json!(input);
+            let loaded: AppSettings = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(loaded.chrome_opacity, expected);
+        }
     }
 
     #[test]
@@ -1731,6 +1776,97 @@ mod tests {
         assert!(s.delete_password(m.id).unwrap());
         assert!(!s.delete_password(m.id).unwrap());
         assert!(s.list_passwords().unwrap().is_empty());
+    }
+
+    #[test]
+    fn related_password_hosts_normalize_and_group_provider_domains() {
+        assert_eq!(
+            related_password_hosts("HTTPS://MAIL.Google.COM.:8443/inbox"),
+            ["mail.google.com", "google.com", "gmail.com"]
+        );
+        assert_eq!(
+            related_password_hosts("https://login.microsoftonline.com/"),
+            [
+                "login.microsoftonline.com",
+                "microsoftonline.com",
+                "live.com",
+                "outlook.com"
+            ]
+        );
+        assert_eq!(
+            related_password_hosts("id.apple.com"),
+            ["id.apple.com", "apple.com", "icloud.com"]
+        );
+        assert_eq!(
+            related_password_hosts("evil-google.com"),
+            ["evil-google.com"]
+        );
+        assert_eq!(related_password_hosts("http://[::1]:8000"), ["::1"]);
+        assert_eq!(
+            related_password_hosts("http://localhost:8000"),
+            ["localhost"]
+        );
+        assert!(related_password_hosts("https://*.google.com").is_empty());
+    }
+
+    #[test]
+    fn passwords_match_google_aliases_with_exact_origin_first() {
+        let storage = Storage::open_in_memory().unwrap();
+        let accounts = storage
+            .save_password("https://accounts.google.com", "a", "pw", 20)
+            .unwrap();
+        let gmail = storage
+            .save_password("https://gmail.com", "g", "pw", 30)
+            .unwrap();
+        let mail = storage
+            .save_password("https://mail.google.com", "m", "pw", 10)
+            .unwrap();
+        storage
+            .save_password(
+                "https://accounts.google.com\\@evil-google.com",
+                "a",
+                "pw",
+                40,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .find_passwords_for_origin("https://mail.google.com/inbox")
+                .unwrap(),
+            [mail, gmail, accounts]
+        );
+        for unrelated in [
+            "https://evil-google.com",
+            "https://google.com.evil-google.com",
+            "https://accounts.google.com@evil-google.com",
+            "https://evil-google.com\\@accounts.google.com",
+        ] {
+            assert!(storage
+                .find_passwords_for_origin(unrelated)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn passwords_match_siblings_within_the_same_registrable_domain() {
+        let storage = Storage::open_in_memory().unwrap();
+        for domain in ["example.co.uk", "example.github.io"] {
+            let stored = storage
+                .save_password(&format!("https://accounts.{domain}"), "a", "pw", 20)
+                .unwrap();
+            let suffix = domain.split_once('.').unwrap().1;
+            assert_eq!(
+                storage
+                    .find_passwords_for_origin(&format!("https://mail.{domain}:8443"))
+                    .unwrap(),
+                [stored]
+            );
+            assert!(storage
+                .find_passwords_for_origin(&format!("https://other.{suffix}"))
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]

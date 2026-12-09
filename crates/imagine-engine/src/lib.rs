@@ -121,6 +121,12 @@ pub trait TabRenderer {
     fn print_page(&mut self) -> EngineResult<()> {
         Ok(())
     }
+    fn open_devtools(&mut self) -> EngineResult<()> {
+        Err(EngineError::Unsupported("open_devtools"))
+    }
+    fn toggle_devtools(&mut self) -> EngineResult<bool> {
+        Err(EngineError::Unsupported("toggle_devtools"))
+    }
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()>;
     fn set_visible(&mut self, visible: bool) -> EngineResult<()>;
     fn exit_fullscreen(&mut self) -> EngineResult<()> {
@@ -192,6 +198,8 @@ mod tests {
         assert!(d.find_in_page("x", true).is_err());
         assert!(d.clear_find_in_page().is_ok());
         assert!(d.autofill_credentials("u", "p").is_err());
+        assert!(matches!(d.open_devtools(), Err(EngineError::Unsupported("open_devtools"))));
+        assert!(matches!(d.toggle_devtools(), Err(EngineError::Unsupported("toggle_devtools"))));
     }
 
     #[test]

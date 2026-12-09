@@ -19,12 +19,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{Window, WindowId};
 
 use super::drag::{
-    bookmark_drag_offsets, bookmark_storage_index, contains, drop_index, hit_window,
-    vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind, ScreenPoint, WindowBounds,
+    bookmark_drag_offsets, bookmark_storage_index, contains, desktop_scale, drop_index, hit_window,
+    step_live_detached_window, vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind,
+    LiveDetachedWindow, ScreenPoint, WindowBounds,
 };
 use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
-    TICK_IDLE,
+    TICK_ANIM, TICK_IDLE,
 };
 use crate::tabs::{event_tab_id, open_tab, restore_browser_with_id_base, session_from_browser, TabManager};
 use crate::Args;
@@ -40,7 +41,7 @@ pub struct App {
 enum TabDrop {
     Reorder(usize),
     Transfer { window_key: u32, index: usize },
-    Detach(Position),
+    Detach,
     External,
 }
 
@@ -92,7 +93,7 @@ impl App {
             tab_id_base(1),
             now_ms(),
         );
-        let window = create_window(el, None)?;
+        let window = create_window(el, None, true)?;
         let (gpu, surface) =
             GpuContext::new_with_window(Arc::clone(&window)).map_err(|e| format!("GPU : {e}"))?;
 
@@ -140,7 +141,7 @@ impl App {
 
         let mut focus_key = 1;
         for (index, session) in sessions.into_iter().enumerate() {
-            match self.make_window(el, None, Some(session.clone()), false) {
+            match self.make_window(el, None, Some(session.clone()), false, true) {
                 Ok(win) => {
                     if index + 1 == focused {
                         focus_key = win.key;
@@ -186,6 +187,7 @@ impl App {
         position: Option<Position>,
         session: Option<SavedSession>,
         empty: bool,
+        active: bool,
     ) -> Result<WinState, String> {
         let position = position.or_else(|| {
             let parent = &self.windows.last()?.window;
@@ -199,10 +201,10 @@ impl App {
         let shared = self.shared.as_mut().expect("application initialisée");
         let key = shared.next_window_key;
         shared.next_window_key = key.checked_add(1).ok_or("trop de fenêtres")?;
-        let window = create_window(el, position)?;
+        let window = create_window(el, position, active)?;
         let surface = shared
             .gpu
-            .create_surface(Arc::clone(&window), false)
+            .create_surface(Arc::clone(&window), true)
             .map_err(|e| format!("GPU : {e}"))?;
         let browser = if empty {
             let mut browser = BrowserState::new_empty_with_id_base(tab_id_base(key));
@@ -273,7 +275,7 @@ impl App {
             return;
         };
         match command {
-            WindowCommand::Open { urls, private } => match self.make_window(el, None, None, !urls.is_empty()) {
+            WindowCommand::Open { urls, private } => match self.make_window(el, None, None, !urls.is_empty(), true) {
                 Ok(mut win) => {
                     win.is_private = private;
                     if private {
@@ -313,9 +315,11 @@ impl App {
                 cx.close_tab(tab, now_ms());
                 cx.reset_active_tab_ui();
             }
-            WindowCommand::Detach(tab) => self.detach_tab(el, source, tab, None),
+            WindowCommand::Detach(tab) => {
+                self.detach_tab(el, source, tab, None, true);
+            }
             WindowCommand::MoveTab { tab, target } => {
-                self.move_tab_to_window(source, target, tab, None);
+                self.move_tab_to_window(source, target, tab, None, true);
             }
             WindowCommand::HibernateBackground { notify } => {
                 let shared = self.shared.as_mut().expect("application initialisée");
@@ -352,9 +356,8 @@ impl App {
             shared.tabs.drop_tab(tab.id);
             shared.owner.remove(&tab.id);
         }
-        shared.pointer_drag = None;
         self.windows.remove(index);
-        self.set_drag_visuals(None, None);
+        self.clear_cancelled_drag();
     }
 
     fn detach_tab(
@@ -363,28 +366,64 @@ impl App {
         source: u32,
         tab: TabId,
         position: Option<Position>,
-    ) {
-        let Some(index) = self.window_index(source) else {
-            return;
-        };
-        if self.windows[index].browser.tab(tab).is_none() {
-            return;
-        }
+        active: bool,
+    ) -> Option<u32> {
+        let index = self.window_index(source)?;
+        self.windows[index].browser.tab(tab)?;
         let private = self.windows[index].is_private;
-        match self.make_window(el, position, None, true) {
-            Ok(mut win) => {
-                win.is_private = private;
-                if private {
-                    win.window.set_title("Imagine — Navigation privée");
-                }
-                let target = win.key;
-                self.windows.push(win);
-                if !self.move_tab_to_window(source, target, tab, None) {
-                    self.remove_window(self.windows.len() - 1);
-                }
+        let mut win = match self.make_window(el, position, None, true, active) {
+            Ok(win) => win,
+            Err(e) => {
+                self.window_error(index, "Création de la fenêtre impossible", &e);
+                return None;
             }
-            Err(e) => self.window_error(index, "Création de la fenêtre impossible", &e),
+        };
+        win.is_private = private;
+        if private {
+            win.window.set_title("Imagine — Navigation privée");
         }
+        let target = win.key;
+        let insert_at = if active { self.windows.len() } else { index };
+        self.windows.insert(insert_at, win);
+        if self.move_tab_to_window(source, target, tab, None, active) {
+            Some(target)
+        } else {
+            self.remove_window(insert_at);
+            None
+        }
+    }
+
+    fn detach_tab_live_window(
+        &mut self,
+        el: &ActiveEventLoop,
+        source_key: u32,
+        tab: TabId,
+        screen_cursor: ScreenPoint,
+    ) -> Option<LiveDetachedWindow> {
+        let source = &self.windows[self.window_index(source_key)?];
+        let original_index = source.browser.tabs.iter().position(|meta| meta.id == tab)?;
+        let first = source.last_frame.as_ref()?.tab_rects.first()?.1;
+        let bounds = WindowBounds::of(&source.window)?;
+        let grab_offset = bounds.grab_offset(
+            source.window.outer_position().ok()?,
+            (first.x + first.width.min(100.0) / 2.0, first.y + first.height / 2.0),
+        );
+        let target_pos = screen_cursor.minus(grab_offset);
+        let window_key = self.detach_tab(
+            el, source_key, tab, Some(target_pos.window_position()), false,
+        )?;
+        let win = &self.windows[self.window_index(window_key)?];
+        win.window
+            .set_outer_position(Position::Physical(target_pos.physical_position(&win.window)));
+        Some(LiveDetachedWindow {
+            window_key,
+            original_index,
+            cursor: screen_cursor,
+            current_pos: target_pos,
+            target_pos,
+            grab_offset,
+            last_tick: Instant::now(),
+        })
     }
 
     fn move_tab_to_window(
@@ -393,6 +432,7 @@ impl App {
         target: u32,
         tab: TabId,
         drop_index: Option<usize>,
+        activate_window: bool,
     ) -> bool {
         let (Some(from), Some(to)) = (self.window_index(source), self.window_index(target)) else {
             return false;
@@ -430,9 +470,13 @@ impl App {
             source_cx.win.window.request_redraw();
         }
         if let Some(index) = self.window_index(target) {
-            self.show_window(index);
+            if activate_window {
+                self.show_window(index);
+                self.save_session(false);
+            } else {
+                self.windows[index].window.request_redraw();
+            }
         }
-        self.save_session(false);
         true
     }
 
@@ -502,6 +546,7 @@ impl App {
             if update_preferences {
                 shared.tabs.apply_settings(&mut win.browser, &shared.settings);
                 win.browser.shortcuts.clone_from(&shared.shortcuts);
+                win.apply_chrome_translucency();
             }
             if bookmarks_changed {
                 WindowContext::new(win, shared).refresh_bookmark_data();
@@ -700,6 +745,29 @@ impl App {
         } else {
             TICK_IDLE
         };
+        if let Some(live) = shared.pointer_drag.as_mut().and_then(|drag| drag.live_detached.as_mut()) {
+            if let Some(win) = self.windows.iter().find(|win| win.key == live.window_key) {
+                let now = Instant::now();
+                let elapsed = now - live.last_tick;
+                if elapsed >= TICK_ANIM {
+                    let next = step_live_detached_window(
+                        live.current_pos,
+                        live.target_pos,
+                        elapsed.as_secs_f64(),
+                        desktop_scale(&win.window),
+                    );
+                    if next != live.current_pos {
+                        let position = next.physical_position(&win.window);
+                        if position != live.current_pos.physical_position(&win.window) {
+                            win.window.set_outer_position(Position::Physical(position));
+                        }
+                        live.current_pos = next;
+                    }
+                    live.last_tick = now;
+                }
+                delay = delay.min(TICK_ANIM.saturating_sub(live.last_tick.elapsed()));
+            }
+        }
         for win in &mut self.windows {
             delay = delay.min(WindowContext::new(win, shared).tick());
         }
@@ -723,29 +791,42 @@ impl App {
         {
             return Some(TabDrop::External);
         }
+        if let Some((window_key, index)) = self.tab_bar_target(source, screen, false) {
+            return Some(TabDrop::Transfer { window_key, index });
+        }
+        if source.browser.tabs.len() >= 2 && vertically_outside(frame.tab_bar_rect, point.1) {
+            return Some(TabDrop::Detach);
+        }
+        None
+    }
+
+    fn tab_bar_target(&self, source: &WinState, screen: ScreenPoint, detached: bool) -> Option<(u32, usize)> {
         let bounds = self.windows.iter().rev().filter_map(|win| {
-            if win.window.is_minimized() == Some(true) || win.window.is_visible() == Some(false) {
+            if (detached && win.key == source.key)
+                || win.window.is_minimized() == Some(true)
+                || win.window.is_visible() == Some(false)
+            {
                 return None;
             }
             Some((win.key, WindowBounds::of(&win.window)?))
         });
-        if let Some((key, point)) = hit_window(bounds, screen) {
-            if key != source.key {
-                let target = &self.windows[self.window_index(key)?];
-                let frame = target.last_frame.as_ref()?;
-                if !target.ui.content_fullscreen && source.is_private == target.is_private {
-                    return Some(TabDrop::Transfer {
-                        window_key: key,
-                        index: target.drop_index(frame, point, None),
-                    });
-                }
-                return None;
-            }
+        let (key, point) = hit_window(bounds, screen)?;
+        let target = &self.windows[self.window_index(key)?];
+        let frame = target.last_frame.as_ref()?;
+        if target.key == source.key || target.ui.content_fullscreen || source.is_private != target.is_private
+            || !contains(frame.tab_bar_rect, point)
+        {
+            return None;
         }
-        if source.browser.tabs.len() >= 2 && vertically_outside(frame.tab_bar_rect, point.1) {
-            return Some(TabDrop::Detach(screen.window_position()));
-        }
-        None
+        Some((key, target.drop_index(frame, point, None)))
+    }
+
+    fn tab_bar_edge(&self, key: u32) -> Option<(ScreenPoint, bool)> {
+        let win = &self.windows[self.window_index(key)?];
+        let bar = win.last_frame.as_ref()?.tab_bar_rect;
+        let edge = winit::dpi::LogicalPosition::new(bar.x + bar.width + 4.0, bar.y + bar.height + 4.0)
+            .to_physical(win.window.scale_factor());
+        Some((WindowBounds::of(&win.window)?.screen(edge), bar.y > 0.0))
     }
 
     fn bookmark_drop(win: &WinState, shared: &Shared, preview: &BookmarkDragPreview) -> Option<BookmarkDrop> {
@@ -836,7 +917,7 @@ impl App {
         cx.win.window.request_redraw();
     }
 
-    fn update_drag(&mut self, screen: ScreenPoint) {
+    fn update_drag(&mut self, el: &ActiveEventLoop, screen: ScreenPoint) {
         let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
         };
@@ -862,25 +943,46 @@ impl App {
                 }
                 DragKind::Tab(tab) => {
                     dragging_tab = Some((source.key, *tab));
-                    match self.tab_drop(source, *tab, screen) {
-                        Some(TabDrop::External) => {
-                            if let Some(meta) = source.browser.tab(*tab) {
-                                native_started = imagine_platform::start_url_drag(
-                                    &source.window,
-                                    &meta.url,
-                                    &meta.title,
-                                );
+                    if let Some(live) = drag.live_detached.as_mut() {
+                        live.follow(screen);
+                        dragging_tab = None;
+                        drop_at = self.window_index(live.window_key)
+                            .and_then(|index| self.tab_bar_target(&self.windows[index], screen, true));
+                        if let Some((edge, vertical)) = drop_at.and_then(|(key, _)| self.tab_bar_edge(key)) {
+                            // Dégage le repère de dépôt pendant que la fenêtre suit la souris.
+                            live.target_pos = if vertical {
+                                live.target_pos.right_of(edge)
+                            } else {
+                                live.target_pos.below(edge)
+                            };
+                        }
+                    } else {
+                        match self.tab_drop(source, *tab, screen) {
+                            Some(TabDrop::External) => {
+                                if let Some(meta) = source.browser.tab(*tab) {
+                                    native_started = imagine_platform::start_url_drag(
+                                        &source.window,
+                                        &meta.url,
+                                        &meta.title,
+                                    );
+                                }
                             }
+                            Some(TabDrop::Reorder(to)) => {
+                                drop_at = Some((source.key, to));
+                                self.windows[index].dirty |=
+                                    self.windows[index].browser.move_tab(*tab, to);
+                            }
+                            Some(TabDrop::Transfer { window_key, index }) => {
+                                drop_at = Some((window_key, index));
+                            }
+                            Some(TabDrop::Detach) => {
+                                drag.live_detached = self.detach_tab_live_window(el, drag.window_key, *tab, screen);
+                                if drag.live_detached.is_some() {
+                                    dragging_tab = None;
+                                }
+                            }
+                            None => {}
                         }
-                        Some(TabDrop::Reorder(to)) => {
-                            drop_at = Some((source.key, to));
-                            self.windows[index].dirty |=
-                                self.windows[index].browser.move_tab(*tab, to);
-                        }
-                        Some(TabDrop::Transfer { window_key, index }) => {
-                            drop_at = Some((window_key, index))
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -895,11 +997,19 @@ impl App {
         }
     }
 
-    fn finish_drag(&mut self, el: &ActiveEventLoop, screen: Option<ScreenPoint>) {
+    fn finish_drag(&mut self, screen: Option<ScreenPoint>) {
         let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
         };
         self.set_drag_visuals(None, None);
+        if let (DragKind::Tab(tab), Some(mut live)) = (&drag.kind, drag.live_detached.take()) {
+            let screen = screen.unwrap_or(live.cursor);
+            live.follow(screen);
+            let target = self.window_index(live.window_key)
+                .and_then(|index| self.tab_bar_target(&self.windows[index], screen, true));
+            self.finish_live_drag(live, *tab, target);
+            return;
+        }
         let Some(index) = self.window_index(drag.window_key) else {
             return;
         };
@@ -920,10 +1030,7 @@ impl App {
                 let destination = screen.and_then(|screen| self.tab_drop(source, tab, screen));
                 match destination {
                     Some(TabDrop::Transfer { window_key, index }) => {
-                        self.move_tab_to_window(drag.window_key, window_key, tab, Some(index));
-                    }
-                    Some(TabDrop::Detach(position)) => {
-                        self.detach_tab(el, drag.window_key, tab, Some(position))
+                        self.move_tab_to_window(drag.window_key, window_key, tab, Some(index), true);
                     }
                     Some(TabDrop::Reorder(to)) => {
                         let source = &mut self.windows[index];
@@ -936,6 +1043,20 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn finish_live_drag(&mut self, live: LiveDetachedWindow, tab: TabId, target: Option<(u32, usize)>) {
+        if let Some((window_key, index)) = target {
+            if self.move_tab_to_window(live.window_key, window_key, tab, Some(index), true) {
+                return;
+            }
+        }
+        if let Some(index) = self.window_index(live.window_key) {
+            let win = &self.windows[index];
+            win.window.set_outer_position(Position::Physical(live.target_pos.physical_position(&win.window)));
+            self.show_window(index);
+            self.save_session(false);
         }
     }
 
@@ -960,20 +1081,35 @@ impl App {
         let Some(shared) = self.shared.as_mut() else {
             return;
         };
-        if shared.pointer_drag.as_ref().is_some_and(|drag| {
-            self.windows.iter().find(|win| win.key == drag.window_key).is_none_or(|win| {
-                win.ui.content_fullscreen || match &drag.kind {
-                    DragKind::Tab(tab) => win.browser.active_tab != Some(*tab),
-                    DragKind::Bookmark { tab, preview } => win.browser.active_tab != *tab
-                        || win.wants_overlay()
-                        || !shared.bookmarks.iter().any(|b| b.id == preview.bookmark_id),
-                    _ => false,
-                }
-            })
-        }) {
-            shared.pointer_drag = None;
+        let invalid = shared.pointer_drag.as_ref().is_some_and(|drag| {
+            if drag.cancelled {
+                return true;
+            }
+            let Some(source) = self.windows.iter().find(|win| win.key == drag.window_key) else {
+                return true;
+            };
+            if source.ui.content_fullscreen {
+                return true;
+            }
+            match (&drag.kind, &drag.live_detached) {
+                (DragKind::Tab(tab), Some(live)) => self.windows.iter().find(|win| win.key == live.window_key)
+                    .is_none_or(|win| win.browser.active_tab != Some(*tab) || win.ui.content_fullscreen),
+                (DragKind::Tab(tab), None) => source.browser.active_tab != Some(*tab),
+                (DragKind::Bookmark { tab, preview }, _) => source.browser.active_tab != *tab
+                    || source.wants_overlay()
+                    || !shared.bookmarks.iter().any(|b| b.id == preview.bookmark_id),
+                _ => false,
+            }
+        });
+        if invalid {
+            let drag = shared.pointer_drag.take().expect("glissement actif");
+            if let (DragKind::Tab(tab), Some(mut live)) = (drag.kind, drag.live_detached) {
+                live.follow(live.cursor);
+                let target = self.window_index(drag.window_key).map(|_| (drag.window_key, live.original_index));
+                self.finish_live_drag(live, tab, target);
+            }
         }
-        if shared.pointer_drag.is_none() {
+        if self.shared.as_ref().is_some_and(|s| s.pointer_drag.is_none()) {
             self.set_drag_visuals(None, None);
             for win in &mut self.windows {
                 win.cancel_bookmark_drag();
@@ -1034,7 +1170,7 @@ impl ApplicationHandler for App {
             self.route_engine_events(el);
             self.exit_if_requested(el);
         }
-        let Some(index) = self.windows.iter().position(|win| {
+        let Some(mut index) = self.windows.iter().position(|win| {
             win.window.id() == id || win.overlay.as_ref().is_some_and(|o| o.window.id() == id)
         }) else {
             return;
@@ -1081,17 +1217,15 @@ impl ApplicationHandler for App {
             }
         );
         let focused = matches!(event, WindowEvent::Focused(true));
-        if left_pressed
-            && self
-                .shared
-                .as_ref()
-                .is_some_and(|s| s.pointer_drag.is_some())
-        {
-            self.shared
-                .as_mut()
-                .expect("application initialisée")
-                .pointer_drag = None;
-            self.clear_cancelled_drag();
+        if left_pressed {
+            if let Some(drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.as_mut()) {
+                drag.cancelled = true;
+                self.clear_cancelled_drag();
+                let Some(next) = self.window_index(key) else {
+                    return;
+                };
+                index = next;
+            }
         }
         let Some(shared) = self.shared.as_mut() else {
             return;
@@ -1108,7 +1242,9 @@ impl ApplicationHandler for App {
             let scale = window.scale_factor();
             PhysicalPosition::new(f64::from(x) * scale, f64::from(y) * scale)
         };
-        let screen = if shared.pointer_drag.is_some() {
+        let screen = if shared.pointer_drag.as_ref().is_some_and(|drag| {
+            drag.live_detached.is_none() || (main && drag.window_key == key)
+        }) {
             cursor_moved
                 .or_else(|| (main && left_released).then(|| local(win.cursor, &win.window)))
                 .and_then(|p| WindowBounds::of(&win.window).map(|bounds| bounds.screen(p)))
@@ -1132,13 +1268,13 @@ impl ApplicationHandler for App {
         }
         self.clear_cancelled_drag();
         if left_released {
-            self.finish_drag(el, screen);
+            self.finish_drag(screen);
         } else if let Some(screen) = screen.filter(|_| {
             self.shared
                 .as_ref()
                 .is_some_and(|s| s.pointer_drag.is_some())
         }) {
-            self.update_drag(screen);
+            self.update_drag(el, screen);
         }
         self.sync_windows();
         self.poll_omnibox();
@@ -1182,13 +1318,20 @@ fn is_http_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
-fn create_window(el: &ActiveEventLoop, position: Option<Position>) -> Result<Arc<Window>, String> {
+fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool) -> Result<Arc<Window>, String> {
     let attrs = Window::default_attributes()
         .with_title("Imagine")
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(240.0, 180.0))
         .with_decorations(cfg!(target_os = "macos"))
+        .with_transparent(true)
         .with_visible(false);
+    // AppKit la mettrait au premier plan avec le focus si on appelait set_visible ensuite.
+    let attrs = if active {
+        attrs
+    } else {
+        attrs.with_active(false).with_visible(true)
+    };
     #[cfg(target_os = "windows")]
     let attrs = {
         use winit::platform::windows::WindowAttributesExtWindows;
@@ -1209,7 +1352,7 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>) -> Result<Arc
 
 impl WinState {
     fn new(key: u32, window: Arc<Window>, surface: GpuSurface, browser: BrowserState) -> Self {
-        Self {
+        let win = Self {
             key,
             is_private: false,
             overlay: None,
@@ -1239,7 +1382,9 @@ impl WinState {
             toast_until: None,
             bookmark_anim_targets: HashMap::new(),
             bookmark_anim_tick: None,
-        }
+        };
+        win.apply_chrome_translucency();
+        win
     }
 
     fn display_title(&self) -> String {

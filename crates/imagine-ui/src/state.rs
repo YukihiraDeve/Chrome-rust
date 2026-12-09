@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use imagine_core::{AccentColor, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode};
+use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -150,6 +150,7 @@ pub enum UiAction {
     SavePendingPassword,
     DismissPendingPassword,
     AutofillPassword(i64),
+    TogglePasswordPicker,
     ToggleRevealPassword(i64),
     CopyPassword(i64),
     DeletePassword(i64),
@@ -208,6 +209,9 @@ pub enum UiAction {
     ToggleHomeButton,
     ToggleDownloadsButton,
     ToggleBookmarksBar,
+    SetBookmarksBarMode(BookmarksBarMode),
+    ToggleChromeTranslucency,
+    SetChromeOpacity(u8),
     ToggleNewTabShortcuts,
     ToggleNewTabTintedBg,
     ResetAppearanceDefaults,
@@ -305,6 +309,8 @@ pub struct UiState {
     /// Tout le texte de l'Omnibox est sélectionné (la prochaine frappe le remplace).
     pub omnibox_all_selected: bool,
     pub menu_open: bool,
+    pub password_picker_open: bool,
+    pub password_picker_scroll_y: f32,
     pub active_submenu: Option<MainSubmenu>,
     pub open_bookmark_folder: Option<(i64, f32)>,
     pub open_bookmark_subfolder: Option<i64>,
@@ -389,6 +395,8 @@ fn clean(s: &str) -> String {
 impl UiState {
     pub fn close_all_menus(&mut self) {
         self.menu_open = false;
+        self.password_picker_open = false;
+        self.password_picker_scroll_y = 0.0;
         self.active_submenu = None;
         self.close_bookmark_dropdown();
         self.bookmark_popover = None;

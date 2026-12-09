@@ -37,10 +37,6 @@ impl WindowContext<'_> {
         };
         let webview = view.native_view();
         let result = match action {
-            UiAction::OpenDevTools => {
-                webview.open_devtools();
-                return;
-            }
             UiAction::SavePage | UiAction::ViewPageSource => {
                 let save = action == UiAction::SavePage;
                 let tx = self.shared.page_tools_tx.clone();

@@ -128,18 +128,45 @@ pub fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
 pub fn build_autofill_script(username: &str, password: &str) -> String {
     let u = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
     let p = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        "(function(){{var U={u},P={p};\
-var S=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;\
-var vis=function(e){{return e.getClientRects().length>0}};\
-var set=function(e,v){{e.focus();S.call(e,v);e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}))}};\
-var pw=Array.prototype.filter.call(document.querySelectorAll('input[type=password]'),vis)[0];\
-if(!pw)return;\
-var f=pw.form||document,us=Array.prototype.filter.call(f.querySelectorAll('input'),function(e){{var t=(e.type||'text').toLowerCase();return vis(e)&&(t==='text'||t==='email'||t==='tel')}}),un=null;\
-for(var i=0;i<us.length;i++){{if(us[i].compareDocumentPosition(pw)&4)un=us[i]}}\
-if(un&&U)set(un,U);set(pw,P)}})();"
-    )
+    format!("(function(){{var U={u},P={p};{AUTOFILL_SCRIPT}}})();")
 }
+
+const AUTOFILL_SCRIPT: &str = r#"
+const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
+const fillable = field => !field.matches(':disabled') && !field.readOnly &&
+    field.getClientRects().length > 0 && getComputedStyle(field).visibility === 'visible';
+const fill = (field, value) => {
+    field.focus();
+    setter.call(field, value);
+    field.dispatchEvent(new Event('input', {bubbles:true}));
+    field.dispatchEvent(new Event('change', {bubbles:true}));
+};
+const pw = Array.from(document.querySelectorAll('input[type=password]')).find(fillable);
+const selectors = [
+    'input[autocomplete~="username" i]',
+    'input[type=email]',
+    'input[name=identifier]',
+    'input[name*=email i]',
+    'input[name*=user i]',
+    'input[type=text],input[type=tel],input:not([type])',
+];
+const findUsername = fields => {
+    for (const selector of selectors) {
+        const matches = fields.filter(field => field.matches(selector));
+        const before = pw && matches.find(field =>
+            field.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING);
+        if (before || matches.length) return before || matches[0];
+    }
+};
+if (U) {
+    const fields = Array.from(document.querySelectorAll('input')).filter(field =>
+        ['text', 'email', 'tel'].includes(field.type) && fillable(field));
+    const un = (pw?.form && findUsername(fields.filter(field => field.form === pw.form))) ||
+        findUsername(fields);
+    if (un) fill(un, U);
+}
+if (pw && P) fill(pw, P);
+"#;
 
 /// Script d'insertion de texte dans l'élément actif (texte échappé en JSON).
 pub fn build_paste_script(text: &str) -> String {
@@ -737,6 +764,21 @@ impl TabRenderer for WebViewTabRenderer {
         self.eval("window.print();")
     }
 
+    fn open_devtools(&mut self) -> EngineResult<()> {
+        self.webview.open_devtools();
+        Ok(())
+    }
+
+    fn toggle_devtools(&mut self) -> EngineResult<bool> {
+        if self.webview.is_devtools_open() {
+            self.webview.close_devtools();
+            Ok(false)
+        } else {
+            self.open_devtools()?;
+            Ok(true)
+        }
+    }
+
     fn stop(&mut self) -> EngineResult<()> {
         #[cfg(target_os = "macos")]
         if self.pending_navigation.cancel() {
@@ -966,6 +1008,18 @@ mod tests {
         assert!(js.contains("getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')"));
         assert!(js.contains("'input'") && js.contains("'change'"));
         assert!(!js.contains("a\"b\n<"));
+    }
+
+    #[test]
+    fn autofill_handles_independent_username_and_password_steps() {
+        let js = build_autofill_script("user@example.com", "secret");
+        let username = js.find("if (U) {").unwrap();
+        let password = js.find("if (pw && P) fill(pw, P);").unwrap();
+        assert!(!js[..username].contains("if (!pw)"));
+        assert!(js[username..password].contains("findUsername(fields)"));
+        assert!(js[username..password].contains("if (un) fill(un, U);"));
+        assert!(js.contains("input[name=identifier]"));
+        assert!(js.contains("Node.DOCUMENT_POSITION_FOLLOWING"));
     }
 
     #[test]

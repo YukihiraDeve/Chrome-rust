@@ -133,17 +133,68 @@ var ts=null,sc=function(){ts=null;P({type:'scroll',y:window.scrollY||0})};
 window.addEventListener('scroll',function(){if(ts===null)ts=setTimeout(sc,600)},{passive:true});
 var nv=function(){var h=window.history,n=h.length;P({type:'nav',canBack:n>1,canForward:false})};
 window.addEventListener('load',nv);window.addEventListener('popstate',nv);
-document.addEventListener('submit',function(e){try{var f=e.target;if(!f||!f.querySelectorAll)return;var is=f.querySelectorAll('input'),p=null,i,t,u='';
-for(i=0;i<is.length;i++){if(is[i].type==='password'&&is[i].value&&is[i].getClientRects().length){p=is[i];break}}
-if(!p)return;
-for(i=0;i<is.length;i++){t=(is[i].type||'text').toLowerCase();if(is[i]!==p&&(t==='text'||t==='email'||t==='tel')&&is[i].value&&(!u||is[i].compareDocumentPosition(p)&4))u=is[i].value}
-if(u&&p.value)P({type:'credentials',origin:location.origin,username:u,password:p.value})}catch(x){}},true);
+const passwordInput = 'input[type=password]';
+const textInput = 'input:is([type=text],[type=tel],:not([type]))';
+const namedIdentifier = 'input[type=email],input[name=identifier],input[autocomplete~="username" i],' +
+    textInput + ':is([name*=email i],[name*=user i],[name*=login i])';
+const visibleInput = field => !field.matches(':disabled') &&
+    field.getClientRects().length > 0 && getComputedStyle(field).visibility === 'visible';
+const hasIdentifier = field => field?.tagName === 'INPUT' && ['text','email','tel'].includes(field.type) &&
+    field.value.trim() && visibleInput(field);
+const rememberIdentifier = e => {
+    const field = e.composedPath()[0];
+    if (!hasIdentifier(field)) return;
+    const loginText = field.matches(textInput) && field.form &&
+        Array.from(field.form.elements).some(input => input.matches(passwordInput));
+    if (field.matches(namedIdentifier) || loginText) {
+        try { sessionStorage.setItem('__im_last_u', field.value); } catch (_) {}
+    }
+};
+['input','change','blur'].forEach(name => document.addEventListener(name, rememberIdentifier, true));
+const findPassword = form => Array.from(form ? form.elements : document.querySelectorAll(passwordInput))
+    .find(field => field.matches(passwordInput) && field.value && visibleInput(field));
+let recentCredentials = [];
+const captureCredentials = p => {
+    if (!p) return;
+    const fields = Array.from(document.querySelectorAll(namedIdentifier + ',' + textInput))
+        .filter(field => hasIdentifier(field) &&
+            (field.matches(namedIdentifier) || (p.form && field.form === p.form)));
+    const inForm = p.form ? fields.filter(field => field.form === p.form) : [];
+    const precedesPassword = field => field.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING;
+    const identifier = inForm.find(precedesPassword) || inForm[0] ||
+        fields.find(precedesPassword) || fields[0];
+    let u = identifier?.value;
+    if (!u) {
+        try { u = sessionStorage.getItem('__im_last_u'); } catch (_) {}
+    }
+    if (!u) return;
+    const origin = location.origin, password = p.value, now = performance.now();
+    recentCredentials = recentCredentials.filter(entry => now - entry.time < 3000);
+    if (recentCredentials.some(entry => entry.origin === origin && entry.username === u &&
+        entry.password === password)) return;
+    recentCredentials.push({origin, username:u, password, time:now});
+    P({type:'credentials', origin, username:u, password});
+};
+document.addEventListener('submit', e => {
+    if (e.target instanceof HTMLFormElement) captureCredentials(findPassword(e.target));
+}, true);
+document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    const field = e.composedPath()[0];
+    if (field?.matches?.(passwordInput) && field.value && visibleInput(field)) captureCredentials(field);
+}, true);
+document.addEventListener('click', e => {
+    const button = e.composedPath()[0]?.closest?.('button,[role=button]');
+    if (button && button.type !== 'reset') captureCredentials(findPassword(button.form || button.closest('form')));
+}, true);
 window.addEventListener('keydown',function(e){try{var k=e.key;if(!k)return;var l=k.length===1?k.toLowerCase():k,m=e.metaKey,c=e.ctrlKey,s=e.shiftKey,a=e.altKey,x=m||c,h=false,q=true;
-if(k==='F5'||k==='F6')h=true;
+if(k==='F5'||k==='F6'||k==='F12')h=true;
 else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
 else if(a&&!x&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
-else if(m&&a&&!s&&['KeyB','KeyI','KeyU'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
+else if(m&&a&&!s&&['KeyI','KeyJ','KeyC'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
+else if(((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true;
+else if(m&&a&&!s&&['KeyB','KeyU'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
 else if(a&&s&&!x&&e.code==='KeyI'){h=true;k='i'}
 else if(m&&a&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
 else if(x&&!a){if(k==='ArrowLeft'||k==='ArrowRight')h=true;
@@ -151,7 +202,6 @@ else if(s&&(k==='Backspace'||k==='Delete'))h=true;
 else if(l.length===1){if('fglktwrdybjqnps,[]+=-0123456789'.indexOf(l)>=0)h=true;
 else if(l==='h')h=c&&!m;
 else if(l==='o')h=c&&!m&&s;
-else if(l==='i')h=c&&!m&&s;
 else if(l==='u')h=c&&!m&&!s;
 else if(l==='m')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
@@ -293,6 +343,25 @@ mod tests {
     }
 
     #[test]
+    fn forwards_devtools_shortcuts() {
+        assert!(BASE_SCRIPT.contains("if(k==='F5'||k==='F6'||k==='F12')h=true;"));
+        assert!(BASE_SCRIPT.contains("['KeyI','KeyJ','KeyC'].includes(e.code)"));
+        assert!(BASE_SCRIPT.contains("((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true"));
+        assert!(BASE_SCRIPT.contains("P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})"));
+    }
+
+    #[test]
+    fn credentials_capture_keeps_the_identifier_across_steps() {
+        assert!(BASE_SCRIPT.contains("sessionStorage.setItem('__im_last_u', field.value)"));
+        assert!(BASE_SCRIPT.contains("sessionStorage.getItem('__im_last_u')"));
+        assert!(BASE_SCRIPT.contains("['input','change','blur']"));
+        assert!(BASE_SCRIPT.contains("captureCredentials(findPassword(e.target))"));
+        assert!(BASE_SCRIPT.contains("e.key !== 'Enter'"));
+        assert!(BASE_SCRIPT.contains("closest?.('button,[role=button]')"));
+        assert!(BASE_SCRIPT.contains("now - entry.time < 3000"));
+    }
+
+    #[test]
     fn form_dirty_ignores_search_and_short_inputs_and_resets() {
         let js = build_init_script(false);
         assert!(js.contains(r#"input[type="search"], [role="searchbox"], input[type="checkbox"], input[type="radio"]"#));
@@ -318,6 +387,7 @@ mod tests {
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
-        assert!(on.len() < 6_656, "script trop gros : {}", on.len());
+        // La capture en deux étapes fait aussi partie du script chargé par page.
+        assert!(on.len() < 10 * 1024, "script trop gros : {}", on.len());
     }
 }

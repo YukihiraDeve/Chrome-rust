@@ -1,4 +1,4 @@
-use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BrowserState, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
+use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::TextAlign;
 use imagine_platform::MemorySnapshot;
@@ -507,10 +507,10 @@ fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
         (Appearance, "Apparence", vec![
             UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
             UiAction::SetTheme(ThemeMode::System), UiAction::SetTheme(ThemeMode::Light), UiAction::SetTheme(ThemeMode::Dark),
-            UiAction::ToggleBookmarksBar, UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::OpenCustomize,
+            UiAction::ToggleBookmarksBar, UiAction::ToggleChromeTranslucency, UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::OpenCustomize,
         ]),
         (Bookmarks, "Favoris", vec![
-            UiAction::ToggleBookmarksBar, UiAction::OpenInternalPage(InternalPage::Bookmarks), UiAction::OpenInternalPage(InternalPage::Import),
+            UiAction::ToggleBookmarksBar, UiAction::ToggleChromeTranslucency, UiAction::OpenInternalPage(InternalPage::Bookmarks), UiAction::OpenInternalPage(InternalPage::Import),
         ]),
         (Privacy, "Confidentialité et sécurité", vec![
             UiAction::ClearBrowsingData, UiAction::ToggleThirdPartyCookies, UiAction::CycleSafeBrowsing,
@@ -590,7 +590,7 @@ fn settings_live_search_filters_across_sections() {
 fn settings_scrolls_in_small_windows_without_overlapping_controls() {
     for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
         let mut b = browser(layout);
-        b.settings.show_bookmarks_bar = false;
+        b.settings.bookmarks_bar_mode = BookmarksBarMode::Never;
         b.navigate_active(InternalPage::Settings.url(), 1);
         for (settings_section, _, actions) in settings_sections() {
             for width in [1.0, 120.0, 204.0, 240.0, 320.0, 480.0, 720.0] {
@@ -760,23 +760,29 @@ fn bookmarks_bar_follows_settings_on_native_and_web_pages() {
     let ui = UiState::default();
     let mut b = browser(LayoutMode::Horizontal);
     let base_y = TAB_BAR_H + TOOLBAR_H;
-    for url in [InternalPage::NewTab.url(), "https://example.com", InternalPage::Settings.url()] {
-        b.navigate_active(url, 1);
-        let f = frame_data(&b, &ui, false, data);
-        assert_eq!(f.content_rect.y, base_y + BOOKMARKS_BAR_H);
-        let chip = find(&f, &open);
-        assert!(chip.y >= base_y && chip.y + chip.height <= f.content_rect.y);
-        let (x, y) = center(&chip);
-        assert_eq!(f.hit_test_main(x, y), Some(open.clone()));
-        assert!(has(&f, &browse));
-
-        b.settings.show_bookmarks_bar = false;
-        let f = frame_data(&b, &ui, false, data);
-        assert!(!has(&f, &open) && !has(&f, &browse));
-        assert_eq!(f.content_rect.y, base_y);
-        b.settings.show_bookmarks_bar = true;
+    assert_eq!(b.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
+    for mode in BookmarksBarMode::ALL {
+        b.settings.bookmarks_bar_mode = mode;
+        for (url, expected) in [
+            (InternalPage::NewTab.url(), mode != BookmarksBarMode::Never),
+            ("https://example.com", mode == BookmarksBarMode::Always),
+            (InternalPage::Settings.url(), mode == BookmarksBarMode::Always),
+        ] {
+            b.navigate_active(url, 1);
+            let f = frame_data(&b, &ui, false, data);
+            assert_eq!(has(&f, &open), expected, "{mode:?} sur {url}");
+            assert_eq!(has(&f, &browse), expected);
+            assert_eq!(f.content_rect.y, base_y + if expected { BOOKMARKS_BAR_H } else { 0.0 });
+            if expected {
+                let chip = find(&f, &open);
+                assert!(chip.y >= base_y && chip.y + chip.height <= f.content_rect.y);
+                let (x, y) = center(&chip);
+                assert_eq!(f.hit_test_main(x, y), Some(open.clone()));
+            }
+        }
     }
 
+    b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
     let fullscreen = UiState { content_fullscreen: true, ..UiState::default() };
     let f = frame_data(&b, &fullscreen, false, data);
     assert!(!has(&f, &open) && !has(&f, &browse));
@@ -1074,6 +1080,73 @@ fn bookmark_star_zoom_and_autofill_button() {
     let mut b2 = browser(LayoutMode::Horizontal);
     b2.navigate_active("imagine://history", 2);
     assert!(!has(&frame_data(&b2, &ui, true, PageData::default()), &UiAction::OpenBookmarkPopover));
+}
+
+#[test]
+fn password_picker_lists_google_accounts_in_both_layouts() {
+    use imagine_core::PasswordMeta;
+    let accounts = [
+        PasswordMeta { id: 5, origin: "https://accounts.google.com".into(), username: "pro@gmail.com".into(), updated_at_ms: 1 },
+        PasswordMeta { id: 6, origin: "https://mail.google.com".into(), username: "perso@gmail.com".into(), updated_at_ms: 2 },
+    ];
+    let data = PageData {
+        matching_passwords: &accounts,
+        os_vault_name: "Trousseau macOS",
+        ..PageData::default()
+    };
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.navigate_active("https://accounts.google.com", 1);
+        let mut ui = UiState::default();
+        let f = frame_data(&b, &ui, false, data);
+        let fill = find(&f, &UiAction::TogglePasswordPicker);
+        assert!(f.main_list.texts.iter().any(|t| t.text == "Remplir (2)"));
+        assert!(!has(&f, &UiAction::AutofillPassword(5)));
+
+        ui.password_picker_open = true;
+        let f = frame_data(&b, &ui, false, data);
+        assert!(f.overlay_panel_rect.unwrap().y > fill.y + fill.height);
+        for account in &accounts {
+            assert_overlay_click(&f, &UiAction::AutofillPassword(account.id));
+        }
+        assert_overlay_click(&f, &UiAction::LookupOsKeychain);
+        assert_overlay_click(&f, &UiAction::OpenInternalPage(InternalPage::Passwords));
+        let texts = &f.overlay_list.unwrap().texts;
+        for label in ["pro@gmail.com", "perso@gmail.com", "accounts.google.com", "mail.google.com",
+            "Chercher dans Trousseau macOS", "Gérer les mots de passe…"]
+        {
+            assert!(texts.iter().any(|text| text.text == label), "{label}");
+        }
+        let f = frame_data(&b, &ui, true, data);
+        for account in &accounts {
+            let (x, y) = center(&find(&f, &UiAction::AutofillPassword(account.id)));
+            assert_eq!(f.hit_test_main(x, y), Some(UiAction::AutofillPassword(account.id)));
+        }
+        assert_eq!(f.hit_test_main(1.0, 1.0), Some(UiAction::TogglePasswordPicker));
+        ui.close_all_menus();
+        assert!(frame_data(&b, &ui, false, data).overlay_list.is_none());
+    }
+}
+
+#[test]
+fn password_picker_scrolls_to_accounts_beyond_the_visible_rows() {
+    let accounts: Vec<_> = (1..=30).map(|id| imagine_core::PasswordMeta {
+        id,
+        origin: "https://accounts.google.com".into(),
+        username: format!("compte{id}@gmail.com"),
+        updated_at_ms: 0,
+    }).collect();
+    let data = PageData { matching_passwords: &accounts, ..PageData::default() };
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://accounts.google.com", 1);
+    let mut ui = UiState { password_picker_open: true, ..UiState::default() };
+    let f = frame_data(&b, &ui, false, data);
+    assert_overlay_click(&f, &UiAction::AutofillPassword(1));
+    assert!(!f.overlay_hit_boxes.iter().any(|hit| hit.action == UiAction::AutofillPassword(30)));
+    ui.password_picker_scroll_y = f.password_picker_scroll.unwrap().1;
+    let f = frame_data(&b, &ui, false, data);
+    assert_overlay_click(&f, &UiAction::AutofillPassword(30));
+    assert_overlay_click(&f, &UiAction::OpenInternalPage(InternalPage::Passwords));
 }
 
 #[test]
@@ -1494,10 +1567,33 @@ fn accent_palettes_are_distinct_and_color_the_new_tab() {
 }
 
 #[test]
+fn chrome_translucency_preserves_the_content_and_foreground_palette() {
+    let base = ThemePalette::for_theme(ResolvedTheme::Dark);
+    let alpha = base.with_chrome_translucency(true, 84);
+    assert_eq!(alpha.chrome_bg.a, 0.84);
+    assert!((alpha.toolbar_bg.a - 0.89).abs() < f32::EPSILON);
+    assert_eq!(alpha.content_bg.a, 1.0);
+    assert_eq!(alpha, ThemePalette { chrome_bg: alpha.chrome_bg, toolbar_bg: alpha.toolbar_bg, ..base });
+    assert_eq!(base.with_chrome_translucency(false, 84), base);
+    assert_eq!(base.with_chrome_translucency(true, 0).chrome_bg.a, 0.6);
+    assert_eq!(base.with_chrome_translucency(true, 255).toolbar_bg.a, 0.96);
+
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://example.com", 1);
+    let ui = UiState::default();
+    let f = build_frame(&RenderInput { theme: ResolvedTheme::Dark, ..test_input(&b, &ui) });
+    assert_eq!(f.main_list.clear_color.a, 0.0);
+    assert!(f.main_list.quads.iter().any(|q| q.y == TAB_BAR_H && q.fill == alpha.toolbar_bg));
+    assert!(f.main_list.quads.iter().any(|q| q.y == f.content_rect.y && q.fill == alpha.content_bg));
+}
+
+#[test]
 fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
     use crate::customize::{customize_scroll_limit, CUSTOMIZE_PANEL_W};
-    let toolbar_actions = [UiAction::ToggleHomeButton, UiAction::ToggleDownloadsButton,
-        UiAction::ToggleBookmarksBar, UiAction::ToggleNewTabShortcuts];
+    let horizontal_actions = BookmarksBarMode::ALL.map(UiAction::SetBookmarksBarMode)
+        .into_iter().chain([
+            UiAction::ToggleHomeButton, UiAction::ToggleDownloadsButton, UiAction::ToggleNewTabShortcuts,
+        ]);
     for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
         let mut b = browser(layout);
         b.navigate_active("https://example.com", 1);
@@ -1519,9 +1615,19 @@ fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
         }
         ui.customize_scroll_y = customize_scroll_limit(panel);
         let f = build_frame(&test_input(&b, &ui));
-        for action in &toolbar_actions {
-            assert_eq!(has(&f, action), layout == LayoutMode::Horizontal, "{action:?}");
+        for action in horizontal_actions.clone() {
+            assert_eq!(has(&f, &action), layout == LayoutMode::Horizontal, "{action:?}");
         }
+        for action in [
+            UiAction::ToggleChromeTranslucency, UiAction::SetChromeOpacity(92),
+            UiAction::SetChromeOpacity(84), UiAction::SetChromeOpacity(74),
+        ] {
+            assert!(has(&f, &action), "{action:?}");
+        }
+        b.settings.chrome_translucent = false;
+        let opaque = build_frame(&test_input(&b, &ui));
+        assert!(has(&opaque, &UiAction::ToggleChromeTranslucency));
+        assert!(!has(&opaque, &UiAction::SetChromeOpacity(84)));
         if layout == LayoutMode::Vertical {
             assert!(f.main_list.texts.iter().any(|t| t.text == "Disponible en disposition horizontale"));
             assert!(f.main_list.texts.iter().any(|t| t.text.starts_with("Remplacés par les favoris")));
@@ -1567,6 +1673,38 @@ fn home_and_downloads_fit_between_navigation_address_bar_and_menu() {
     b.settings.layout = LayoutMode::Vertical;
     let f = build_frame(&test_input(&b, &ui));
     assert!(!has(&f, &UiAction::GoHome) && !has(&f, &downloads));
+}
+
+#[test]
+fn bookmarks_and_devtools_menus_show_the_current_mode_and_f12() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState {
+        menu_open: true,
+        active_submenu: Some(MainSubmenu::Bookmarks),
+        ..UiState::default()
+    };
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        for (mode, mark) in [(BookmarksBarMode::NewTabOnly, "•"), (BookmarksBarMode::Always, "✓"),
+            (BookmarksBarMode::Never, "")]
+        {
+            b.settings.bookmarks_bar_mode = mode;
+            let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+            let row = assert_overlay_click(&f, &UiAction::ToggleBookmarksBar);
+            let origin = f.overlay_rect.unwrap();
+            let mode_label = format!("Barre de favoris : {}", mode.label());
+            let overlay = f.overlay_list.unwrap();
+            assert!(overlay.texts.iter().any(|text| text.text == mode_label));
+            if !mark.is_empty() {
+                assert!(overlay.texts.iter().any(|text| text.text == mark
+                    && contains(&row, text.x + origin.x, text.y + origin.y)));
+            }
+        }
+        ui.active_submenu = Some(MainSubmenu::MoreTools);
+        let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+        assert_overlay_click(&f, &UiAction::OpenDevTools);
+        assert!(f.overlay_list.unwrap().texts.iter().any(|text| text.text == "F12"));
+        ui.active_submenu = Some(MainSubmenu::Bookmarks);
+    }
 }
 
 #[test]
@@ -1745,6 +1883,7 @@ fn bookmark_drag_keeps_rest_geometry_and_draws_the_card_above_both_surfaces() {
     use crate::{BookmarkDragPreview, BookmarkDragSurface};
 
     let mut b = browser(LayoutMode::Horizontal);
+    b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
     b.navigate_active(InternalPage::Bookmarks.url(), 1);
     let bookmarks = [bookmark(1, "A", BOOKMARKS_BAR_FOLDER_ID), bookmark(2, "B", BOOKMARKS_BAR_FOLDER_ID)];
     let data = PageData { bookmarks: &bookmarks, ..PageData::default() };

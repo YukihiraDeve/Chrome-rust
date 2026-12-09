@@ -1,6 +1,6 @@
 //! Panneau de personnalisation docké à droite de la zone de contenu.
 
-use imagine_core::{AccentColor, LayoutMode, ThemeMode};
+use imagine_core::{AccentColor, BookmarksBarMode, LayoutMode, ThemeMode};
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, TextAlign};
 
@@ -12,7 +12,7 @@ use crate::theme::ThemePalette;
 
 pub const CUSTOMIZE_PANEL_W: f32 = 320.0;
 const HEADER_H: f32 = 52.0;
-const BODY_H: f32 = 704.0;
+const BODY_H: f32 = 852.0;
 
 pub fn customize_scroll_limit(panel: Rect) -> f32 {
     (BODY_H - (panel.height - HEADER_H).max(0.0)).max(0.0)
@@ -106,7 +106,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
     draw_layouts(p, at(228.0, 82.0), settings.layout);
 
     heading(p, at(326.0, 24.0), "Barre d’outils");
-    let toolbar = at(356.0, 144.0);
+    let toolbar = at(356.0, 96.0);
     let disabled = "Disponible en disposition horizontale";
     switch_card(
         p,
@@ -136,26 +136,71 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
                 enabled: !vertical,
                 height: 48.0,
             },
-            Switch {
-                title: "Barre de favoris",
-                detail: &if vertical {
-                    disabled.to_string()
-                } else {
-                    format!("Raccourci : {}", bookmarks_bar_shortcut(input.platform))
-                },
-                value: settings.show_bookmarks_bar,
-                action: UiAction::ToggleBookmarksBar,
-                enabled: !vertical,
-                height: 48.0,
-            },
         ],
     );
+    p.label(
+        at(460.0, 20.0),
+        "Barre de favoris",
+        12.5,
+        if vertical {
+            pal.text_muted
+        } else {
+            pal.text_primary
+        },
+    );
+    let mode_detail = if vertical {
+        disabled
+    } else {
+        bookmarks_bar_shortcut(input.platform)
+    };
+    p.label(at(480.0, 16.0), mode_detail, 11.5, pal.text_muted);
+    segments(
+        p,
+        at(500.0, 32.0),
+        !vertical,
+        BookmarksBarMode::ALL.map(|mode| {
+            (
+                mode.label(),
+                UiAction::SetBookmarksBarMode(mode),
+                settings.bookmarks_bar_mode == mode,
+            )
+        }),
+    );
 
-    heading(p, at(516.0, 24.0), "Page Nouvel onglet");
+    switch_card(
+        p,
+        at(540.0, 62.0),
+        &[Switch {
+            title: "Transparence de la barre",
+            detail: "Effet verre léger sur la barre\nde navigation",
+            value: settings.chrome_translucent,
+            action: UiAction::ToggleChromeTranslucency,
+            enabled: true,
+            height: 62.0,
+        }],
+    );
+    let newtab_y = if settings.chrome_translucent {
+        segments(
+            p,
+            at(608.0, 32.0),
+            true,
+            [("Légère", 92), ("Moyenne", 84), ("Marquée", 74)].map(|(label, value)| {
+                (
+                    label,
+                    UiAction::SetChromeOpacity(value),
+                    settings.chrome_opacity == value,
+                )
+            }),
+        );
+        652.0
+    } else {
+        614.0
+    };
+    heading(p, at(newtab_y, 24.0), "Page Nouvel onglet");
     let shortcut_h = if vertical { 62.0 } else { 48.0 };
     switch_card(
         p,
-        at(546.0, shortcut_h + 48.0),
+        at(newtab_y + 30.0, shortcut_h + 48.0),
         &[
             Switch {
                 title: "Raccourcis",
@@ -180,7 +225,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
         ],
     );
 
-    let reset = at(654.0 + (shortcut_h - 48.0), 34.0);
+    let reset = at(newtab_y + 138.0 + (shortcut_h - 48.0), 34.0);
     let action = UiAction::ResetAppearanceDefaults;
     let fill = if p.is_hovered(&action) {
         pal.surface_hover
@@ -360,6 +405,47 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
             pal.text_primary,
         );
         p.hit(card, action);
+    }
+}
+
+fn segments(p: &mut Painter, bar: Rect, enabled: bool, choices: [(&str, UiAction, bool); 3]) {
+    let pal = p.pal;
+    p.bordered(bar, pal.content_bg, 8.0, pal.border);
+    let width = bar.width / 3.0;
+    for (i, (label, action, selected)) in choices.into_iter().enumerate() {
+        let cell = r(
+            bar.x + i as f32 * width + 2.0,
+            bar.y + 2.0,
+            width - 4.0,
+            bar.height - 4.0,
+        );
+        if selected || (enabled && p.is_hovered(&action)) {
+            p.quad(
+                cell,
+                if selected && enabled {
+                    pal.accent_soft
+                } else {
+                    pal.surface_hover
+                },
+                6.0,
+            );
+        }
+        if cell.width >= 24.0 {
+            p.centered(
+                cell,
+                &truncate(label, ((cell.width - 4.0) / 5.6) as usize),
+                11.5,
+                if enabled {
+                    pal.text_primary
+                } else {
+                    pal.text_muted
+                },
+                FontWeight::Medium,
+            );
+        }
+        if enabled {
+            p.hit(cell, action);
+        }
     }
 }
 

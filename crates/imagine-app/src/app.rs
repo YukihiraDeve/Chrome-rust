@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use imagine_core::{
-    AppSettings, Bookmark, BookmarkFolder, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
+    AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
     InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId,
 };
 use imagine_engine::Rect;
@@ -103,7 +103,22 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
         UiAction::SetAccent(accent) => settings.accent = accent,
         UiAction::ToggleHomeButton => settings.show_home_button = !settings.show_home_button,
         UiAction::ToggleDownloadsButton => settings.show_downloads_button = !settings.show_downloads_button,
-        UiAction::ToggleBookmarksBar => settings.show_bookmarks_bar = !settings.show_bookmarks_bar,
+        UiAction::ToggleBookmarksBar | UiAction::SetBookmarksBarMode(_) => {
+            use BookmarksBarMode::{Always, Never, NewTabOnly};
+            let mode = if let UiAction::SetBookmarksBarMode(mode) = action {
+                mode
+            } else {
+                match settings.bookmarks_bar_mode {
+                    NewTabOnly => Always,
+                    Always => Never,
+                    Never => NewTabOnly,
+                }
+            };
+            settings.bookmarks_bar_mode = mode;
+            settings.show_bookmarks_bar = mode != Never;
+        }
+        UiAction::ToggleChromeTranslucency => settings.chrome_translucent = !settings.chrome_translucent,
+        UiAction::SetChromeOpacity(value) => settings.chrome_opacity = value.clamp(60, 100),
         UiAction::ToggleNewTabShortcuts => settings.show_newtab_shortcuts = !settings.show_newtab_shortcuts,
         UiAction::ToggleNewTabTintedBg => settings.newtab_tinted_bg = !settings.newtab_tinted_bg,
         UiAction::ResetAppearanceDefaults => settings.reset_appearance_defaults(),
@@ -333,7 +348,16 @@ impl<'a> WindowContext<'a> {
         let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
         let is_web = url.starts_with("http://") || url.starts_with("https://");
         self.refresh_bookmark_data();
-        self.win.matching_passwords = if is_web { self.shared.storage.find_passwords_for_origin(&url).unwrap_or_default() } else { Vec::new() };
+        let matching_passwords = if is_web {
+            self.shared.storage.find_passwords_for_origin(&url).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if self.win.matching_passwords != matching_passwords {
+            self.win.ui.password_picker_open = false;
+            self.win.ui.password_picker_scroll_y = 0.0;
+        }
+        self.win.matching_passwords = matching_passwords;
         let page = self.active_page();
         if page != Some(InternalPage::History) {
             self.win.history_cache = Vec::new();
@@ -511,6 +535,7 @@ impl<'a> WindowContext<'a> {
         self.win.browser.settings.clone_from(&self.shared.settings);
         self.shared.tabs.apply_settings(&mut self.win.browser, &settings);
         self.shared.settings = settings;
+        self.win.apply_chrome_translucency();
         self.shared.preferences_changed = true;
         if !self.shared.smoke {
             if let Err(e) = self.shared.storage.save_settings(&self.shared.settings) {
@@ -588,6 +613,8 @@ impl<'a> WindowContext<'a> {
     }
 
     fn reset_active_tab_ui(&mut self) {
+        self.win.ui.password_picker_open = false;
+        self.win.ui.password_picker_scroll_y = 0.0;
         self.win.ui.page_scroll_y = 0.0;
         self.clear_internal_editors();
         self.win.ui.reader_scroll_y = self.win.browser.active_tab_meta().map_or(0.0, |t| t.scroll_y as f32);
@@ -715,9 +742,12 @@ impl<'a> WindowContext<'a> {
                 }
                 self.win.dirty = true;
             }
-            WindowEvent::ScaleFactorChanged { .. } | WindowEvent::ThemeChanged(_) | WindowEvent::Moved(_) => {
+            WindowEvent::ThemeChanged(_) => {
+                self.win.apply_chrome_translucency();
                 self.win.dirty = true;
             }
+            WindowEvent::ScaleFactorChanged { .. } => self.win.dirty = true,
+            WindowEvent::Moved(_) if self.win.overlay.is_some() => self.win.dirty = true,
             WindowEvent::Focused(false) if self.win.ui.bookmark_drag.is_some() => {
                 self.shared.pointer_drag = None;
                 self.win.cancel_bookmark_drag();
@@ -750,7 +780,7 @@ impl<'a> WindowContext<'a> {
                 // Sur Windows, la molette peut être envoyée à la fenêtre qui conserve le focus.
                 let point = self.win.last_overlay_pos.and_then(|_| self.win.last_frame.as_ref()?.overlay_rect)
                     .map_or(self.win.cursor, |r| (r.x + self.win.overlay_cursor.0, r.y + self.win.overlay_cursor.1));
-                if self.scroll_bookmark_dropdown(point, dy) {
+                if self.scroll_password_picker(point, dy) || self.scroll_bookmark_dropdown(point, dy) {
                     self.win.window.request_redraw();
                     return;
                 }
@@ -1037,7 +1067,11 @@ impl<'a> WindowContext<'a> {
             WindowEvent::MouseWheel { delta, .. } => {
                 if let (Some(o), Some(rect)) = (&self.win.overlay, self.win.last_frame.as_ref().and_then(|f| f.overlay_rect)) {
                     let (x, y) = self.win.overlay_cursor;
-                    self.scroll_bookmark_dropdown((rect.x + x, rect.y + y), scroll_delta(delta, o.scale));
+                    let point = (rect.x + x, rect.y + y);
+                    let dy = scroll_delta(delta, o.scale);
+                    if !self.scroll_password_picker(point, dy) {
+                        self.scroll_bookmark_dropdown(point, dy);
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
@@ -1074,6 +1108,21 @@ impl<'a> WindowContext<'a> {
             self.retain_open_subfolder_scroll();
             self.win.dirty = true;
         }
+    }
+
+    fn scroll_password_picker(&mut self, point: (f32, f32), dy: f32) -> bool {
+        let Some((panel, limit)) = self.win.last_frame.as_ref().and_then(|frame| frame.password_picker_scroll)
+        else {
+            return false;
+        };
+        if !self.win.ui.password_picker_open || !contains(panel, point) {
+            return false;
+        }
+        let scroll = &mut self.win.ui.password_picker_scroll_y;
+        let next = (*scroll - dy).clamp(0.0, limit);
+        self.win.dirty |= next != *scroll;
+        *scroll = next;
+        true
     }
 
     fn dismiss_popups(&mut self) {
@@ -1203,7 +1252,7 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::PrintPage => UiAction::PrintPage,
             ShortcutCmd::SavePage => UiAction::SavePage,
             ShortcutCmd::TakeScreenshot => UiAction::TakeScreenshot,
-            ShortcutCmd::OpenDevTools => UiAction::OpenDevTools,
+            ShortcutCmd::ToggleDevTools => UiAction::OpenDevTools,
             ShortcutCmd::ViewPageSource => UiAction::ViewPageSource,
             ShortcutCmd::ReportIssue => UiAction::ReportIssue,
             ShortcutCmd::ClearBrowsingData => UiAction::ClearBrowsingData,
@@ -1260,8 +1309,8 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::Escape => {
                 if self.win.ui.content_fullscreen {
                     self.leave_fullscreen(true);
-                } else if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.window_key == self.win.key) {
-                    self.shared.pointer_drag = None;
+                } else if let Some(drag) = self.shared.pointer_drag.as_mut().filter(|drag| drag.window_key == self.win.key) {
+                    drag.cancelled = true;
                 } else if self.win.ui.context_menu.is_some() {
                     self.win.ui.close_context_menu();
                 } else if self.win.ui.bookmark_popover.is_some() {
@@ -1624,6 +1673,9 @@ impl<'a> WindowContext<'a> {
         if !matches!(action, UiAction::FocusHistorySearch | UiAction::NoOp) {
             self.win.ui.history_search_focused = false;
         }
+        if !matches!(action, UiAction::NoOp | UiAction::TogglePasswordPicker) {
+            self.win.ui.password_picker_open = false;
+        }
         self.dispatch_inner(action);
         self.refresh_page_data();
     }
@@ -1869,6 +1921,11 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::DismissPendingPassword => self.win.ui.pending_password = None,
             UiAction::AutofillPassword(id) => self.autofill(id),
+            UiAction::TogglePasswordPicker => {
+                let open = !self.win.ui.password_picker_open && !self.win.matching_passwords.is_empty();
+                self.win.close_popups();
+                self.win.ui.password_picker_open = open;
+            }
             UiAction::ToggleRevealPassword(id) => {
                 if self.win.ui.revealed_password.as_ref().is_some_and(|(rid, _)| *rid == id) {
                     self.win.ui.revealed_password = None;
@@ -2027,7 +2084,15 @@ impl<'a> WindowContext<'a> {
             UiAction::PrintPage => {
                 self.shared.tabs.with_active(&self.win.browser, |r| r.print_page());
             }
-            UiAction::SavePage | UiAction::ViewPageSource | UiAction::TakeScreenshot | UiAction::OpenDevTools => {
+            UiAction::OpenDevTools => {
+                let browser = &self.win.browser;
+                if self.shared.tabs.active_webview(browser).is_some() {
+                    self.shared.tabs.with_active(browser, |r| r.toggle_devtools().map(|_| ()));
+                } else {
+                    self.show_toast("Ouvrez une page Web pour utiliser les outils de développement");
+                }
+            }
+            UiAction::SavePage | UiAction::ViewPageSource | UiAction::TakeScreenshot => {
                 self.run_page_tool(action);
             }
             UiAction::CreateShortcutFromActive => {
@@ -2067,7 +2132,9 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenWhatsNew => self.open_url_in_new_tab(page_tools::RELEASES_URL, now),
             UiAction::QuitApp => self.shared.quit = true,
             UiAction::SetLayout(_) | UiAction::SetTheme(_) | UiAction::SetAccent(_) | UiAction::ToggleHomeButton | UiAction::ToggleDownloadsButton
-            | UiAction::ToggleBookmarksBar | UiAction::ToggleNewTabShortcuts | UiAction::ToggleNewTabTintedBg
+            | UiAction::ToggleBookmarksBar | UiAction::SetBookmarksBarMode(_)
+            | UiAction::ToggleChromeTranslucency | UiAction::SetChromeOpacity(_)
+            | UiAction::ToggleNewTabShortcuts | UiAction::ToggleNewTabTintedBg
             | UiAction::ResetAppearanceDefaults | UiAction::SetSearchEngine(_) | UiAction::ToggleAutocompleteUrls
             | UiAction::CycleFontSize | UiAction::CycleDefaultZoom | UiAction::ToggleThirdPartyCookies
             | UiAction::CycleSafeBrowsing | UiAction::ToggleAlwaysHttps | UiAction::ToggleDoNotTrack
@@ -2160,8 +2227,13 @@ impl<'a> WindowContext<'a> {
     }
 
     fn update_preferences(&mut self, action: UiAction) {
+        let cycle_bookmarks_bar = action == UiAction::ToggleBookmarksBar;
         if change_preferences(&mut self.win.browser.settings, action) {
             self.save_settings();
+            if cycle_bookmarks_bar {
+                self.show_toast(format!("Barre de favoris : {}", self.win.browser.settings.bookmarks_bar_mode.label()));
+                self.win.ui.dock_toast = true;
+            }
         }
     }
 
@@ -2187,14 +2259,11 @@ impl<'a> WindowContext<'a> {
     }
 
     fn autofill(&mut self, id: i64) {
-        let user = self.win.matching_passwords
-            .iter()
-            .chain(self.win.passwords_cache.iter())
-            .find(|m| m.id == id)
-            .map(|m| m.username.clone())
-            .or_else(|| self.shared.storage.list_passwords().ok()?.into_iter().find(|m| m.id == id).map(|m| m.username));
-        let (Some(user), Some(secret)) = (user, self.shared.storage.reveal_password(id).ok().flatten()) else { return };
-        if self.shared.tabs.with_active(&self.win.browser, |r| r.autofill_credentials(&user, &secret)) {
+        let Some(account) = self.win.matching_passwords.iter().find(|meta| meta.id == id) else {
+            return;
+        };
+        let Ok(Some(secret)) = self.shared.storage.reveal_password(id) else { return };
+        if self.shared.tabs.with_active(&self.win.browser, |r| r.autofill_credentials(&account.username, &secret)) {
             self.show_toast("Identifiants remplis");
         }
     }
@@ -2334,20 +2403,11 @@ impl<'a> WindowContext<'a> {
 
     // ---------- Rendu ----------
 
-    fn resolved_theme(&self) -> imagine_core::ResolvedTheme {
-        use imagine_core::{ResolvedTheme, ThemeMode};
-        match self.win.browser.settings.theme {
-            ThemeMode::Light => ResolvedTheme::Light,
-            ThemeMode::Dark => ResolvedTheme::Dark,
-            ThemeMode::System => self.win.window.theme().map_or_else(detect_system_theme, |t| theme_from_winit(Some(t))),
-        }
-    }
-
     fn build(&self, inline: bool, w: f32, h: f32) -> FrameOutput {
         let input = RenderInput {
             browser: &self.win.browser,
             ui: &self.win.ui,
-            theme: self.resolved_theme(),
+            theme: self.win.resolved_theme(),
             platform: PlatformChrome::current(),
             memory: self.shared.memory,
             reader_doc: self.shared.tabs.reader_doc(self.win.browser.active_tab),
@@ -2606,9 +2666,27 @@ impl WinState {
         }
     }
 
+    fn resolved_theme(&self) -> imagine_core::ResolvedTheme {
+        use imagine_core::{ResolvedTheme, ThemeMode};
+        match self.browser.settings.theme {
+            ThemeMode::Light => ResolvedTheme::Light,
+            ThemeMode::Dark => ResolvedTheme::Dark,
+            ThemeMode::System => self.window.theme().map_or_else(detect_system_theme, |t| theme_from_winit(Some(t))),
+        }
+    }
+
+    fn apply_chrome_translucency(&self) {
+        imagine_platform::set_window_translucent(
+            &self.window,
+            self.browser.settings.chrome_translucent,
+            self.resolved_theme() == imagine_core::ResolvedTheme::Dark,
+        );
+    }
+
     fn wants_overlay(&self) -> bool {
         self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
             || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
+            || self.ui.password_picker_open
     }
 
     fn close_popups(&mut self) {
@@ -2664,6 +2742,25 @@ mod tests {
         assert_eq!(ui.open_bookmark_subfolder, Some(4));
         update_hover(&mut ui, Some(link), true);
         assert_eq!(ui.open_bookmark_subfolder, None);
+    }
+
+    #[test]
+    fn bookmarks_modes_cycle_and_mirror_the_legacy_setting() {
+        let mut settings = AppSettings::default();
+        for mode in [BookmarksBarMode::Always, BookmarksBarMode::Never, BookmarksBarMode::NewTabOnly] {
+            assert!(change_preferences(&mut settings, UiAction::ToggleBookmarksBar));
+            assert_eq!(settings.bookmarks_bar_mode, mode);
+            assert_eq!(settings.show_bookmarks_bar, mode != BookmarksBarMode::Never);
+        }
+        assert!(change_preferences(&mut settings, UiAction::SetBookmarksBarMode(BookmarksBarMode::Never)));
+        assert!(!settings.show_bookmarks_bar);
+        assert_eq!(settings.bookmarks_bar_mode, BookmarksBarMode::Never);
+        assert!(change_preferences(&mut settings, UiAction::ToggleChromeTranslucency));
+        assert!(!settings.chrome_translucent);
+        for (requested, retained) in [(0, 60), (92, 92), (255, 100)] {
+            assert!(change_preferences(&mut settings, UiAction::SetChromeOpacity(requested)));
+            assert_eq!(settings.chrome_opacity, retained);
+        }
     }
 
     #[test]

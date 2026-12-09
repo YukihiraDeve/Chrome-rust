@@ -79,6 +79,7 @@ pub struct FrameOutput {
     /// Rectangles et rayons de chaque panneau dans le repère local de l’overlay.
     pub overlay_panels: Vec<(Rect, f32)>,
     pub bookmark_dropdown_panels: Vec<BookmarkDropdownPanel>,
+    pub password_picker_scroll: Option<(Rect, f32)>,
     /// Géométrie au repos, indépendante des décalages d’animation.
     pub bookmark_bar_rects: Vec<(i64, Rect)>,
     pub bookmark_bar_folder_rects: Vec<(i64, Rect)>,
@@ -155,7 +156,9 @@ pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
 }
 
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
-    let pal = ThemePalette::for_theme_and_accent(input.theme, input.browser.settings.accent);
+    let settings = &input.browser.settings;
+    let pal = ThemePalette::for_theme_and_accent(input.theme, settings.accent)
+        .with_chrome_translucency(settings.chrome_translucent, settings.chrome_opacity);
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
     let content_rect = r(0.0, 0.0, w, h);
     let mut out = FrameOutput {
@@ -165,6 +168,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         overlay_panel_rect: None,
         overlay_panels: Vec::new(),
         bookmark_dropdown_panels: Vec::new(),
+        password_picker_scroll: None,
         bookmark_bar_rects: Vec::new(),
         bookmark_bar_folder_rects: Vec::new(),
         manager_bookmark_rects: Vec::new(),
@@ -183,23 +187,32 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         return out;
     }
 
-    let mut p = Painter::new(pal.chrome_bg, pal, input.ui.hovered_action.clone());
+    // Chaque zone de chrome est peinte une fois pour conserver son alpha.
+    let mut p = Painter::new(pal.chrome_bg.with_alpha(0.0), pal, input.ui.hovered_action.clone());
     let inset = input.resize_inset.max(0.0);
     let vertical = uses_vertical_layout(input);
 
     let (mut cr, anchor) = if vertical {
         let cr = r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0 - inset, h - 16.0 - inset);
+        p.quad(r(SIDEBAR_W, 0.0, w - SIDEBAR_W, h), pal.chrome_bg, 0.0);
         out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out.tab_rects);
         (cr, Anchor::Vertical)
     } else {
         out.tab_bar_rect = draw_tab_bar(&mut p, input, w, h, &mut out.tab_rects);
         let bar = draw_toolbar(&mut p, input, w);
+        let y = TAB_BAR_H + TOOLBAR_H;
+        p.quad(r(0.0, y, inset, h - y), pal.chrome_bg, 0.0);
+        p.quad(r(w - inset, y, inset, h - y), pal.chrome_bg, 0.0);
+        p.quad(r(inset, h - inset, w - 2.0 * inset, inset), pal.chrome_bg, 0.0);
         (r(inset, TAB_BAR_H + TOOLBAR_H, w - 2.0 * inset, h - TAB_BAR_H - TOOLBAR_H - inset), Anchor::Horizontal(bar))
     };
 
     // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
     let active_tab = input.browser.active_tab_meta();
-    if !vertical && input.browser.settings.show_bookmarks_bar && cr.height >= BOOKMARKS_BAR_H + 40.0 {
+    let active_is_newtab = active_tab.is_some_and(|tab| tab.url == InternalPage::NewTab.url());
+    if !vertical && settings.bookmarks_bar_mode.is_visible(active_is_newtab)
+        && cr.height >= BOOKMARKS_BAR_H + 40.0
+    {
         draw_bookmarks_bar(&mut p, input, r(cr.x, cr.y, cr.width, BOOKMARKS_BAR_H), &mut out);
         cr.y += BOOKMARKS_BAR_H;
         cr.height = (cr.height - BOOKMARKS_BAR_H).max(0.0);
@@ -221,6 +234,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         && active_tab.is_some_and(|t| t.engine == EngineKind::WebView)
     {
         cr.height -= toast_dock_h;
+        p.quad(r(cr.x, cr.y + cr.height, cr.width, toast_dock_h), pal.chrome_bg, 0.0);
         toast_area = r(cr.x, cr.y + cr.height + 3.0, cr.width, toast_dock_h - 6.0);
     }
     if input.ui.customize_open && cr.width > 0.0 && cr.height > 0.0 {
@@ -237,7 +251,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         customize::draw_customize(&mut p, input, panel);
     }
 
-    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out.bookmark_dropdown_panels);
+    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out);
     if let Some(Overlay { rect, panel, mut painter, dismiss, mut panels }) = overlay {
         for (panel, _) in &mut panels {
             panel.x -= rect.x;
@@ -483,7 +497,7 @@ struct Overlay {
 
 /// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
 /// (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
-fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, viewport: Rect, dropdowns: &mut Vec<BookmarkDropdownPanel>) -> Option<Overlay> {
+fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, viewport: Rect, out: &mut FrameOutput) -> Option<Overlay> {
     let (w, h) = (viewport.width, viewport.height);
     let pad: f32 = if input.overlay_opaque { 0.0 } else { 28.0 };
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
@@ -518,7 +532,17 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
         let panel = menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
         panels.push((panel, 12.0));
         (panel, UiAction::CloseBookmarkPopover)
+    } else if input.ui.password_picker_open && !input.data.matching_passwords.is_empty() {
+        let bar = match anchor {
+            Anchor::Horizontal(bar) => bar,
+            Anchor::Vertical => sidebar_address_rect(),
+        };
+        let (panel, scroll) = menu::draw_password_picker(&mut op, input, bar, viewport);
+        out.password_picker_scroll = Some((panel, scroll));
+        panels.push((panel, 12.0));
+        (panel, UiAction::TogglePasswordPicker)
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
+        let dropdowns = &mut out.bookmark_dropdown_panels;
         let y = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
         let panel = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, (anchor_x, y), viewport, dropdowns);
         panels.extend(dropdowns.iter().map(|p| (p.rect, 12.0)));
@@ -921,16 +945,21 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     }
 
     let show_star = is_web && bar.width >= 96.0;
-    let show_password_actions = is_web && bar.width >= 220.0;
-    let password = input.data.matching_passwords.first();
-    let show_key = password.is_none() && input.browser.settings.sync_os_keychain;
+    let fill_button = match input.data.matching_passwords {
+        [] => None,
+        [password] => Some(("Remplir".to_string(), UiAction::AutofillPassword(password.id), 62.0)),
+        accounts => Some((format!("Remplir ({})", accounts.len()), UiAction::TogglePasswordPicker, 94.0)),
+    };
+    let show_password_actions = is_web && bar.width >= 170.0;
+    let show_key = fill_button.is_none() && input.browser.settings.sync_os_keychain
+        && (bar.width >= 220.0 || uses_vertical_layout(input));
     let mut text_right = bar.x + bar.width - 6.0;
     if show_star {
         text_right -= 30.0;
     }
     if show_password_actions {
-        if password.is_some() {
-            text_right -= 66.0;
+        if let Some((_, _, width)) = &fill_button {
+            text_right -= width + 4.0;
         } else if show_key {
             text_right -= 38.0;
         }
@@ -963,14 +992,13 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
             p.centered(key, "Clé", 11.0, pal.text_muted, FontWeight::Medium);
             p.hit(key, action);
         }
-        if let Some(m) = password {
-            let fill = r(star.x - 4.0 - 62.0, bar.y + 4.0, 62.0, 22.0);
-            let action = UiAction::AutofillPassword(m.id);
+        if let Some((label, action, width)) = fill_button {
+            let fill = r(star.x - 4.0 - width, bar.y + 4.0, width, 22.0);
             if p.is_hovered(&action) {
                 p.quad(fill, pal.surface_hover, 11.0);
             }
             p.push_quad(Quad::rounded(fill.x, fill.y, fill.width, fill.height, Color::TRANSPARENT, 11.0).with_border(pal.accent_bright, 1.0));
-            p.centered(fill, "Remplir", 11.5, pal.accent_bright, FontWeight::Medium);
+            p.centered(fill, &label, 11.5, pal.accent_bright, FontWeight::Medium);
             p.hit(fill, action);
         }
     }
@@ -1173,13 +1201,11 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
 fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bool, out: &mut FrameOutput) {
     let pal = p.pal;
     let tab = input.browser.active_tab_meta();
-    let native_drawn = tab.is_some_and(|t| t.engine != EngineKind::WebView);
     let web_loading = tab.is_some_and(|t| t.engine == EngineKind::WebView && t.is_loading);
     if vertical {
         // Cadre arrondi autour de la zone de contenu (la WebView s'y superpose).
-        let fill = if native_drawn || web_loading { pal.content_bg } else { pal.toolbar_bg };
-        p.bordered(rc, fill, 10.0, pal.border);
-    } else if native_drawn || web_loading {
+        p.bordered(rc, pal.content_bg, 10.0, pal.border);
+    } else {
         p.quad(rc, pal.content_bg, 0.0);
     }
     if let Some(t) = tab {

@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod memory;
+pub mod password_site;
 pub mod state;
 pub mod types;
 

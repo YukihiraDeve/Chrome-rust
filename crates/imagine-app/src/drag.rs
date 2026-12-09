@@ -1,6 +1,7 @@
 //! Seuils et géométrie des gestes de glisser-déposer.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use imagine_core::{Bookmark, BrowserState, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
@@ -20,6 +21,8 @@ pub(super) struct PointerDrag {
     pub kind: DragKind,
     start: (f32, f32),
     pub moved: bool,
+    pub cancelled: bool,
+    pub live_detached: Option<LiveDetachedWindow>,
 }
 
 impl PointerDrag {
@@ -29,6 +32,8 @@ impl PointerDrag {
             kind,
             start,
             moved: false,
+            cancelled: false,
+            live_detached: None,
         }
     }
 
@@ -42,12 +47,47 @@ impl PointerDrag {
     }
 }
 
+pub(super) struct LiveDetachedWindow {
+    pub window_key: u32,
+    pub original_index: usize,
+    pub cursor: ScreenPoint,
+    pub current_pos: ScreenPoint,
+    pub target_pos: ScreenPoint,
+    pub grab_offset: (f64, f64),
+    pub last_tick: Instant,
+}
+
+impl LiveDetachedWindow {
+    pub fn follow(&mut self, cursor: ScreenPoint) {
+        self.cursor = cursor;
+        self.target_pos = cursor.minus(self.grab_offset);
+    }
+}
+
+pub(super) fn step_live_detached_window(
+    current: ScreenPoint,
+    target: ScreenPoint,
+    dt: f64,
+    desktop_scale: f64,
+) -> ScreenPoint {
+    let k = 1.0 - (-28.0 * dt).exp();
+    let next = ScreenPoint {
+        x: current.x + (target.x - current.x) * k,
+        y: current.y + (target.y - current.y) * k,
+    };
+    if (target.x - next.x).hypot(target.y - next.y) * desktop_scale < 0.5 {
+        target
+    } else {
+        next
+    }
+}
+
 pub(super) fn contains(rect: Rect, (x, y): (f32, f32)) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
 pub(super) fn vertically_outside(bar: Rect, y: f32) -> bool {
-    (bar.y - y).max(y - (bar.y + bar.height)) > 30.0
+    (bar.y - y).max(y - (bar.y + bar.height)) > 28.0
 }
 
 /// Renvoie l'index dans la liste complète, en excluant l'onglet déplacé lors d'un réordonnancement.
@@ -194,13 +234,35 @@ pub(super) fn advance_bookmark_offsets(
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ScreenPoint {
     x: f64,
     y: f64,
 }
 
+pub(super) fn desktop_scale(window: &Window) -> f64 {
+    // AppKit expose des points globaux, Win32 des pixels globaux.
+    if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 }
+}
+
 impl ScreenPoint {
+    pub fn minus(self, (x, y): (f64, f64)) -> Self {
+        Self { x: self.x - x, y: self.y - y }
+    }
+
+    pub fn below(self, edge: Self) -> Self {
+        Self { y: self.y.max(edge.y), ..self }
+    }
+
+    pub fn right_of(self, edge: Self) -> Self {
+        Self { x: self.x.max(edge.x), ..self }
+    }
+
+    pub fn physical_position(self, window: &Window) -> PhysicalPosition<i32> {
+        let scale = desktop_scale(window);
+        PhysicalPosition::new((self.x * scale).round() as i32, (self.y * scale).round() as i32)
+    }
+
     pub fn window_position(self) -> Position {
         if cfg!(target_os = "macos") {
             LogicalPosition::new(self.x, self.y).into()
@@ -221,19 +283,18 @@ pub(super) struct WindowBounds {
 impl WindowBounds {
     pub fn of(window: &Window) -> Option<Self> {
         let scale = window.scale_factor();
-        // AppKit expose une origine globale en points, convertie par winit au facteur de la fenêtre.
-        // Win32 fournit déjà des pixels dans un espace commun à tous les écrans.
-        let desktop_scale = if cfg!(target_os = "macos") {
-            scale
-        } else {
-            1.0
-        };
         Some(Self {
             origin: window.inner_position().ok()?,
             size: window.inner_size(),
             scale,
-            desktop_scale,
+            desktop_scale: desktop_scale(window),
         })
+    }
+
+    pub fn grab_offset(self, outer: PhysicalPosition<i32>, (x, y): (f32, f32)) -> (f64, f64) {
+        let global = self.screen(PhysicalPosition::new(f64::from(x) * self.scale, f64::from(y) * self.scale));
+        (global.x - f64::from(outer.x) / self.desktop_scale,
+            global.y - f64::from(outer.y) / self.desktop_scale)
     }
 
     pub fn screen(self, local: PhysicalPosition<f64>) -> ScreenPoint {
@@ -459,6 +520,28 @@ mod tests {
     }
 
     #[test]
+    fn live_window_moves_monotonically_and_snaps_within_half_a_physical_pixel() {
+        let target = ScreenPoint { x: 120.0, y: -76.0 };
+        let mut current = ScreenPoint { x: -180.0, y: 24.0 };
+        let mut last_distance = f64::INFINITY;
+        for _ in 0..40 {
+            let next = step_live_detached_window(current, target, 0.016, 2.0);
+            let distance = (target.x - next.x).hypot(target.y - next.y) * 2.0;
+            if next == target {
+                assert!(last_distance * (-28.0_f64 * 0.016).exp() < 0.5);
+                return;
+            }
+            assert!(next.x > current.x && next.x < target.x);
+            assert!(next.y < current.y && next.y > target.y);
+            assert!((distance - last_distance * (-28.0_f64 * 0.016).exp()).abs() < 1e-8
+                || last_distance.is_infinite());
+            current = next;
+            last_distance = distance;
+        }
+        panic!("la fenêtre n'a pas atteint la cible");
+    }
+
+    #[test]
     fn drag_thresholds_and_vertical_detachment_distance() {
         let mut badge = PointerDrag::new(
             1,
@@ -477,9 +560,9 @@ mod tests {
         tab.update_distance((0.0, 0.0));
         assert!(tab.moved);
         let bar = rect(10.0, 40.0, 200.0, 40.0);
-        assert!(!vertically_outside(bar, 10.0));
-        assert!(!vertically_outside(bar, 110.0));
-        assert!(vertically_outside(bar, 9.0));
-        assert!(vertically_outside(bar, 111.0));
+        assert!(!vertically_outside(bar, 12.0));
+        assert!(!vertically_outside(bar, 108.0));
+        assert!(vertically_outside(bar, 11.0));
+        assert!(vertically_outside(bar, 109.0));
     }
 }

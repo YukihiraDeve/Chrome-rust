@@ -90,7 +90,7 @@ fn pick_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
 fn pick_alpha(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::CompositeAlphaMode {
     use wgpu::CompositeAlphaMode as A;
     if transparent {
-        for mode in [A::PreMultiplied, A::PostMultiplied, A::Inherit] {
+        for mode in [A::PreMultiplied, A::PostMultiplied] {
             if caps.alpha_modes.contains(&mode) {
                 return mode;
             }
@@ -98,6 +98,8 @@ fn pick_alpha(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::Comp
     }
     if caps.alpha_modes.contains(&A::Opaque) {
         A::Opaque
+    } else if transparent && caps.alpha_modes.contains(&A::Inherit) {
+        A::Inherit
     } else {
         A::Auto
     }
@@ -170,7 +172,7 @@ impl GpuContext {
             scratch_instances: Vec::new(),
             scratch_buffers: Vec::new(),
         };
-        let gs = ctx.build_surface(surface, window, false)?;
+        let gs = ctx.build_surface(surface, window, true)?;
         Ok((ctx, gs))
     }
 
