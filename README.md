@@ -4,10 +4,10 @@ Navigateur web desktop écrit en Rust pour **macOS ARM64 (Apple Silicon)** et **
 
 ## Installation
 
-Téléchargez l’artefact correspondant à votre système. Les fichiers `.sha256` et `SHA256SUMS.txt` permettent de vérifier les téléchargements. [Release v0.1.1](https://github.com/YukihiraDeve/Chrome-rust/releases/tag/v0.1.1)
+Téléchargez l’artefact correspondant à votre système. Les fichiers `.sha256` et `SHA256SUMS.txt` permettent de vérifier les téléchargements. [Release v0.1.2](https://github.com/YukihiraDeve/Chrome-rust/releases/tag/v0.1.2)
 
-- **macOS 13 ou ultérieur (Apple Silicon)**. Ouvrez `Imagine-0.1.1-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez Imagine depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous avez vérifié l’empreinte du téléchargement, exécutez `xattr -cr /Applications/Imagine.app`, puis relancez Imagine.
-- **Windows x64**. Lancez directement `Imagine-0.1.1-windows-x64.exe`, ou extrayez `Imagine-0.1.1-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
+- **macOS 13 ou ultérieur (Apple Silicon)**. Ouvrez `Imagine-0.1.2-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez Imagine depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous avez vérifié l’empreinte du téléchargement, exécutez `xattr -cr /Applications/Imagine.app`, puis relancez Imagine.
+- **Windows x64**. Lancez directement `Imagine-0.1.2-windows-x64.exe`, ou extrayez `Imagine-0.1.2-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
 
 L’icône officielle s’affiche dans le Finder grâce à `assets/Imagine.icns` et dans l’Explorateur Windows grâce à `assets/imagine.ico`, intégrée à l’exécutable avec ses métadonnées de version.
 
