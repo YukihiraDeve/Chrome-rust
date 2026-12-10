@@ -355,6 +355,7 @@ impl TabManager {
         private: bool,
     ) {
         let active = b.active_tab;
+        let pip = pip.filter(|(id, _)| !hide && Some(*id) != active);
         let floating = pip.map(|(id, _)| id);
         for tab in &b.tabs {
             if Some(tab.id) != active && Some(tab.id) != floating {
@@ -399,13 +400,13 @@ impl TabManager {
                     }
                 }
                 if let Some(LiveTab::WebView(w)) = self.live.get_mut(&id) {
+                    w.set_pip_overlay(false);
                     if w.is_throttled() {
                         let _ = w.resume();
                         if (meta.zoom_factor - 1.0).abs() > 0.01 {
                             let _ = w.set_zoom(meta.zoom_factor);
                         }
                     }
-                    w.set_pip_overlay(false);
                     let _ = w.set_bounds(content);
                     let _ = w.set_visible(!hide);
                 }
@@ -429,8 +430,8 @@ impl TabManager {
                 }
                 b.mark_tab_live(pip_id);
                 let _ = w.set_bounds(rect);
-                let _ = w.set_visible(true);
                 w.set_pip_overlay(true);
+                let _ = w.set_visible(true);
                 w.raise_to_top();
             }
         }

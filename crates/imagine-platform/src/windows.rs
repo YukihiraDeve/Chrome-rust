@@ -7,24 +7,27 @@ use std::ptr::null_mut;
 use imagine_core::{MemoryPressure, ResolvedTheme};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
+    CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HRGN, RGN_ERROR,
+    RGN_OR,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowLongPtrW, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCDESTROY,
-    WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindowVisible, IsZoomed, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
+    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
@@ -47,8 +50,11 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use winit::window::Window;
+use winit::window::{ResizeDirection, Window};
+
+use crate::window::{win_nchittest_resize, WINDOWS_RESIZE_BORDER};
 
 const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
 
@@ -236,11 +242,63 @@ unsafe extern "system" fn frame_subclass_proc(
             // Winit réapplique les styles lors des changements d'état de la fenêtre.
             (*(lparam.0 as *mut STYLESTRUCT)).styleNew &= !WS_SYSMENU.0;
         }
+        if msg == WM_NCHITTEST {
+            if let Some(hit) = frame_resize_hit(hwnd, lparam) {
+                return hit;
+            }
+        }
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, Some(frame_subclass_proc), uid);
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
     }
+}
+
+fn frame_resize_hit(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
+    let mut point = POINT {
+        x: i32::from(lparam.0 as i16),
+        y: i32::from((lparam.0 >> 16) as i16),
+    };
+    let mut rect = RECT::default();
+    // SAFETY: HWND du callback et structures Win32 locales accessibles en écriture.
+    let dpi = unsafe {
+        // Winit retire WS_THICKFRAME quand la fenêtre passe en plein écran.
+        if IsZoomed(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as isize == 0
+        {
+            return None;
+        }
+        if !ScreenToClient(hwnd, &mut point).as_bool() {
+            return None;
+        }
+        GetClientRect(hwnd, &mut rect).ok()?;
+        GetDpiForWindow(hwnd.0)
+    };
+    if !(rect.left..rect.right).contains(&point.x) || !(rect.top..rect.bottom).contains(&point.y) {
+        return None;
+    }
+
+    let scale = f64::from(if dpi == 0 { 96 } else { dpi }) / 96.0;
+    let hit = win_nchittest_resize(
+        f64::from(point.x - rect.left) / scale,
+        f64::from(point.y - rect.top) / scale,
+        f64::from(rect.right - rect.left) / scale,
+        f64::from(rect.bottom - rect.top) / scale,
+        WINDOWS_RESIZE_BORDER,
+        16.0,
+        138.0,
+    );
+    Some(LRESULT(match hit {
+        Some(ResizeDirection::West) => HTLEFT,
+        Some(ResizeDirection::East) => HTRIGHT,
+        Some(ResizeDirection::North) => HTTOP,
+        Some(ResizeDirection::South) => HTBOTTOM,
+        Some(ResizeDirection::NorthWest) => HTTOPLEFT,
+        Some(ResizeDirection::NorthEast) => HTTOPRIGHT,
+        Some(ResizeDirection::SouthWest) => HTBOTTOMLEFT,
+        Some(ResizeDirection::SouthEast) => HTBOTTOMRIGHT,
+        None => HTCLIENT,
+    } as isize))
 }
 
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {

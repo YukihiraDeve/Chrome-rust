@@ -21,7 +21,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, ResizeDirection, Window};
+use winit::window::{CursorIcon, Window};
 
 use crate::ctxmenu;
 use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
@@ -51,6 +51,20 @@ const TICK_IDLE: Duration = Duration::from_millis(500);
 const TOAST_DURATION: Duration = Duration::from_millis(2400);
 const ZOOM_STEP: f64 = 0.10;
 const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/mascot-256.png");
+
+#[derive(Clone, Copy)]
+struct TitleBarClick {
+    time: Instant,
+    position: (f32, f32),
+}
+
+impl TitleBarClick {
+    fn follows(self, previous: Self) -> bool {
+        let dx = self.position.0 - previous.position.0;
+        let dy = self.position.1 - previous.position.1;
+        self.time.duration_since(previous.time) < Duration::from_millis(400) && dx.hypot(dy) < 6.0
+    }
+}
 
 fn allow_native_shortcut(cmd: &ShortcutCmd, editing: bool, repeat: bool) -> bool {
     *cmd != ShortcutCmd::TogglePip || !(editing || repeat)
@@ -294,6 +308,7 @@ struct WinState {
     modifiers: ModifiersState,
     select_all_field: bool,
     cursor: (f32, f32),
+    title_bar_click: Option<TitleBarClick>,
     overlay_cursor: (f32, f32),
     last_overlay_pos: Option<PhysicalPosition<f64>>,
     last_frame: Option<FrameOutput>,
@@ -889,10 +904,16 @@ impl<'a> WindowContext<'a> {
                 self.win.dirty = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => self.win.dirty = true,
-            WindowEvent::Moved(_) if self.win.overlay.is_some() => self.win.dirty = true,
-            WindowEvent::Focused(false) if self.win.ui.bookmark_drag.is_some() => {
-                self.shared.pointer_drag = None;
-                self.win.cancel_bookmark_drag();
+            WindowEvent::Moved(_) => {
+                self.win.title_bar_click = None;
+                self.win.dirty |= self.win.overlay.is_some();
+            }
+            WindowEvent::Focused(false) => {
+                self.win.title_bar_click = None;
+                if self.win.ui.bookmark_drag.is_some() {
+                    self.shared.pointer_drag = None;
+                    self.win.cancel_bookmark_drag();
+                }
             }
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
@@ -901,16 +922,8 @@ impl<'a> WindowContext<'a> {
                 if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
                     return;
                 }
-                let direction = self.win.resize_direction();
-                self.win.window.set_cursor(match direction {
-                    Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
-                    Some(ResizeDirection::North | ResizeDirection::South) => CursorIcon::NsResize,
-                    Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
-                    Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
-                    None => CursorIcon::Default,
-                });
                 if self.win.ui.bookmark_drag.is_none() {
-                    self.set_hover(direction.is_none().then(|| self.hit_main()).flatten(), false);
+                    self.set_hover(self.hit_main(), false);
                 }
             }
             WindowEvent::CursorLeft { .. } => self.set_hover(None, false),
@@ -918,6 +931,7 @@ impl<'a> WindowContext<'a> {
                 self.on_left_press();
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.win.title_bar_click = None;
                 self.on_right_click(other_windows);
             }
             WindowEvent::MouseWheel { delta, .. } if self.win.ui.onboarding.is_none() => {
@@ -971,10 +985,7 @@ impl<'a> WindowContext<'a> {
     }
 
     fn on_left_press(&mut self) {
-        if let Some(dir) = self.win.resize_direction() {
-            let _ = self.win.window.drag_resize_window(dir);
-            return;
-        }
+        let previous_title_click = self.win.title_bar_click.take();
         if self.shared.native_url_drag.is_some() {
             return;
         }
@@ -987,6 +998,16 @@ impl<'a> WindowContext<'a> {
             }
         }
         let kind = match self.left_press_action() {
+            Some(UiAction::StartWindowDrag) => {
+                let click = TitleBarClick { time: Instant::now(), position: self.win.cursor };
+                if previous_title_click.is_some_and(|previous| click.follows(previous)) {
+                    self.dispatch(UiAction::WindowMaximize);
+                } else {
+                    self.win.title_bar_click = Some(click);
+                    self.dispatch(UiAction::StartWindowDrag);
+                }
+                return;
+            }
             Some(action @ UiAction::ActivateTab(tab)) if self.win.browser.tab(tab).is_some() => {
                 self.dispatch(action);
                 DragKind::Tab(tab)
@@ -1194,6 +1215,7 @@ impl<'a> WindowContext<'a> {
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
                 if matches!(button, MouseButton::Left | MouseButton::Right) =>
             {
+                self.win.title_bar_click = None;
                 if let (Some(o), Some(position)) = (&self.win.overlay, self.win.last_overlay_pos) {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
@@ -2927,19 +2949,10 @@ impl WinState {
 
     fn resize_inset(&self) -> f32 {
         if cfg!(target_os = "windows") && !self.window.is_maximized() && !self.ui.content_fullscreen && self.window.fullscreen().is_none() {
-            6.0
+            imagine_platform::WINDOWS_RESIZE_BORDER as f32
         } else {
             0.0
         }
-    }
-
-    fn resize_direction(&self) -> Option<ResizeDirection> {
-        let inset = self.resize_inset();
-        if inset == 0.0 {
-            return None;
-        }
-        let size = self.window.inner_size().to_logical::<f32>(self.window.scale_factor());
-        imagine_platform::resize_direction(self.cursor.0, self.cursor.1, size.width, size.height, inset, 12.0)
     }
 
     fn frame_interval(&self) -> Duration {
@@ -3037,6 +3050,16 @@ impl WinState {
 mod tests {
     use super::*;
     use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn title_bar_double_click_requires_two_quick_nearby_presses() {
+        let first = TitleBarClick { time: Instant::now(), position: (40.0, 20.0) };
+        let second = |ms, position| TitleBarClick { time: first.time + Duration::from_millis(ms), position };
+        assert!(second(399, (43.0, 24.0)).follows(first));
+        assert!(!second(400, first.position).follows(first));
+        assert!(!second(100, (46.0, 20.0)).follows(first));
+        assert!(!second(100, (45.0, 25.0)).follows(first));
+    }
 
     #[test]
     fn pip_shortcut_is_ignored_while_editing_or_on_repeat() {

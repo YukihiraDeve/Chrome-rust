@@ -2,6 +2,10 @@
 
 use winit::window::{ResizeDirection, Window};
 
+pub const WINDOWS_RESIZE_BORDER: f64 = 6.0;
+// Hauteur des boutons dans la barre d'onglets Windows (imagine-ui).
+const WINDOWS_CAPTION_HEIGHT: f64 = 38.0;
+
 /// Position du pointeur depuis le coin supérieur gauche de l'écran principal.
 /// L'unité est le point AppKit sur macOS et le pixel physique sur Windows.
 pub fn global_cursor_position() -> Option<(f64, f64)> {
@@ -62,6 +66,61 @@ pub fn resize_direction(
         return Some(if west { West } else { East });
     }
     None
+}
+
+/// Détecte les bords exposés et les coins en L du cadre Windows, en pixels logiques.
+pub fn win_nchittest_resize(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    border: f64,
+    corner: f64,
+    top_exclude_right: f64,
+) -> Option<ResizeDirection> {
+    use ResizeDirection::*;
+
+    if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+        return None;
+    }
+
+    let right_corner_top = if top_exclude_right > 0.0 {
+        WINDOWS_CAPTION_HEIGHT
+    } else {
+        0.0
+    };
+    if x >= width - top_exclude_right && y < right_corner_top {
+        return None;
+    }
+
+    let on_left = x < border;
+    let on_right = x >= width - border;
+    let on_top = y < border && x < width - top_exclude_right;
+    let on_bottom = y >= height - border;
+    let near_left = x < corner;
+    let near_right = x >= width - corner;
+    let near_bottom = y >= height - corner;
+
+    if (on_top && near_left) || (on_left && y < corner) {
+        Some(NorthWest)
+    } else if (on_top && near_right) || (on_right && y < right_corner_top + corner) {
+        // La prise droite commence sous les boutons quand ils occupent le coin.
+        Some(NorthEast)
+    } else if (on_bottom && near_left) || (on_left && near_bottom) {
+        Some(SouthWest)
+    } else if (on_bottom && near_right) || (on_right && near_bottom) {
+        Some(SouthEast)
+    } else if on_left {
+        Some(West)
+    } else if on_right {
+        Some(East)
+    } else if on_top {
+        Some(North)
+    } else if on_bottom {
+        Some(South)
+    } else {
+        None
+    }
 }
 
 /// Configure la barre de titre de la fenêtre principale.
@@ -144,6 +203,47 @@ pub fn focus_chrome(window: &Window) {
 mod tests {
     use super::*;
     use ResizeDirection::*;
+
+    #[test]
+    fn windows_resize_uses_only_exposed_edges_and_l_shaped_corners() {
+        let hit = |x, y, exclude| {
+            win_nchittest_resize(x, y, 800.0, 600.0, WINDOWS_RESIZE_BORDER, 16.0, exclude)
+        };
+        for ((x, y), expected) in [
+            ((2.0, 300.0), Some(West)),
+            ((798.0, 300.0), Some(East)),
+            ((400.0, 2.0), Some(North)),
+            ((400.0, 598.0), Some(South)),
+            ((9.0, 2.0), Some(NorthWest)),
+            ((2.0, 9.0), Some(NorthWest)),
+            ((798.0, WINDOWS_CAPTION_HEIGHT + 9.0), Some(NorthEast)),
+            ((9.0, 598.0), Some(SouthWest)),
+            ((2.0, 591.0), Some(SouthWest)),
+            ((791.0, 598.0), Some(SouthEast)),
+            ((798.0, 591.0), Some(SouthEast)),
+            ((400.0, 300.0), None),
+            ((9.0, 9.0), None),
+            ((791.0, 591.0), None),
+            ((-1.0, 300.0), None),
+        ] {
+            assert_eq!(hit(x, y, 138.0), expected, "({x}, {y})");
+        }
+        assert_eq!(hit(791.0, 2.0, 0.0), Some(NorthEast));
+        assert_eq!(hit(798.0, 9.0, 0.0), Some(NorthEast));
+    }
+
+    #[test]
+    fn windows_caption_buttons_keep_their_full_hit_area() {
+        let hit = |x, y| {
+            win_nchittest_resize(x, y, 800.0, 600.0, WINDOWS_RESIZE_BORDER, 16.0, 138.0)
+        };
+        for (x, y) in [(662.0, 0.0), (700.0, 2.0), (798.0, 2.0), (799.0, 37.0)] {
+            assert_eq!(hit(x, y), None, "({x}, {y})");
+        }
+        assert_eq!(hit(661.0, 2.0), Some(North));
+        assert_eq!(hit(799.0, WINDOWS_CAPTION_HEIGHT), Some(NorthEast));
+        assert_eq!(hit(799.0, WINDOWS_CAPTION_HEIGHT + 16.0), Some(East));
+    }
 
     #[test]
     fn detects_corners_edges_and_interior() {

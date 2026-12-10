@@ -1540,6 +1540,7 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
         .with_window_icon(icon)
         .with_inner_size(LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(LogicalSize::new(240.0, 180.0))
+        .with_resizable(true)
         .with_decorations(cfg!(target_os = "macos"))
         .with_transparent(cfg!(target_os = "macos"))
         .with_visible(false);
@@ -1583,6 +1584,7 @@ impl WinState {
             modifiers: Default::default(),
             select_all_field: false,
             cursor: (0.0, 0.0),
+            title_bar_click: None,
             overlay_cursor: (0.0, 0.0),
             last_overlay_pos: None,
             last_frame: None,

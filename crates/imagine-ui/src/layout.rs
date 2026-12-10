@@ -1239,7 +1239,9 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
     p.quad(r(tg.x + 13.0, tg.y + 8.0, 1.5, 16.0), pal.text_secondary, 0.0);
     p.hit(tg, UiAction::ToggleLayout);
     if input.platform == PlatformChrome::Windows {
-        draw_window_controls(p, SIDEBAR_W, 0.0, WIN_BTN_V, TAB_BAR_H);
+        // Les boutons du panneau latéral commencent sous le bord de redimensionnement.
+        let top = input.resize_inset.clamp(0.0, TAB_BAR_H);
+        draw_window_controls(p, SIDEBAR_W, top, WIN_BTN_V, TAB_BAR_H - top);
     }
     tab_bar
 }

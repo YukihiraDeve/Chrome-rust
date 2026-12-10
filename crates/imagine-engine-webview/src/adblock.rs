@@ -124,7 +124,11 @@ if (window === window.top) {
         const style = document.createElement('style');
         style.id = '__imagine-pip-style';
         style.textContent = `
-            html.__imagine-pip-active { background: #000 !important; }
+            html.__imagine-pip-active, html.__imagine-pip-active body {
+                border-radius: 12px !important;
+                overflow: hidden !important;
+                background: #000 !important;
+            }
             html.__imagine-pip-active body * { visibility: hidden !important; }
             html.__imagine-pip-active[data-imagine-pip-ancestor="1"],
             html.__imagine-pip-active [data-imagine-pip-ancestor="1"] {
@@ -143,14 +147,15 @@ if (window === window.top) {
                 container-type: normal !important;
                 content-visibility: visible !important;
                 will-change: auto !important;
-                overflow: visible !important;
                 z-index: auto !important;
                 isolation: auto !important;
                 opacity: 1 !important;
                 mix-blend-mode: normal !important;
                 pointer-events: none !important;
             }
-            html.__imagine-pip-active[data-imagine-pip-ancestor="1"] { overflow: hidden !important; }
+            html.__imagine-pip-active [data-imagine-pip-ancestor="1"]:not(body) {
+                overflow: visible !important;
+            }
             html.__imagine-pip-active video[data-imagine-pip-video="1"] {
                 position: fixed !important;
                 inset: 0 !important;
@@ -163,7 +168,7 @@ if (window === window.top) {
                 margin: 0 !important;
                 padding: 0 !important;
                 border: 0 !important;
-                border-radius: 0 !important;
+                border-radius: 12px !important;
                 transform: none !important;
                 object-fit: contain !important;
                 object-position: center !important;
@@ -179,6 +184,9 @@ if (window === window.top) {
                 z-index: 2147483647;
                 visibility: visible !important;
                 pointer-events: none;
+                overflow: hidden;
+                border-radius: 12px;
+                box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);
             }
         `;
         const host = document.createElement('div');
@@ -639,6 +647,27 @@ mod tests {
         let (rejection, enter) = rejection.split_once("function enter(video)").unwrap();
         assert!(rejection.contains("if (video.getRootNode() !== document) {\n            exit();\n            pipAction('unavailable');"));
         assert!(enter.trim_start().starts_with("{\n        if (rejectShadowVideo(video)) return false;"));
+    }
+
+    #[test]
+    fn floating_pip_uses_rounded_video_and_a_removable_control_frame() {
+        let script = build_init_script(true);
+        let (_, video_style) = script.split_once(r#"video[data-imagine-pip-video="1"] {"#).unwrap();
+        let (video_style, rest) = video_style.split_once('}').unwrap();
+        assert!(video_style.contains("border-radius: 12px !important;"));
+        let (_, host_style) = rest.split_once(r#"div[data-imagine-pip-host="1"] {"#).unwrap();
+        let (host_style, _) = host_style.split_once('}').unwrap();
+        for rule in [
+            "border-radius: 12px;",
+            "box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.22);",
+            "pointer-events: none;",
+        ] {
+            assert!(host_style.contains(rule));
+        }
+        let (_, cleanup) = script.split_once("removeOverlay = () => {").unwrap();
+        let (cleanup, _) = cleanup.split_once("};").unwrap();
+        assert!(cleanup.contains("style.remove();") && cleanup.contains("host.remove();"));
+        assert!(!script.contains("innerHTML"));
     }
 
     #[test]

@@ -40,6 +40,14 @@ const MACOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWeb
 #[cfg(target_os = "windows")]
 const WINDOWS_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,SpareRendererForSitePerProcess";
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+const PIP_CORNER_RADIUS: f64 = 12.0;
+
+#[cfg(any(target_os = "windows", test))]
+fn pip_region_diameter(width: i32, height: i32, scale: f64) -> i32 {
+    ((2.0 * PIP_CORNER_RADIUS * scale).round() as i32).clamp(0, width.min(height).max(0))
+}
+
 /// Conserve une fenêtre native pour les popups et les flux d'authentification.
 pub fn should_allow_popup(url: &str, has_explicit_size: bool) -> bool {
     let url = url.trim();
@@ -436,6 +444,12 @@ impl WebViewHub {
             visible: true,
             content_fullscreen: false,
             pip_floating,
+            #[cfg(target_os = "macos")]
+            saved_masks_to_bounds: None,
+            #[cfg(target_os = "windows")]
+            native_pip_rounded: false,
+            #[cfg(target_os = "windows")]
+            native_pip_rgn_key: None,
             throttled: false,
             loading: true,
             pending_scroll: None,
@@ -607,6 +621,13 @@ pub struct WebViewTabRenderer {
     visible: bool,
     content_fullscreen: bool,
     pip_floating: Rc<Cell<bool>>,
+    // L'IPC et la navigation peuvent remettre `pip_floating` à zéro avant la remise en page.
+    #[cfg(target_os = "macos")]
+    saved_masks_to_bounds: Option<bool>,
+    #[cfg(target_os = "windows")]
+    native_pip_rounded: bool,
+    #[cfg(target_os = "windows")]
+    native_pip_rgn_key: Option<(i32, i32, i32)>,
     throttled: bool,
     loading: bool,
     pending_scroll: Option<f64>,
@@ -724,6 +745,79 @@ impl WebViewTabRenderer {
         self.webview.evaluate_script(js).map_err(other)
     }
 
+    #[cfg(target_os = "macos")]
+    fn sync_native_pip_mask(&mut self, floating: bool) {
+        use wry::WebViewExtMacOS;
+
+        if !floating && self.saved_masks_to_bounds.is_none() {
+            return;
+        }
+        let view = self.webview.webview();
+        if floating {
+            view.setWantsLayer(true);
+        }
+        if let Some(layer) = view.layer() {
+            if floating {
+                self.saved_masks_to_bounds.get_or_insert_with(|| layer.masksToBounds());
+                layer.setCornerRadius(PIP_CORNER_RADIUS);
+                layer.setMasksToBounds(true);
+            } else {
+                layer.setCornerRadius(0.0);
+                layer.setMasksToBounds(self.saved_masks_to_bounds.take().unwrap_or(false));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sync_native_pip_mask(&mut self, floating: bool) {
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+        let hwnd = WebViewExtWindows::hwnd(&self.webview).0;
+        // SAFETY: HWND enfant vivant sur le thread de la WebView. SetWindowRgn
+        // prend possession de la région uniquement en cas de succès.
+        unsafe {
+            if !floating {
+                if self.native_pip_rounded && SetWindowRgn(hwnd, null_mut(), 1) != 0 {
+                    self.native_pip_rounded = false;
+                    self.native_pip_rgn_key = None;
+                }
+                return;
+            }
+
+            let mut rect = RECT::default();
+            if GetClientRect(hwnd, &mut rect) == 0 {
+                return;
+            }
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                return;
+            }
+
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = f64::from(if dpi == 0 { 96 } else { dpi }) / 96.0;
+            let diameter = pip_region_diameter(width, height, scale);
+            let key = (width, height, diameter);
+            if self.native_pip_rgn_key == Some(key) {
+                return;
+            }
+            let region = CreateRoundRectRgn(0, 0, width, height, diameter, diameter);
+            if !region.is_null() {
+                if SetWindowRgn(hwnd, region, 1) == 0 {
+                    DeleteObject(region);
+                    self.native_pip_rgn_key = None;
+                } else {
+                    self.native_pip_rounded = true;
+                    self.native_pip_rgn_key = Some(key);
+                }
+            }
+        }
+    }
+
     fn load_url(&self, url: &str) -> EngineResult<()> {
         let secure = self.https_only.get().then(|| secure_url(url)).flatten();
         let url = secure.as_deref().unwrap_or(url);
@@ -797,20 +891,21 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()> {
-        if !self.bounds_dirty && bounds == self.bounds {
-            return Ok(());
-        }
-        #[cfg(target_os = "macos")]
-        if self.content_fullscreen || self.reattach_view.is_some() {
+        if self.bounds_dirty || bounds != self.bounds {
+            #[cfg(target_os = "macos")]
+            if self.content_fullscreen || self.reattach_view.is_some() {
+                self.bounds = bounds;
+                self.bounds_dirty = true;
+                return Ok(());
+            }
+            self.webview.set_bounds(to_wry_rect(bounds)).map_err(other)?;
             self.bounds = bounds;
-            self.bounds_dirty = true;
-            return Ok(());
+            self.bounds_dirty = false;
         }
-        self.webview
-            .set_bounds(to_wry_rect(bounds))
-            .map_err(other)?;
-        self.bounds = bounds;
-        self.bounds_dirty = false;
+        #[cfg(target_os = "windows")]
+        if self.pip_floating.get() {
+            self.sync_native_pip_mask(true);
+        }
         Ok(())
     }
 
@@ -873,6 +968,8 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn set_pip_overlay(&mut self, floating: bool) {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_native_pip_mask(floating);
         if self.pip_floating.get() == floating {
             return;
         }
@@ -997,6 +1094,15 @@ impl TabRenderer for WebViewTabRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pip_region_diameter_scales_with_dpi_and_fits_the_client_rect() {
+        for (scale, expected) in [(1.0, 24), (1.5, 36), (2.0, 48)] {
+            assert_eq!(pip_region_diameter(384, 216, scale), expected);
+        }
+        assert_eq!(pip_region_diameter(20, 200, 2.0), 20);
+        assert_eq!(pip_region_diameter(384, 16, 1.5), 16);
+    }
 
     #[test]
     fn allows_native_popups_for_authentication_or_an_explicit_size() {
