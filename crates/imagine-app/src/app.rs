@@ -1,6 +1,6 @@
 //! Boucle winit, rendu GPU, overlay Omnibox, actions UI et raccourcis.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use imagine_core::{
     AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
     InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId, UpdateStatus,
 };
-use imagine_engine::Rect;
+use imagine_engine::{PipAction, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
     attach_overlay_window, detach_overlay_window, detect_system_theme, format_bytes, now_ms,
@@ -51,6 +51,10 @@ const TICK_IDLE: Duration = Duration::from_millis(500);
 const TOAST_DURATION: Duration = Duration::from_millis(2400);
 const ZOOM_STEP: f64 = 0.10;
 const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/mascot-256.png");
+
+fn allow_native_shortcut(cmd: &ShortcutCmd, editing: bool, repeat: bool) -> bool {
+    *cmd != ShortcutCmd::TogglePip || !(editing || repeat)
+}
 
 fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
     let Some(rate) = mhz.filter(|&rate| rate >= 30_000).map(u64::from) else {
@@ -286,6 +290,7 @@ struct WinState {
     window: Arc<Window>,
     browser: BrowserState,
     ui: UiState,
+    video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
     select_all_field: bool,
     cursor: (f32, f32),
@@ -301,6 +306,7 @@ struct WinState {
     overlay_opaque: bool,
     omnibox_request: Option<u64>,
     pre_fullscreen: Option<ContentFullscreen>,
+    window_fullscreen: bool,
     // Caches paresseux : remplis uniquement quand la page interne correspondante est ouverte.
     active_bookmarked: bool,
     matching_passwords: Vec<PasswordMeta>,
@@ -381,6 +387,7 @@ impl<'a> WindowContext<'a> {
     /// Hors `imagine://passwords`, plus aucun secret n'est conservé en mémoire.
     fn refresh_page_data(&mut self) {
         self.win.dirty = true;
+        self.win.sync_video_presence();
         if self.win.ui.onboarding.is_some() {
             return;
         }
@@ -456,6 +463,16 @@ impl<'a> WindowContext<'a> {
                     self.reset_active_tab_ui();
                 }
                 TabSideEffect::FullscreenChanged { tab, active } => self.fullscreen_changed(tab, active),
+                TabSideEffect::Pip { tab, action } => self.pip_action(tab, action),
+                TabSideEffect::VideoPresence { tab, present } => {
+                    if present {
+                        self.win.video_tabs.insert(tab);
+                    } else {
+                        self.win.video_tabs.remove(&tab);
+                    }
+                    self.win.sync_video_presence();
+                }
+                TabSideEffect::TabMediaReset(tab) => self.clear_tab_media(tab),
                 TabSideEffect::FindResults { current, total } => {
                     if self.win.ui.find_open && !self.win.ui.find_query.is_empty() {
                         self.win.ui.find_results = Some((current, total));
@@ -491,6 +508,7 @@ impl<'a> WindowContext<'a> {
                     let items = ctxmenu::web_menu(
                         &self.win.browser,
                         self.win.active_bookmarked,
+                        self.win.ui.active_tab_has_video,
                         link_url.as_deref(),
                         selection_text.as_deref(),
                         image_url.as_deref(),
@@ -571,10 +589,19 @@ impl<'a> WindowContext<'a> {
     fn publish_settings(&mut self) {
         let settings = self.win.browser.settings.clone();
         self.win.browser.settings.clone_from(&self.shared.settings);
-        self.shared.tabs.apply_settings(&mut self.win.browser, &settings);
+        self.apply_settings(&settings);
         self.shared.settings = settings;
         self.win.apply_chrome_translucency();
         self.shared.preferences_changed = true;
+    }
+
+    fn apply_settings(&mut self, settings: &AppSettings) {
+        if self.win.browser.settings.adblock_enabled != settings.adblock_enabled {
+            self.stop_current_pip();
+            self.win.video_tabs.clear();
+            self.win.sync_video_presence();
+        }
+        self.shared.tabs.apply_settings(&mut self.win.browser, settings);
     }
 
     fn save_settings(&mut self) {
@@ -600,6 +627,61 @@ impl<'a> WindowContext<'a> {
         self.shared.owner.insert(id, self.win.key);
     }
 
+    fn show_pip_toast(&mut self, message: &'static str) {
+        self.show_toast(message);
+        self.win.ui.dock_toast = true;
+    }
+
+    fn pip_action(&mut self, tab: TabId, action: PipAction) {
+        match action {
+            PipAction::Enter => {
+                if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
+                    self.shared.tabs.exit_pip(tab);
+                } else if self.shared.tabs.enter_pip(&mut self.win.browser, &mut self.win.ui, tab)
+                    && self.win.browser.active_tab == Some(tab)
+                {
+                    self.show_pip_toast("Incrustation vidéo active — changez d'onglet pour la garder affichée");
+                }
+            }
+            PipAction::Exit => self.stop_pip(tab, false),
+            PipAction::Close => self.stop_pip(tab, true),
+            PipAction::FocusTab | PipAction::NextCorner if self.win.ui.pip_tab == Some(tab) => {
+                let action = if action == PipAction::FocusTab { UiAction::FocusPipTab } else { UiAction::CyclePipCorner };
+                self.dispatch(action);
+            }
+            PipAction::FocusTab | PipAction::NextCorner => {}
+            PipAction::Unavailable => self.show_pip_toast("Aucune vidéo détectée sur cette page"),
+        }
+    }
+
+    fn toggle_tab_pip(&mut self, tab: TabId) {
+        if self.win.ui.pip_tab == Some(tab) {
+            self.stop_pip(tab, true);
+        } else if !self.win.ui.content_fullscreen && self.win.browser.tab(tab).is_some() {
+            if self.shared.tabs.request_pip(tab) {
+                self.win.browser.mark_tab_live(tab);
+            } else {
+                self.show_pip_toast("Aucune vidéo détectée sur cette page");
+            }
+        }
+    }
+
+    fn stop_pip(&mut self, tab: TabId, exit: bool) {
+        self.shared.tabs.stop_pip(&mut self.win.browser, &mut self.win.ui, tab, exit);
+    }
+
+    fn stop_current_pip(&mut self) {
+        if let Some(tab) = self.win.ui.pip_tab {
+            self.stop_pip(tab, true);
+        }
+    }
+
+    fn clear_tab_media(&mut self, tab: TabId) {
+        self.stop_pip(tab, true);
+        self.win.video_tabs.remove(&tab);
+        self.win.sync_video_presence();
+    }
+
     fn fullscreen_changed(&mut self, tab: TabId, active: bool) {
         if self.win.ui.onboarding.is_some() {
             return;
@@ -618,6 +700,7 @@ impl<'a> WindowContext<'a> {
             return;
         }
 
+        self.stop_current_pip();
         self.win.close_popups();
         self.win.destroy_overlay();
         if self.win.ui.find_open {
@@ -683,9 +766,10 @@ impl<'a> WindowContext<'a> {
         if self.win.browser.active_tab == Some(id) {
             self.leave_fullscreen(true);
         }
-        if !self.shared.tabs.close(&mut self.win.browser, id, now) {
+        if !self.shared.tabs.close(&mut self.win.browser, &mut self.win.ui, id, now) {
             return;
         }
+        self.win.video_tabs.remove(&id);
         self.shared.owner.remove(&id);
         // BrowserState crée un nouvel onglet quand le dernier est fermé.
         if let Some(active) = self.win.browser.active_tab {
@@ -693,6 +777,7 @@ impl<'a> WindowContext<'a> {
         }
         self.win.ui.reader_scroll_y = 0.0;
         self.win.ui.page_scroll_y = 0.0;
+        self.win.sync_video_presence();
     }
 
     // ---------- Boucle ----------
@@ -1040,7 +1125,9 @@ impl<'a> WindowContext<'a> {
                 self.shared.bookmarks.iter().find(|b| b.id == id)
                     .map_or_else(Vec::new, |b| bookmark_items(id, &b.url))
             }
-            Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => ctxmenu::tab_menu(&self.win.browser, id, other_windows),
+            Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => {
+                ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
+            }
             Some(UiAction::OpenOmnibox | UiAction::DragCurrentUrl) => ctxmenu::omnibox_menu(&self.win.browser),
             Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.win.browser, &url),
             _ if manager && !selection.is_empty() => ctxmenu::bookmarks_selection_menu(selection.len()),
@@ -1267,7 +1354,9 @@ impl<'a> WindowContext<'a> {
             return;
         }
         let mut translated = None;
-        if let Some(cmd) = map_shortcut_event(event, self.win.modifiers) {
+        if let Some(cmd) = map_shortcut_event(event, self.win.modifiers)
+            .filter(|cmd| allow_native_shortcut(cmd, editing, event.repeat))
+        {
             if editing && matches!(cmd, ShortcutCmd::Back | ShortcutCmd::Forward) {
                 // Cmd+←/→ : début / fin de ligne dans l'éditeur (standard macOS).
                 if matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
@@ -1324,6 +1413,7 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::Forward => UiAction::GoForward,
             ShortcutCmd::ToggleLayout => UiAction::ToggleLayout,
             ShortcutCmd::ToggleReader => UiAction::ToggleReaderMode,
+            ShortcutCmd::TogglePip => UiAction::TogglePip,
             ShortcutCmd::OpenMemory => UiAction::OpenInternalPage(InternalPage::Memory),
             ShortcutCmd::ToggleBookmark => UiAction::OpenBookmarkPopover,
             ShortcutCmd::OpenHistory => UiAction::OpenInternalPage(InternalPage::History),
@@ -1661,11 +1751,14 @@ impl<'a> WindowContext<'a> {
         }
         self.leave_fullscreen(true);
         if self.win.browser.navigate_active(raw, now_ms()).is_some() {
+            if let Some(tab) = self.win.browser.active_tab {
+                self.win.video_tabs.remove(&tab);
+            }
             self.clear_internal_editors();
             self.win.ui.reader_scroll_y = 0.0;
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.find_results = None;
-            self.shared.tabs.apply_navigation(&mut self.win.browser);
+            self.shared.tabs.apply_navigation(&mut self.win.browser, &mut self.win.ui);
             if self.win.browser.active_tab_meta().is_some_and(|t| t.engine != EngineKind::Native) {
                 self.win.ui.load_progress = 0.12;
                 self.win.load_started_at = Some(Instant::now());
@@ -1908,10 +2001,24 @@ impl<'a> WindowContext<'a> {
                 let id = meta.id;
                 self.leave_fullscreen(true);
                 if self.win.browser.switch_active_engine(target) {
+                    self.clear_tab_media(id);
                     self.shared.tabs.drop_tab(id);
                     self.win.ui.reader_scroll_y = 0.0;
                 }
             }
+            UiAction::TogglePip => {
+                if let Some(tab) = self.win.browser.active_tab {
+                    self.toggle_tab_pip(tab);
+                }
+            }
+            UiAction::ToggleTabPip(tab) => self.toggle_tab_pip(tab),
+            UiAction::ClosePip => self.stop_current_pip(),
+            UiAction::FocusPipTab => {
+                if let Some(tab) = self.win.ui.pip_tab {
+                    self.activate(tab);
+                }
+            }
+            UiAction::CyclePipCorner => self.win.ui.pip_corner = self.win.ui.pip_corner.next(),
             UiAction::HibernateTab(id) => {
                 self.shared.tabs.hibernate(&mut self.win.browser, id);
             }
@@ -2118,8 +2225,16 @@ impl<'a> WindowContext<'a> {
                 if self.win.browser.active_tab != Some(id) && self.win.browser.tab(id).is_some() {
                     self.leave_fullscreen(true);
                 }
+                if let Some(tab) = self.win.ui.pip_tab {
+                    if tab != id && self.win.browser.tab(id).is_some()
+                        && self.win.browser.tab(tab).is_some_and(|t| !t.protection.pinned)
+                    {
+                        self.stop_pip(tab, true);
+                    }
+                }
                 let closed = self.win.browser.close_other_tabs(id, now);
                 for c in closed {
+                    self.win.video_tabs.remove(&c);
                     self.shared.tabs.drop_tab(c);
                     self.shared.owner.remove(&c);
                 }
@@ -2207,6 +2322,7 @@ impl<'a> WindowContext<'a> {
             UiAction::HoverMainSubmenu(submenu) => self.win.ui.set_hovered_action(Some(UiAction::HoverMainSubmenu(submenu))),
             UiAction::KeepSubmenuOpen => {}
             UiAction::ToggleWindowFullscreen => {
+                self.stop_current_pip();
                 let mode = self.win.window.fullscreen().is_none()
                     .then_some(winit::window::Fullscreen::Borderless(None));
                 self.win.window.set_fullscreen(mode);
@@ -2567,6 +2683,12 @@ impl<'a> WindowContext<'a> {
 
     fn redraw(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         self.win.dirty = false;
+        let window_fullscreen = self.win.window.fullscreen().is_some();
+        if window_fullscreen != self.win.window_fullscreen {
+            self.win.window_fullscreen = window_fullscreen;
+            self.stop_current_pip();
+        }
+        self.win.sync_video_presence();
         let size = self.win.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -2584,13 +2706,20 @@ impl<'a> WindowContext<'a> {
         let onboarding = self.win.ui.onboarding.is_some();
         let wants_overlay = !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
         let active_is_webview = !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
-        let drag_overlay = !onboarding && self.win.ui.bookmark_drag.is_some() && !wants_overlay;
-        let use_window = (wants_overlay || drag_overlay) && active_is_webview && !self.win.overlay_failed;
-        let mut inline = !use_window;
+        let drag_overlay = !onboarding && !self.win.ui.content_fullscreen
+            && self.win.ui.bookmark_drag.is_some() && !wants_overlay;
+        let overlay_requested = wants_overlay || drag_overlay;
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
         }
-        let mut out = self.build(inline, w, h);
+        let mut out = self.build(false, w, h);
+        let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
+        let pip_visible = pip_target.is_some();
+        let use_window = use_overlay_window(overlay_requested, active_is_webview, pip_visible, self.win.overlay_failed);
+        let mut inline = !use_window;
+        if inline && overlay_requested {
+            out = self.build(true, w, h);
+        }
 
         if use_window {
             let was_opaque = self.win.overlay_opaque;
@@ -2619,13 +2748,13 @@ impl<'a> WindowContext<'a> {
         }
 
         // Repli inline (échec de création de la fenêtre overlay) : la WebView native couvrirait l'overlay.
-        let hide = (wants_overlay || drag_overlay) && active_is_webview && inline;
-        let key = self.win.key;
-        let owner = &self.shared.owner;
+        let hide = overlay_requested && (active_is_webview || pip_visible) && inline;
+        if hide {
+            pip_target = None;
+        }
         if !onboarding {
             self.shared.tabs.sync_active(
-                &mut self.win.browser, &self.win.window, out.content_rect, hide, self.win.is_private,
-                |id| owner.get(&id) == Some(&key),
+                &mut self.win.browser, &self.win.window, out.content_rect, pip_target, hide, self.win.is_private,
             );
         }
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
@@ -2773,7 +2902,29 @@ impl<'a> WindowContext<'a> {
     }
 }
 
+fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(TabId, Rect)> {
+    let tab = ui.pip_tab?;
+    if browser.active_tab == Some(tab) || !browser.tab(tab).is_some_and(|t| t.engine == EngineKind::WebView)
+        || ui.content_fullscreen || ui.onboarding.is_some()
+    {
+        return None;
+    }
+    let rect = imagine_ui::pip_rect(content, ui.pip_corner);
+    (rect.width > 0.0 && rect.height > 0.0).then_some((tab, rect))
+}
+
+fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: bool, failed: bool) -> bool {
+    requested && (active_is_webview || pip_visible) && !failed
+}
+
 impl WinState {
+    fn sync_video_presence(&mut self) {
+        self.video_tabs.retain(|&id| self.browser.tab(id).is_some_and(|t| {
+            t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated
+        }));
+        self.ui.active_tab_has_video = self.browser.active_tab.is_some_and(|id| self.video_tabs.contains(&id));
+    }
+
     fn resize_inset(&self) -> f32 {
         if cfg!(target_os = "windows") && !self.window.is_maximized() && !self.ui.content_fullscreen && self.window.fullscreen().is_none() {
             6.0
@@ -2886,6 +3037,37 @@ impl WinState {
 mod tests {
     use super::*;
     use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn pip_shortcut_is_ignored_while_editing_or_on_repeat() {
+        assert!(!allow_native_shortcut(&ShortcutCmd::TogglePip, true, false));
+        assert!(!allow_native_shortcut(&ShortcutCmd::TogglePip, false, true));
+        assert!(allow_native_shortcut(&ShortcutCmd::TogglePip, false, false));
+        assert!(allow_native_shortcut(&ShortcutCmd::OpenOmnibox, true, true));
+    }
+
+    #[test]
+    fn floating_pip_uses_an_overlay_window_even_above_native_content() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        let source = browser.open_url_in_new_tab("https://example.com/video", 1);
+        let mut ui = UiState { pip_tab: Some(source), ..UiState::default() };
+        let content = Rect { x: 0.0, y: 100.0, width: 1000.0, height: 650.0 };
+        assert!(pip_target(&browser, &ui, content).is_none());
+
+        browser.open_new_tab(2);
+        assert_eq!(browser.active_tab_meta().unwrap().engine, EngineKind::Native);
+        let target = pip_target(&browser, &ui, content);
+        assert_eq!(target.map(|(tab, _)| tab), Some(source));
+        assert!(use_overlay_window(true, false, target.is_some(), false));
+        assert!(!use_overlay_window(true, false, target.is_some(), true));
+        assert!(!use_overlay_window(false, false, target.is_some(), false));
+        ui.content_fullscreen = true;
+        assert!(pip_target(&browser, &ui, content).is_none());
+
+        ui.content_fullscreen = false;
+        browser.close_tab(source, 3);
+        assert!(pip_target(&browser, &ui, content).is_none());
+    }
 
     #[test]
     fn frame_intervals_follow_the_monitor_refresh_rate() {

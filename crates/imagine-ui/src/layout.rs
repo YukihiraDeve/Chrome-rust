@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use imagine_core::{
     extract_monogram, Bookmark, BookmarkFolder, BrowserState, DownloadItem, EngineKind, InternalPage,
-    LayoutMode, Lifecycle, PasswordMeta, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
+    LayoutMode, Lifecycle, PasswordMeta, PipCorner, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::{Rect, ReaderDocument};
@@ -28,6 +28,7 @@ const PROGRESS_H: f32 = 2.5;
 const DOTS_W: f32 = 30.0;
 const READER_W: f32 = 72.0;
 const ZOOM_W: f32 = 54.0;
+const PIP_SPACE: f32 = 32.0;
 const UPDATE_W: f32 = 116.0;
 const UPDATE_H: f32 = 28.0;
 const UPDATE_GAP: f32 = 8.0;
@@ -127,13 +128,36 @@ impl FrameOutput {
     }
 }
 
+/// Rectangle de l'incrustation, en coordonnées logiques dans la zone de contenu.
+pub fn pip_rect(content: Rect, corner: PipCorner) -> Rect {
+    if content.width < 180.0 || content.height < 110.0 {
+        return Rect::default();
+    }
+    const MARGIN: f32 = 16.0;
+    const ASPECT: f32 = 16.0 / 9.0;
+    let available_w = content.width - 2.0 * MARGIN;
+    let available_h = content.height - 2.0 * MARGIN;
+    // Utiliser toute la place autorisée garantit 160 × 90 dès que les deux plafonds le permettent.
+    let width = 384.0_f32.min(0.45 * available_w).min(0.45 * available_h * ASPECT);
+    let height = width / ASPECT;
+    let x = match corner {
+        PipCorner::BottomLeft | PipCorner::TopLeft => content.x + MARGIN,
+        PipCorner::BottomRight | PipCorner::TopRight => content.x + content.width - MARGIN - width,
+    };
+    let y = match corner {
+        PipCorner::TopLeft | PipCorner::TopRight => content.y + MARGIN,
+        PipCorner::BottomLeft | PipCorner::BottomRight => content.y + content.height - MARGIN - height,
+    };
+    r(x, y, width, height)
+}
+
 /// Rectangle de la barre d'adresse en mode Horizontal (centrée entre boutons gauche et contrôles droite).
 pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
     address_bar_rect_ex(width, show_reader, false, false, false, 0.0)
 }
 
-fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool, show_home: bool, show_downloads: bool, update_space: f32) -> Rect {
-    let right = toolbar_menu_rect(width).x - update_space
+fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool, show_home: bool, show_downloads: bool, reserved_right: f32) -> Rect {
+    let right = toolbar_menu_rect(width).x - reserved_right
         - if show_downloads { 32.0 } else { 0.0 }
         - if show_zoom && width >= 560.0 { ZOOM_W + 8.0 } else { 0.0 }
         - if show_reader && width >= 560.0 { READER_W + 8.0 } else { 0.0 };
@@ -840,14 +864,21 @@ fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, c
     }
     p.hit(rc, action);
 
-    if rc.width >= 22.0 {
+    let is_pip = input.ui.pip_tab == Some(tab.id);
+    if compact && is_pip && rc.width >= 14.0 {
+        let icon_x = if show_close { 4.0 } else { (rc.width - 14.0) / 2.0 };
+        draw_pip_icon(p, rc.x + icon_x, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent);
+    } else if rc.width >= 22.0 {
         let icon_x = if !compact { 10.0 } else if show_close { 4.0 } else { (rc.width - 16.0) / 2.0 };
         tab_icon(p, tab, r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0));
     }
     if !compact {
-        let title_w = (rc.width - 60.0).max(0.0);
+        let title_w = (rc.width - if is_pip { 78.0 } else { 60.0 }).max(0.0);
         let color = if active { pal.text_primary } else { pal.text_secondary };
         p.label(r(rc.x + 34.0, rc.y, title_w, rc.height), &truncate(&tab_title(tab), (title_w / 7.0) as usize), 12.5, color);
+        if is_pip {
+            draw_pip_icon(p, rc.x + rc.width - 41.0, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent);
+        }
     }
     if show_close {
         let right = if compact { 22.0 } else { 24.0 };
@@ -1048,6 +1079,12 @@ fn draw_update_pill(p: &mut Painter, rc: Rect, status: &UpdateStatus) {
     }
 }
 
+fn draw_pip_icon(p: &mut Painter, x: f32, y: f32, width: f32, height: f32, color: Color) {
+    p.push_quad(Quad::rounded(x, y, width, height, Color::TRANSPARENT, 2.0).with_border(color, 1.0));
+    let inset = (height / 2.0).floor();
+    p.quad(r(x + width - inset - 2.0, y + height - inset - 2.0, inset, inset), color, 0.0);
+}
+
 fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let pal = p.pal;
     p.quad(r(0.0, TAB_BAR_H, w, TOOLBAR_H), pal.toolbar_bg, 0.0);
@@ -1060,6 +1097,10 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     }
 
     let tab = input.browser.active_tab_meta();
+    let active_is_pip = tab.is_some_and(|t| input.ui.pip_tab == Some(t.id));
+    let show_pip = w >= 460.0
+        && tab.is_some_and(|t| t.engine == EngineKind::WebView)
+        && (input.ui.active_tab_has_video || active_is_pip);
     let show_reader = shows_reader(tab) && w >= 560.0;
     let zoomed = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01 && w >= 560.0);
     if show_home {
@@ -1068,7 +1109,8 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let update = &input.ui.update_status;
     let show_update = update.has_actionable_update() && w >= 500.0;
     let update_space = if show_update { UPDATE_W + UPDATE_GAP } else { 0.0 };
-    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some(), show_home, show_downloads, update_space);
+    let reserved_right = update_space + if show_pip { PIP_SPACE } else { 0.0 };
+    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some(), show_home, show_downloads, reserved_right);
     draw_address_bar(p, input, bar);
 
     // Contrôles ancrés au bord droit.
@@ -1101,6 +1143,17 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
         let c = if active { pal.accent_bright } else { pal.text_secondary };
         p.centered(rc, "Lecture", 12.0, c, FontWeight::Medium);
         p.hit(rc, UiAction::ToggleReaderMode);
+        left_edge = rc.x;
+    }
+    if show_pip {
+        let action = UiAction::TogglePip;
+        let rc = r(left_edge - PIP_SPACE, dots.y, 28.0, dots.height);
+        if p.is_hovered(&action) {
+            p.quad(rc, pal.surface_hover, 7.0);
+        }
+        let color = if active_is_pip { pal.accent } else { pal.text_secondary };
+        draw_pip_icon(p, rc.x + 5.0, rc.y + 8.0, 18.0, 12.0, color);
+        p.hit(rc, action);
     }
 
     // Barre de progression façon Safari.

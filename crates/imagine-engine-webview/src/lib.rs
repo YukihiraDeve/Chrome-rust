@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crossbeam_channel::Sender;
 use imagine_core::{AppSettings, EngineKind, FontSizeSetting, SafeBrowsingMode, TabId};
 use imagine_engine::{
-    Composition, EngineError, EngineEvent, EngineResult, NavRequest, ReaderDocument, Rect,
+    Composition, EngineError, EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument, Rect,
     TabRenderer, ThrottleOutcome,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -288,6 +288,9 @@ impl WebViewHub {
         let https_only = Rc::new(Cell::new(require_https(settings)));
         let nav_https_only = Rc::clone(&https_only);
         let popup_https_only = Rc::clone(&https_only);
+        let pip_floating = Rc::new(Cell::new(false));
+        let pip_ipc = Rc::clone(&pip_floating);
+        let pip_load = Rc::clone(&pip_floating);
 
         let tx_ipc = event_tx.clone();
         let tx_title = event_tx.clone();
@@ -307,6 +310,9 @@ impl WebViewHub {
             .with_initialization_script_for_main_only(document_preferences(settings.font_size, settings.do_not_track), true)
             .with_ipc_handler(move |req| {
                 if let Some(msg) = parse_ipc_message(req.body()) {
+                    if msg == IpcMessage::Pip(PipAction::Exit) {
+                        pip_ipc.set(false);
+                    }
                     let _ = tx_ipc.send(msg.into_event(tab));
                 }
             })
@@ -320,6 +326,7 @@ impl WebViewHub {
                 match ev {
                     PageLoadEvent::Started => {
                         if !noisy {
+                            pip_load.set(false);
                             let _ =
                                 tx_load.send(EngineEvent::LoadStateChanged { tab, loading: true });
                         }
@@ -428,6 +435,7 @@ impl WebViewHub {
             bounds_dirty: false,
             visible: true,
             content_fullscreen: false,
+            pip_floating,
             throttled: false,
             loading: true,
             pending_scroll: None,
@@ -598,6 +606,7 @@ pub struct WebViewTabRenderer {
     bounds_dirty: bool,
     visible: bool,
     content_fullscreen: bool,
+    pip_floating: Rc<Cell<bool>>,
     throttled: bool,
     loading: bool,
     pending_scroll: Option<f64>,
@@ -816,6 +825,79 @@ impl TabRenderer for WebViewTabRenderer {
         self.webview.set_visible(visible).map_err(other)?;
         self.visible = visible;
         Ok(())
+    }
+
+    fn raise_to_top(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            use objc2_app_kit::{NSView, NSWindowOrderingMode};
+            use wry::WebViewExtMacOS;
+
+            let view = self.webview.webview();
+            let view: &NSView = &view;
+            // SAFETY: La hiérarchie AppKit est consultée sur son thread principal.
+            if let Some(parent) = unsafe { view.superview() } {
+                if parent.subviews().lastObject().is_some_and(|last| std::ptr::eq(&*last, view)) {
+                    return;
+                }
+                parent.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, None);
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindow, SetWindowPos, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            };
+
+            let controller = self.webview.controller();
+            let mut parent = Default::default();
+            // SAFETY: Le contrôleur vit sur le thread de la WebView. Le handle est
+            // utilisé immédiatement, et SetWindowPos échoue si la fenêtre n'existe plus.
+            unsafe {
+                if controller.ParentWindow(&mut parent).is_ok() && !parent.0.is_null() {
+                    if GetWindow(parent.0, GW_HWNDPREV).is_null() {
+                        return;
+                    }
+                    SetWindowPos(
+                        parent.0,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    fn set_pip_overlay(&mut self, floating: bool) {
+        if self.pip_floating.get() == floating {
+            return;
+        }
+        let script = if floating {
+            "window.__imaginePip && window.__imaginePip.setFloating(true)"
+        } else {
+            "window.__imaginePip && window.__imaginePip.setFloating(false)"
+        };
+        match self.eval(script) {
+            Ok(()) => self.pip_floating.set(floating),
+            Err(e) => tracing::warn!("affichage de la vidéo PiP : {e}"),
+        }
+    }
+
+    fn request_pip(&mut self) {
+        if let Err(e) = self.eval("window.__imaginePip && window.__imaginePip.request()") {
+            tracing::warn!("demande PiP : {e}");
+        }
+    }
+
+    fn exit_pip(&mut self) {
+        self.pip_floating.set(false);
+        if let Err(e) = self.eval("window.__imaginePip && window.__imaginePip.exit()") {
+            tracing::warn!("fermeture PiP : {e}");
+        }
     }
 
     fn exit_fullscreen(&mut self) -> EngineResult<()> {

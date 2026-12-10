@@ -95,6 +95,303 @@ const pl = () => Array.from(document.querySelectorAll('video,audio')).some(m => 
 var la=null,au=function(){var p=pl();if(p!==la){la=p;P({type:'audio',playing:p})}};
 ['play','playing','pause','ended','volumechange','emptied'].forEach(function(n){document.addEventListener(n,function(e){var t=e.target;if(t&&(t.tagName==='VIDEO'||t.tagName==='AUDIO'))setTimeout(au,0)},true)});
 window.addEventListener('pageshow', au);
+if (window === window.top) {
+    let pipVideo = null;
+    let removeOverlay = null;
+    let videoPresent = null;
+    let presenceTimer = null;
+    const pipAction = action => P({type: 'pip', action});
+    const hasVideo = video => video.readyState >= 1 || !!video.currentSrc ||
+        !!video.src || video.videoWidth > 0 || !video.paused;
+    const pipWindow = {width: 384, height: 216, addEventListener() {}, removeEventListener() {}};
+
+    function setFloating(on) {
+        if (!on) {
+            removeOverlay?.();
+            removeOverlay = null;
+            return;
+        }
+        const video = pipVideo;
+        const body = document.body;
+        if (!video || !video.isConnected || !body) {
+            if (pipVideo) exit();
+            else pipAction('exit');
+            return;
+        }
+        if (rejectShadowVideo(video) || removeOverlay) return;
+
+        const root = document.documentElement;
+        const style = document.createElement('style');
+        style.id = '__imagine-pip-style';
+        style.textContent = `
+            html.__imagine-pip-active { background: #000 !important; }
+            html.__imagine-pip-active body * { visibility: hidden !important; }
+            html.__imagine-pip-active[data-imagine-pip-ancestor="1"],
+            html.__imagine-pip-active [data-imagine-pip-ancestor="1"] {
+                visibility: visible !important;
+                position: static !important;
+                transform: none !important;
+                translate: none !important;
+                rotate: none !important;
+                scale: none !important;
+                filter: none !important;
+                backdrop-filter: none !important;
+                perspective: none !important;
+                clip-path: none !important;
+                mask: none !important;
+                contain: none !important;
+                container-type: normal !important;
+                content-visibility: visible !important;
+                will-change: auto !important;
+                overflow: visible !important;
+                z-index: auto !important;
+                isolation: auto !important;
+                opacity: 1 !important;
+                mix-blend-mode: normal !important;
+                pointer-events: none !important;
+            }
+            html.__imagine-pip-active[data-imagine-pip-ancestor="1"] { overflow: hidden !important; }
+            html.__imagine-pip-active video[data-imagine-pip-video="1"] {
+                position: fixed !important;
+                inset: 0 !important;
+                width: 100vw !important;
+                height: 100vh !important;
+                max-width: 100vw !important;
+                max-height: 100vh !important;
+                min-width: 0 !important;
+                min-height: 0 !important;
+                margin: 0 !important;
+                padding: 0 !important;
+                border: 0 !important;
+                border-radius: 0 !important;
+                transform: none !important;
+                object-fit: contain !important;
+                object-position: center !important;
+                background: #000 !important;
+                z-index: 2147483646 !important;
+                visibility: visible !important;
+                opacity: 1 !important;
+                pointer-events: auto !important;
+            }
+            html.__imagine-pip-active div[data-imagine-pip-host="1"] {
+                position: fixed;
+                inset: 0;
+                z-index: 2147483647;
+                visibility: visible !important;
+                pointer-events: none;
+            }
+        `;
+        const host = document.createElement('div');
+        host.setAttribute('data-imagine-pip-host', '1');
+        const shadow = host.attachShadow({mode: 'closed'});
+        const controlsStyle = document.createElement('style');
+        controlsStyle.textContent = `
+            div {
+                position: absolute;
+                right: 8px;
+                bottom: 8px;
+                display: flex;
+                gap: 4px;
+                padding: 4px;
+                border-radius: 8px;
+                background: rgba(0, 0, 0, .75);
+                opacity: 0;
+                pointer-events: none;
+                transition: opacity .15s;
+            }
+            div[data-visible], div:focus-within { opacity: 1; pointer-events: auto; }
+            button {
+                appearance: none;
+                min-width: 32px;
+                min-height: 30px;
+                padding: 2px;
+                border: 0;
+                border-radius: 4px;
+                background: transparent;
+                color: white;
+                font: 16px system-ui, sans-serif;
+                cursor: pointer;
+            }
+            button:hover, button:focus-visible { background: #ffffff33; }
+        `;
+        const bar = document.createElement('div');
+        const togglePlayback = () => {
+            if (video.paused) video.play().catch(() => {});
+            else video.pause();
+        };
+        const labelButton = (button, icon, label) => {
+            button.textContent = icon;
+            button.title = label;
+            button.setAttribute('aria-label', label);
+        };
+        const addButton = (icon, label, action) => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            labelButton(button, icon, label);
+            button.addEventListener('click', event => {
+                event.stopPropagation();
+                action();
+            });
+            bar.appendChild(button);
+            return button;
+        };
+        const playback = addButton('▶', 'Lecture', togglePlayback);
+        const volume = addButton('🔊', 'Couper le son', () => { video.muted = !video.muted; });
+        addButton('↻', 'Changer de coin', () => pipAction('corner'));
+        addButton('↗', 'Retour à l’onglet', () => pipAction('focus-tab'));
+        addButton('×', 'Fermer PiP', () => pipAction('close'));
+        shadow.appendChild(controlsStyle);
+        shadow.appendChild(bar);
+
+        const handlers = new AbortController();
+        const options = {signal: handlers.signal};
+        const refreshPlayback = () => video.paused ? labelButton(playback, '▶', 'Lecture') :
+            labelButton(playback, '⏸', 'Pause');
+        const refreshVolume = () => video.muted ? labelButton(volume, '🔇', 'Rétablir le son') :
+            labelButton(volume, '🔊', 'Couper le son');
+        for (const event of ['play', 'pause', 'ended', 'emptied']) {
+            video.addEventListener(event, refreshPlayback, options);
+        }
+        video.addEventListener('volumechange', refreshVolume, options);
+        refreshPlayback();
+        refreshVolume();
+
+        const showControls = () => bar.setAttribute('data-visible', '');
+        root.addEventListener('pointerenter', showControls, options);
+        root.addEventListener('pointerleave', () => bar.removeAttribute('data-visible'), options);
+        if (root.matches(':hover')) showControls();
+
+        // Attend un éventuel double-clic avant de modifier la lecture.
+        let clickTimer;
+        const interceptVideoClick = event => {
+            if (event.target !== video) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            clearTimeout(clickTimer);
+            if (event.type === 'dblclick') pipAction('focus-tab');
+            else if (event.detail <= 1) clickTimer = setTimeout(togglePlayback, 300);
+        };
+        window.addEventListener('click', interceptVideoClick, {...options, capture: true});
+        window.addEventListener('dblclick', interceptVideoClick, {...options, capture: true});
+
+        const ancestors = [];
+        for (let parent = video.parentElement; parent; parent = parent.parentElement) {
+            parent.setAttribute('data-imagine-pip-ancestor', '1');
+            ancestors.push(parent);
+        }
+        (document.head || root).appendChild(style);
+        body.appendChild(host);
+        video.setAttribute('data-imagine-pip-video', '1');
+        root.classList.add('__imagine-pip-active');
+        removeOverlay = () => {
+            handlers.abort();
+            clearTimeout(clickTimer);
+            root.classList.remove('__imagine-pip-active');
+            video.removeAttribute('data-imagine-pip-video');
+            for (const parent of ancestors) parent.removeAttribute('data-imagine-pip-ancestor');
+            style.remove();
+            host.remove();
+        };
+    }
+
+    function exit() {
+        if (!pipVideo) return;
+        const video = pipVideo;
+        setFloating(false);
+        pipVideo = null;
+        video.dispatchEvent(new Event('leavepictureinpicture'));
+        pipAction('exit');
+    }
+
+    function rejectShadowVideo(video) {
+        if (video.getRootNode() !== document) {
+            exit();
+            pipAction('unavailable');
+            return true;
+        }
+        return false;
+    }
+
+    function enter(video) {
+        if (rejectShadowVideo(video)) return false;
+        if (pipVideo === video) return true;
+        const previous = pipVideo;
+        const floating = removeOverlay !== null;
+        setFloating(false);
+        pipVideo = video;
+        if (previous) previous.dispatchEvent(new Event('leavepictureinpicture'));
+        if (floating) setFloating(true);
+        if (pipVideo !== video) return false;
+        video.dispatchEvent(new Event('enterpictureinpicture'));
+        if (pipVideo === video) pipAction('enter');
+        return true;
+    }
+
+    function request() {
+        let best;
+        let bestPlaying = false;
+        let bestArea = 0;
+        let bestReady = false;
+        for (const video of document.querySelectorAll('video')) {
+            if (!hasVideo(video)) continue;
+            const playing = !video.paused && !video.ended;
+            const rect = video.getBoundingClientRect();
+            const area = getComputedStyle(video).visibility === 'visible' ? rect.width * rect.height : 0;
+            const ready = video.readyState >= 1;
+            const betterSize = area > bestArea || (area === bestArea && ready && !bestReady);
+            if (!best || (playing && !bestPlaying) || (playing === bestPlaying && betterSize)) {
+                best = video;
+                bestPlaying = playing;
+                bestArea = area;
+                bestReady = ready;
+            }
+        }
+        if (best) enter(best);
+        else pipAction('unavailable');
+    }
+
+    const reportVideoPresence = () => {
+        presenceTimer = null;
+        if (pipVideo && !pipVideo.isConnected) exit();
+        else if (pipVideo) rejectShadowVideo(pipVideo);
+        const present = Array.from(document.querySelectorAll('video')).some(hasVideo);
+        if (present !== videoPresent) {
+            videoPresent = present;
+            P({type: 'video', present});
+        }
+    };
+    const schedulePresence = () => {
+        if (presenceTimer === null) presenceTimer = setTimeout(reportVideoPresence, 100);
+    };
+    for (const event of ['play', 'loadedmetadata', 'emptied', 'ended']) {
+        document.addEventListener(event, e => {
+            if (e.target.tagName === 'VIDEO') schedulePresence();
+        }, true);
+    }
+    new MutationObserver(schedulePresence).observe(document, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ['src'],
+    });
+    schedulePresence();
+    window.addEventListener('pageshow', schedulePresence);
+    window.addEventListener('pagehide', () => {
+        exit();
+        clearTimeout(presenceTimer);
+        presenceTimer = null;
+        videoPresent = null;
+    });
+
+    Object.defineProperty(Document.prototype, 'pictureInPictureEnabled', {get: () => true, configurable: true});
+    Object.defineProperty(Document.prototype, 'pictureInPictureElement', {get: () => pipVideo, configurable: true});
+    HTMLVideoElement.prototype.requestPictureInPicture = function() {
+        if (enter(this)) return Promise.resolve(pipWindow);
+        return Promise.reject(new DOMException('Picture-in-Picture is unavailable for this video.', 'NotSupportedError'));
+    };
+    Document.prototype.exitPictureInPicture = function() {
+        exit();
+        return Promise.resolve();
+    };
+    window.__imaginePip = {request, setFloating, exit};
+}
 const dirtyFields = new Set();
 let dirty = false;
 const reportDirty = () => {
@@ -318,6 +615,33 @@ mod tests {
     }
 
     #[test]
+    fn pip_bridge_and_video_presence_are_scoped_to_the_top_frame() {
+        let (_, guarded) = BASE_SCRIPT.split_once("if (window === window.top) {").unwrap();
+        let (pip, _) = guarded.split_once("\n}\nconst dirtyFields").unwrap();
+        for hook in [
+            "P({type: 'video', present})",
+            "HTMLVideoElement.prototype.requestPictureInPicture = function()",
+            "window.__imaginePip = {request, setFloating, exit}",
+        ] {
+            assert!(pip.contains(hook), "{hook}");
+        }
+    }
+
+    #[test]
+    fn pip_rejects_shadow_videos_and_reports_failed_floating() {
+        let (_, floating) = BASE_SCRIPT.split_once("function setFloating(on)").unwrap();
+        let (guards, _) = floating.split_once("const style =").unwrap();
+        assert!(guards.contains("if (!video || !video.isConnected || !body) {"));
+        assert!(guards.contains("if (pipVideo) exit();\n            else pipAction('exit');"));
+        assert!(guards.contains("if (rejectShadowVideo(video) || removeOverlay) return;"));
+
+        let (_, rejection) = BASE_SCRIPT.split_once("function rejectShadowVideo(video)").unwrap();
+        let (rejection, enter) = rejection.split_once("function enter(video)").unwrap();
+        assert!(rejection.contains("if (video.getRootNode() !== document) {\n            exit();\n            pipAction('unavailable');"));
+        assert!(enter.trim_start().starts_with("{\n        if (rejectShadowVideo(video)) return false;"));
+    }
+
+    #[test]
     fn fullscreen_listeners_use_capture_and_reset_on_pagehide() {
         for listener in [
             "['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true))",
@@ -387,7 +711,7 @@ mod tests {
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
-        // La capture en deux étapes fait aussi partie du script chargé par page.
-        assert!(on.len() < 10 * 1024, "script trop gros : {}", on.len());
+        // Le pont PiP et ses styles s'ajoutent au script chargé par page.
+        assert!(on.len() < 22 * 1024, "script trop gros : {}", on.len());
     }
 }

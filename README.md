@@ -56,6 +56,7 @@ L’assistant 100 % local s’ouvre au premier lancement. Il permet de choisir s
 | `Cmd/Ctrl + +` / `-` / `0` | Zoomer / dézoomer / réinitialiser à 100 % |
 | `Cmd/Ctrl + B` ou `Cmd/Ctrl + Shift + S` | Basculer onglets horizontaux ↔ verticaux |
 | `Cmd/Ctrl + Shift + R` | Basculer WebView ↔ Mode Lecture (Rust pur) |
+| `Alt + P` | Activer / fermer l'incrustation vidéo (Picture-in-Picture) |
 | `Cmd/Ctrl + Shift + M` | Ouvrir `imagine://memory` |
 | `Cmd/Ctrl + A` / `C` / `X` / `V`, `⌥/Ctrl + ⌫` | Tout sélectionner, copier, couper, coller, effacer un mot |
 | `Cmd + Q` (macOS) | Quitter proprement (sauvegarde session) |

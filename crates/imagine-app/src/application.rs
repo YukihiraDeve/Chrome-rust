@@ -30,7 +30,7 @@ use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
     TICK_IDLE,
 };
-use crate::tabs::{event_tab_id, restore_browser_with_id_base, session_from_browser, TabManager};
+use crate::tabs::{restore_browser_with_id_base, session_from_browser, TabManager};
 use crate::updater::{
     clean_staging, spawn_apply_and_relaunch, StagedUpdate, UpdateEvent, UpdateWorker,
 };
@@ -380,7 +380,9 @@ impl App {
         let win = &mut self.windows[index];
         win.destroy_overlay();
         let shared = self.shared.as_mut().expect("application initialisée");
-        WindowContext::new(win, shared).leave_fullscreen(true);
+        let mut cx = WindowContext::new(win, shared);
+        cx.leave_fullscreen(true);
+        cx.stop_current_pip();
         for tab in &win.browser.tabs {
             shared.tabs.drop_tab(tab.id);
             shared.owner.remove(&tab.id);
@@ -510,14 +512,17 @@ impl App {
             self.window_error(from, "Déplacement de l’onglet impossible", &e.to_string());
             return false;
         }
+        let source_win = &mut self.windows[from];
+        let has_video = source_win.video_tabs.remove(&tab);
         let now = now_ms();
-        let meta = self.windows[from]
-            .browser
-            .detach_tab(tab, now)
+        let meta = shared.tabs.detach(&mut source_win.browser, &mut source_win.ui, tab, now)
             .expect("onglet vérifié");
         let mut target_cx = WindowContext::new(&mut self.windows[to], shared);
         target_cx.leave_fullscreen(true);
         target_cx.win.browser.adopt_tab(meta, drop_index, true, now);
+        if has_video {
+            target_cx.win.video_tabs.insert(tab);
+        }
         target_cx.register_tab(tab);
         target_cx.reset_active_tab_ui();
 
@@ -585,6 +590,9 @@ impl App {
     fn destroy_windows(&mut self) {
         for win in &mut self.windows {
             win.destroy_overlay();
+            if let Some(shared) = self.shared.as_mut() {
+                WindowContext::new(win, shared).stop_current_pip();
+            }
         }
         if let Some(shared) = self.shared.as_mut() {
             shared.tabs.clear();
@@ -613,7 +621,8 @@ impl App {
             let update_preferences = preferences_changed
                 && (win.browser.settings != shared.settings || win.browser.shortcuts != shared.shortcuts);
             if update_preferences {
-                shared.tabs.apply_settings(&mut win.browser, &shared.settings);
+                let settings = shared.settings.clone();
+                WindowContext::new(win, shared).apply_settings(&settings);
                 win.browser.shortcuts.clone_from(&shared.shortcuts);
                 win.apply_chrome_translucency();
             }
@@ -689,12 +698,11 @@ impl App {
     }
 
     fn route_engine_events(&mut self, el: &ActiveEventLoop) {
-        while let Some(event) = self
+        while let Some((tab, event)) = self
             .shared
             .as_ref()
-            .and_then(|s| s.tabs.event_rx.try_recv().ok())
+            .and_then(|s| s.tabs.try_event())
         {
-            let tab = event_tab_id(&event);
             let shared = self.shared.as_mut().expect("application initialisée");
             let Some(&key) = shared.owner.get(&tab) else {
                 continue;
@@ -714,7 +722,7 @@ impl App {
             let changed = cx.shared.tabs.handle_event(
                 &mut cx.win.browser,
                 &cx.shared.storage,
-                event,
+                (tab, event),
                 now_ms(),
                 !cx.win.is_private,
             );
@@ -1561,6 +1569,7 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
 
 impl WinState {
     fn new(key: u32, window: Arc<Window>, surface: GpuSurface, browser: BrowserState) -> Self {
+        let window_fullscreen = window.fullscreen().is_some();
         let mut win = Self {
             key,
             is_private: false,
@@ -1570,6 +1579,7 @@ impl WinState {
             window,
             browser,
             ui: UiState::default(),
+            video_tabs: Default::default(),
             modifiers: Default::default(),
             select_all_field: false,
             cursor: (0.0, 0.0),
@@ -1583,6 +1593,7 @@ impl WinState {
             overlay_opaque: false,
             omnibox_request: None,
             pre_fullscreen: None,
+            window_fullscreen,
             active_bookmarked: false,
             matching_passwords: Vec::new(),
             history_cache: Vec::new(),

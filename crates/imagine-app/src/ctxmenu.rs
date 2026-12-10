@@ -1,5 +1,7 @@
 //! Construction des menus contextuels (clic droit) : onglets, barre d'adresse, liens, pages et pages web.
 
+use std::collections::HashSet;
+
 use imagine_core::{BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, TabId};
 use imagine_ui::{ContextMenuItem, UiAction};
 
@@ -60,8 +62,13 @@ fn layout_label(b: &BrowserState) -> &'static str {
     }
 }
 
+fn pip_item(active: bool, action: UiAction) -> ContextMenuItem {
+    let label = if active { "Fermer l'incrustation vidéo" } else { "Incrustation vidéo (PiP)" };
+    item(label, None, action)
+}
+
 /// Menu d'un onglet.
-pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)]) -> Vec<ContextMenuItem> {
+pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)], video_tabs: &HashSet<TabId>) -> Vec<ContextMenuItem> {
     let Some(t) = b.tab(id) else { return Vec::new() };
     let active = b.active_tab == Some(id);
     let mut v = vec![
@@ -72,7 +79,10 @@ pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)]) ->
     // « Mode Lecture » agit sur l'onglet actif : désactivé pour les autres.
     let reader_label = if t.engine == EngineKind::Reader { "Ouvrir en WebView" } else { "Mode Lecture" };
     v.push(disabled_if(item(reader_label, None, UiAction::ToggleReaderMode), !active || t.engine == EngineKind::Native));
-    if !active && t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated {
+    if t.protection.pip || (t.engine == EngineKind::WebView && (video_tabs.contains(&id) || t.protection.audio_playing)) {
+        v.push(pip_item(t.protection.pip, UiAction::ToggleTabPip(id)));
+    }
+    if !active && t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated && !t.protection.pip {
         v.push(item("Mettre en veille", None, UiAction::HibernateTab(id)));
     }
     v.push(sep(item("Déplacer vers une nouvelle fenêtre", None, UiAction::DetachTabToNewWindow(id))));
@@ -166,6 +176,7 @@ pub fn page_menu(b: &BrowserState) -> Vec<ContextMenuItem> {
 pub fn web_menu(
     b: &BrowserState,
     bookmarked: bool,
+    active_tab_has_video: bool,
     link_url: Option<&str>,
     selection: Option<&str>,
     image_url: Option<&str>,
@@ -220,14 +231,17 @@ pub fn web_menu(
             item("Recharger", Some(key("R")), UiAction::Reload),
         ],
     );
-    push_group(
-        &mut v,
-        vec![
+    let mut page_tools = vec![
             item(if bookmarked { "Retirer des favoris" } else { "Ajouter aux favoris" }, Some(key("D")), UiAction::ToggleBookmark),
             item("Mode Lecture", None, UiAction::ToggleReaderMode),
             item("Copier l'URL", None, UiAction::CopyText(url)),
-        ],
-    );
+    ];
+    if let Some(t) = tab.filter(|t| t.engine == EngineKind::WebView) {
+        if t.protection.pip || active_tab_has_video || t.protection.audio_playing {
+            page_tools.insert(2, pip_item(t.protection.pip, UiAction::TogglePip));
+        }
+    }
+    push_group(&mut v, page_tools);
     v.push(sep(item("Inspecter l'élément", Some("F12".into()), UiAction::OpenDevTools)));
     v
 }
@@ -251,23 +265,23 @@ mod tests {
         let mut b = BrowserState::new_with_defaults(0);
         let a = b.open_url_in_new_tab("https://a.com", 1);
         let c = b.open_url_in_new_tab("https://c.com", 2);
-        let m = tab_menu(&b, a, &[]);
+        let m = tab_menu(&b, a, &[], &HashSet::new());
         let acts = actions(&m);
         for x in [UiAction::DuplicateTab(a), UiAction::TogglePinTab(a), UiAction::CloseTab(a), UiAction::CloseOtherTabs(a), UiAction::HibernateTab(a)] {
             assert!(acts.contains(&x), "{x:?}");
         }
         assert!(m.iter().find(|i| i.action == UiAction::ToggleReaderMode).unwrap().disabled);
-        let m = tab_menu(&b, c, &[]);
+        let m = tab_menu(&b, c, &[], &HashSet::new());
         assert!(!actions(&m).contains(&UiAction::HibernateTab(c)));
         assert!(!m.iter().find(|i| i.action == UiAction::ToggleReaderMode).unwrap().disabled);
-        assert!(tab_menu(&b, TabId(999), &[]).is_empty());
+        assert!(tab_menu(&b, TabId(999), &[], &HashSet::new()).is_empty());
     }
 
     #[test]
     fn tab_menu_offers_a_new_window_and_each_existing_target() {
         let b = BrowserState::new_with_defaults(0);
         let tab = b.active_tab.unwrap();
-        let m = tab_menu(&b, tab, &[(2, "Courte".into()), (3, "abcdefghijklmnopqrstuvwxyzé".into())]);
+        let m = tab_menu(&b, tab, &[(2, "Courte".into()), (3, "abcdefghijklmnopqrstuvwxyzé".into())], &HashSet::new());
         let moves: Vec<_> = m.iter().filter(|i| i.label.starts_with("Déplacer")).collect();
         assert_eq!(moves.len(), 3);
         assert_eq!(moves[0].action, UiAction::DetachTabToNewWindow(tab));
@@ -295,7 +309,7 @@ mod tests {
         let mut b = BrowserState::new_with_defaults(0);
         b.open_url_in_new_tab("https://a.com/p", 1);
         let long = "un très long texte sélectionné qui dépasse largement";
-        let m = web_menu(&b, true, Some("https://l.com"), Some(long), Some("https://i.com/x.png"), true);
+        let m = web_menu(&b, true, false, Some("https://l.com"), Some(long), Some("https://i.com/x.png"), true);
         let acts = actions(&m);
         assert!(acts.contains(&UiAction::OpenUrlInNewTab("https://l.com".into())));
         assert!(acts.contains(&UiAction::OpenUrlInNewWindow("https://l.com".into())));
@@ -308,7 +322,7 @@ mod tests {
         let g = m.iter().find(|i| matches!(i.action, UiAction::SearchGoogleInNewTab(_))).unwrap();
         assert!(g.label.starts_with("Rechercher « ") && g.label.chars().count() <= 52);
         // Les outils restent accessibles sans lien ni sélection.
-        let m = web_menu(&b, false, None, None, None, false);
+        let m = web_menu(&b, false, false, None, None, None, false);
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
@@ -317,6 +331,33 @@ mod tests {
         assert_eq!(inspect.label, "Inspecter l'élément");
         assert_eq!(inspect.shortcut.as_deref(), Some("F12"));
         assert!(inspect.separator_before);
+    }
+
+    #[test]
+    fn pip_items_follow_video_audio_and_pip_state() {
+        let mut b = BrowserState::new_with_defaults(0);
+        let native = b.active_tab.unwrap();
+        let tab = b.open_url_in_new_tab("https://example.com", 1);
+        let video = HashSet::from([tab, native]);
+        let empty = HashSet::new();
+        let tab_label = |b: &BrowserState, id, video: &HashSet<TabId>| tab_menu(b, id, &[], video).into_iter()
+            .find(|it| it.action == UiAction::ToggleTabPip(id)).map(|it| it.label);
+        let web_label = |b: &BrowserState, video| web_menu(b, false, video, None, None, None, false).into_iter()
+            .find(|it| it.action == UiAction::TogglePip).map(|it| it.label);
+
+        assert_eq!(tab_label(&b, native, &video), None);
+        assert_eq!(tab_label(&b, tab, &empty), None);
+        assert_eq!(web_label(&b, false), None);
+        assert_eq!(tab_label(&b, tab, &video).as_deref(), Some("Incrustation vidéo (PiP)"));
+        assert_eq!(web_label(&b, true).as_deref(), Some("Incrustation vidéo (PiP)"));
+        b.tabs.last_mut().unwrap().protection.audio_playing = true;
+        assert_eq!(tab_label(&b, tab, &empty).as_deref(), Some("Incrustation vidéo (PiP)"));
+        assert_eq!(web_label(&b, false).as_deref(), Some("Incrustation vidéo (PiP)"));
+        b.tabs.last_mut().unwrap().protection = imagine_core::TabProtection { pip: true, ..Default::default() };
+        assert_eq!(web_label(&b, false).as_deref(), Some("Fermer l'incrustation vidéo"));
+        b.activate_tab(native, 2);
+        assert_eq!(tab_label(&b, tab, &empty).as_deref(), Some("Fermer l'incrustation vidéo"));
+        assert!(!actions(&tab_menu(&b, tab, &[], &empty)).contains(&UiAction::HibernateTab(tab)));
     }
 
     #[test]

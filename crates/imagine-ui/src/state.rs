@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, SearchEngineId, TabId, ThemeMode, UpdateStatus};
+use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, PipCorner, SearchEngineId, TabId, ThemeMode, UpdateStatus};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -131,6 +131,11 @@ pub enum UiAction {
     SetTheme(ThemeMode),
     OpenInternalPage(InternalPage),
     ToggleReaderMode,
+    TogglePip,
+    ToggleTabPip(TabId),
+    ClosePip,
+    FocusPipTab,
+    CyclePipCorner,
     HibernateTab(TabId),
     TogglePinTab(TabId),
     ToggleAdblock,
@@ -314,6 +319,9 @@ pub struct HitBox {
 pub struct UiState {
     pub onboarding: Option<OnboardingState>,
     pub content_fullscreen: bool,
+    pub pip_tab: Option<TabId>,
+    pub pip_corner: PipCorner,
+    pub active_tab_has_video: bool,
     pub dragging_tab: Option<TabId>,
     /// Position d'insertion dans la liste complète des onglets.
     pub tab_drop_index: Option<usize>,

@@ -1,7 +1,7 @@
 //! Parsing des messages IPC envoyés par le script d'initialisation.
 
 use imagine_core::TabId;
-use imagine_engine::EngineEvent;
+use imagine_engine::{EngineEvent, PipAction};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcMessage {
@@ -10,6 +10,10 @@ pub enum IpcMessage {
     },
     Fullscreen {
         active: bool,
+    },
+    Pip(PipAction),
+    VideoPresence {
+        present: bool,
     },
     FormDirty {
         dirty: bool,
@@ -56,6 +60,18 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
         }),
         "fullscreen" => Some(IpcMessage::Fullscreen {
             active: flag("active")?,
+        }),
+        "pip" => Some(IpcMessage::Pip(match v.get("action")?.as_str()? {
+            "enter" => PipAction::Enter,
+            "exit" => PipAction::Exit,
+            "focus-tab" => PipAction::FocusTab,
+            "close" => PipAction::Close,
+            "corner" => PipAction::NextCorner,
+            "unavailable" => PipAction::Unavailable,
+            _ => return None,
+        })),
+        "video" => Some(IpcMessage::VideoPresence {
+            present: flag("present")?,
         }),
         "form_dirty" => Some(IpcMessage::FormDirty {
             dirty: flag("dirty")?,
@@ -138,6 +154,8 @@ impl IpcMessage {
         match self {
             IpcMessage::Audio { playing } => EngineEvent::AudioPlaying { tab, playing },
             IpcMessage::Fullscreen { active } => EngineEvent::FullscreenChanged { tab, active },
+            IpcMessage::Pip(action) => EngineEvent::Pip(action),
+            IpcMessage::VideoPresence { present } => EngineEvent::VideoPresenceChanged(present),
             IpcMessage::FormDirty { dirty } => EngineEvent::FormDirty { tab, dirty },
             IpcMessage::FindResults { current, total } => EngineEvent::FindResults {
                 tab,
@@ -200,6 +218,62 @@ impl IpcMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_and_converts_pip_actions() {
+        for (name, action) in [
+            ("enter", PipAction::Enter),
+            ("exit", PipAction::Exit),
+            ("focus-tab", PipAction::FocusTab),
+            ("close", PipAction::Close),
+            ("corner", PipAction::NextCorner),
+            ("unavailable", PipAction::Unavailable),
+        ] {
+            let message = parse_ipc_message(&format!(r#"{{"type":"pip","action":"{name}"}}"#));
+            assert_eq!(message, Some(IpcMessage::Pip(action)));
+            assert_eq!(message.unwrap().into_event(TabId(7)), EngineEvent::Pip(action));
+        }
+        for invalid in [
+            r#"{"type":"pip"}"#,
+            r#"{"type":"pip","action":true}"#,
+            r#"{"type":"pip","action":"unknown"}"#,
+        ] {
+            assert_eq!(parse_ipc_message(invalid), None);
+        }
+    }
+
+    #[test]
+    fn parses_and_converts_video_presence() {
+        for present in [true, false] {
+            let message = parse_ipc_message(&format!(r#"{{"type":"video","present":{present}}}"#));
+            assert_eq!(message, Some(IpcMessage::VideoPresence { present }));
+            assert_eq!(
+                message.unwrap().into_event(TabId(7)),
+                EngineEvent::VideoPresenceChanged(present)
+            );
+        }
+        assert_eq!(parse_ipc_message(r#"{"type":"video"}"#), None);
+        assert_eq!(parse_ipc_message(r#"{"type":"video","present":"true"}"#), None);
+    }
+
+    #[test]
+    fn pip_script_avoids_html_injection_sinks() {
+        let script = crate::build_init_script(false);
+        assert!(script.contains("window.__imaginePip"));
+        assert!(!script.contains("innerHTML"));
+        assert!(!script.contains("insertAdjacentHTML"));
+    }
+
+    #[test]
+    fn pip_protection_is_omitted_from_json() {
+        let default = imagine_core::TabProtection::default();
+        let pip = imagine_core::TabProtection { pip: true, ..default };
+        assert_eq!(
+            serde_json::to_value(pip).unwrap(),
+            serde_json::to_value(default).unwrap()
+        );
+        assert!(serde_json::to_value(pip).unwrap().get("pip").is_none());
+    }
 
     #[test]
     fn parses_all_types() {

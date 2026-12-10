@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
 //! Imagine : navigateur léger (assemblage GPU + WebView + Reader + Omnibox).
 
 mod app;

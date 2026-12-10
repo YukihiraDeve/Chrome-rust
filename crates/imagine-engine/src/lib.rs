@@ -32,6 +32,17 @@ pub enum ThrottleOutcome {
     NoOp,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipAction {
+    Enter,
+    Exit,
+    FocusTab,
+    Close,
+    NextCorner,
+    /// La demande a été effectuée sans vidéo disponible.
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
     UrlChanged { tab: TabId, url: String },
@@ -40,6 +51,8 @@ pub enum EngineEvent {
     NavigationState { tab: TabId, can_go_back: bool, can_go_forward: bool },
     AudioPlaying { tab: TabId, playing: bool },
     FullscreenChanged { tab: TabId, active: bool },
+    Pip(PipAction),
+    VideoPresenceChanged(bool),
     FormDirty { tab: TabId, dirty: bool },
     ScrollChanged { tab: TabId, scroll_y: f64 },
     FindResults { tab: TabId, current: usize, total: usize },
@@ -129,6 +142,10 @@ pub trait TabRenderer {
     }
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()>;
     fn set_visible(&mut self, visible: bool) -> EngineResult<()>;
+    fn raise_to_top(&self) {}
+    fn set_pip_overlay(&mut self, _floating: bool) {}
+    fn request_pip(&mut self) {}
+    fn exit_pip(&mut self) {}
     fn exit_fullscreen(&mut self) -> EngineResult<()> {
         Ok(())
     }

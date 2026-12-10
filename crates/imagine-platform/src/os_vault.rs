@@ -449,8 +449,12 @@ pub fn pick_file_dialog(title: &str, extensions: &[&str]) -> Option<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-Sta", "-Command", &powershell_for(title, extensions)])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
         path_from_output(&out)

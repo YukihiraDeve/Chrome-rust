@@ -114,12 +114,16 @@ fn pick_html_destination() -> Option<PathBuf> {
         .args(["-e", r#"POSIX path of (choose file name with prompt "Enregistrer la page sous…" default name "Page Imagine.html")"#])
         .output();
     #[cfg(target_os = "windows")]
-    let command = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Sta",
-            "-Command",
-            r#"
+    let command = {
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Sta",
+                "-Command",
+                r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Windows.Forms
 $dialog = New-Object System.Windows.Forms.SaveFileDialog
@@ -127,8 +131,10 @@ $dialog.Filter = 'Page HTML (*.html)|*.html'
 $dialog.FileName = 'Page Imagine.html'
 if ($dialog.ShowDialog() -eq 'OK') { $dialog.FileName }
 "#,
-        ])
-        .output();
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let command: io::Result<std::process::Output> = Err(io::ErrorKind::Unsupported.into());
     let output = command.ok()?;

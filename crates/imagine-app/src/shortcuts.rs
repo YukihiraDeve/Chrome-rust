@@ -2,6 +2,26 @@
 
 use winit::event::KeyEvent;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+/// Le raccourci doit aussi remonter quand le clavier est capté par une WebView.
+pub const WEBVIEW_PIP_SHORTCUT: &str = r"
+(() => {
+    if (window.__imaginePipShortcutInstalled) return;
+    window.__imaginePipShortcutInstalled = true;
+    window.addEventListener('keydown', event => {
+        if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+            || (event.code !== 'KeyP' && event.key.toLowerCase() !== 'p')) return;
+        const target = (event.composedPath && event.composedPath()[0]) || event.target;
+        if (target && (target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) {
+            window.ipc.postMessage(JSON.stringify({type: 'shortcut', key: 'p', alt: true}));
+        }
+    }, true);
+})();
+";
 
 /// Modificateur « primaire » : Cmd sur macOS, Ctrl ailleurs.
 pub fn primary_modifier() -> ModifiersState {
@@ -23,6 +43,7 @@ pub enum ShortcutCmd {
     Forward,
     ToggleLayout,
     ToggleReader,
+    TogglePip,
     OpenMemory,
     ToggleBookmark,
     OpenHistory,
@@ -128,6 +149,9 @@ pub fn normalize_key(logical: &Key, physical: PhysicalKey, mods: ModifiersState)
 }
 
 pub fn map_shortcut_event(event: &KeyEvent, mods: ModifiersState) -> Option<ShortcutCmd> {
+    if mods == ModifiersState::ALT {
+        return map_shortcut(&event.key_without_modifiers(), mods);
+    }
     if mods == ModifiersState::ALT | ModifiersState::SHIFT
         && event.physical_key == PhysicalKey::Code(KeyCode::KeyI)
     {
@@ -190,6 +214,7 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
     }
     if mods.alt_key() && !mods.contains(primary) {
         return match key {
+            Key::Character(c) if mods == ModifiersState::ALT && c.eq_ignore_ascii_case("p") => Some(ShortcutCmd::TogglePip),
             Key::Named(NamedKey::ArrowLeft) => Some(ShortcutCmd::Back),
             Key::Named(NamedKey::ArrowRight) => Some(ShortcutCmd::Forward),
             _ => None,
@@ -626,5 +651,24 @@ mod tests {
         let k = normalize_key(&ch("\u{b}"), PhysicalKey::Code(KeyCode::KeyK), CTRL | ModifiersState::SHIFT);
         assert_eq!(map_shortcut_for(&k, CTRL | ModifiersState::SHIFT, CTRL), Some(ShortcutCmd::HibernateAllBackground));
         assert_eq!(map_shortcut_for(&ch("k"), CMD, CMD), Some(ShortcutCmd::OpenOmnibox));
+    }
+
+    #[test]
+    fn pip_shortcut_uses_alt_p_in_chrome_and_webviews() {
+        let alt = ModifiersState::ALT;
+        for primary in [CMD, CTRL] {
+            assert_eq!(map_shortcut_for(&ch("p"), alt, primary), Some(ShortcutCmd::TogglePip));
+            assert_eq!(map_webview_shortcut_for("p", false, false, false, true, primary), Some(ShortcutCmd::TogglePip));
+            for other in [ModifiersState::SHIFT, CMD, CTRL] {
+                assert_ne!(map_shortcut_for(&ch("p"), alt | other, primary), Some(ShortcutCmd::TogglePip));
+            }
+        }
+    }
+
+    #[test]
+    fn webview_pip_shortcut_checks_the_editable_target_before_capturing() {
+        let (guards, _) = WEBVIEW_PIP_SHORTCUT.split_once("event.preventDefault()").unwrap();
+        assert!(guards.contains("(event.composedPath && event.composedPath()[0]) || event.target"));
+        assert!(guards.contains("target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)"));
     }
 }

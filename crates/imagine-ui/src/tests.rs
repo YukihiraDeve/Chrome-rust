@@ -1,10 +1,10 @@
-use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, InternalPage, LayoutMode, Lifecycle, MemoryPressure, ResolvedTheme, TabId, ThemeMode};
+use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, PipCorner, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{ImageId, TextAlign};
 use imagine_platform::MemorySnapshot;
 use imagine_search::{Suggestion, SuggestionKind};
 
-use crate::draw::contains;
+use crate::draw::{contains, r};
 use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, TAB_BAR_H, TOOLBAR_H};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction, UiState};
 use imagine_core::{AvailableUpdate, SearchEngineId, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
@@ -229,6 +229,93 @@ fn toolbar_space_thresholds_keep_the_essential_controls_available() {
         ] {
             assert_eq!(has(&f, &action), shown, "{width}px, {action:?}");
         }
+    }
+}
+
+#[test]
+fn pip_rect_respects_corners_margins_and_aspect_ratio() {
+    let content = r(240.0, 98.0, 1100.0, 650.0);
+    for (corner, x, y) in [
+        (PipCorner::TopLeft, 256.0, 114.0),
+        (PipCorner::TopRight, 940.0, 114.0),
+        (PipCorner::BottomLeft, 256.0, 516.0),
+        (PipCorner::BottomRight, 940.0, 516.0),
+    ] {
+        assert_eq!(crate::pip_rect(content, corner), r(x, y, 384.0, 216.0));
+    }
+
+    for (width, height) in [(640.0, 400.0), (600.0, 200.0), (320.0, 190.0), (180.0, 110.0)] {
+        let rect = crate::pip_rect(r(0.0, 0.0, width, height), PipCorner::BottomRight);
+        assert!(rect.width > 0.0 && rect.width < 384.0);
+        assert!((rect.width / rect.height - 16.0 / 9.0).abs() < 0.001);
+        assert!(rect.width <= 0.45 * (width - 32.0) + 0.001);
+        assert!(rect.height <= 0.45 * (height - 32.0) + 0.001);
+        assert!((rect.x + rect.width - (width - 16.0)).abs() < 0.001);
+        assert!((rect.y + rect.height - (height - 16.0)).abs() < 0.001);
+    }
+    let readable = crate::pip_rect(r(0.0, 0.0, 400.0, 250.0), PipCorner::BottomRight);
+    assert!(readable.width >= 160.0 && readable.height >= 90.0);
+    for (width, height) in [(179.0, 500.0), (500.0, 109.0)] {
+        assert_eq!(
+            crate::pip_rect(r(0.0, 0.0, width, height), PipCorner::BottomRight),
+            Rect::default(),
+        );
+    }
+}
+
+#[test]
+fn toolbar_pip_button_is_conditional_and_has_its_own_space() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let tab = b.open_url_in_new_tab("https://example.com", 0);
+    b.set_active_zoom(1.25);
+    b.settings.show_home_button = true;
+    b.settings.show_downloads_button = true;
+    let plain = UiState { update_status: available_update(), ..UiState::default() };
+    let video = UiState { active_tab_has_video: true, ..plain.clone() };
+    let pip = UiState { pip_tab: Some(tab), ..plain.clone() };
+    let f = |b: &BrowserState, ui: &UiState, width| build_frame(&RenderInput { width, ..test_input(b, ui) });
+    for width in [459.0, 460.0, 480.0, 500.0, 560.0, 1280.0] {
+        assert!(!has(&f(&b, &plain, width), &UiAction::TogglePip));
+        for ui in [&video, &pip] {
+            let frame = f(&b, ui, width);
+            assert_eq!(has(&frame, &UiAction::TogglePip), width >= 460.0);
+            if width >= 460.0 {
+                let button = find(&frame, &UiAction::TogglePip);
+                let address = find(&frame, &UiAction::OpenOmnibox);
+                assert!(address.width > 0.0 && address.x + address.width <= button.x);
+                assert_eq!(frame.hit_test_main(button.x + 14.0, button.y + 14.0), Some(UiAction::TogglePip));
+                for hit in frame.hit_boxes.iter().filter(|hit| {
+                    hit.rect.y == button.y || matches!(hit.action, UiAction::ToggleReaderMode | UiAction::ResetZoom)
+                }) {
+                    if hit.action != UiAction::TogglePip {
+                        assert!(hit.rect.x + hit.rect.width <= button.x || button.x + button.width <= hit.rect.x);
+                    }
+                }
+            }
+        }
+    }
+    b.switch_active_engine(EngineKind::Reader);
+    assert!(!has(&f(&b, &pip, 1280.0), &UiAction::TogglePip));
+    b.open_new_tab(1);
+    assert!(!has(&f(&b, &video, 1280.0), &UiAction::TogglePip));
+}
+
+#[test]
+fn pip_source_tab_has_an_accent_indicator_in_both_layouts() {
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        let tab = b.open_url_in_new_tab("https://example.com", 0);
+        b.open_new_tab(1);
+        let idle = UiState::default();
+        let pip = UiState { pip_tab: Some(tab), ..idle.clone() };
+        let accent = frame(&b, &pip, ResolvedTheme::Light, PlatformChrome::MacOs, false, None);
+        let plain = frame(&b, &idle, ResolvedTheme::Light, PlatformChrome::MacOs, false, None);
+        let rc = find(&accent, &UiAction::ActivateTab(tab));
+        let indicator = accent.main_list.quads.iter().find(|q| {
+            q.width == 14.0 && q.height == 10.0 && contains(&rc, q.x, q.y)
+                && q.border_color == ThemePalette::for_theme_and_accent(ResolvedTheme::Light, b.settings.accent).accent
+        }).expect("indicateur PiP sur l'onglet source");
+        assert!(!plain.main_list.quads.contains(indicator));
     }
 }
 

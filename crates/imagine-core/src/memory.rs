@@ -46,7 +46,7 @@ pub fn evaluate_memory_policy(
 ) -> Vec<MemoryAction> {
     let critical = pressure == MemoryPressure::Critical;
     let eligible_for_hibernate = |t: &TabMeta| -> bool {
-        if Some(t.id) == active_tab || t.engine == EngineKind::Native {
+        if Some(t.id) == active_tab || t.engine == EngineKind::Native || t.protection.pip {
             return false;
         }
         let p = &t.protection;
@@ -64,6 +64,7 @@ pub fn evaluate_memory_policy(
             && !t.protection.audio_playing
             && !t.protection.media_capture
             && !t.protection.downloading
+            && !t.protection.pip
             && now_ms.saturating_sub(t.last_active_ms) >= policy.throttle_after_ms
     };
     let is_live = |t: &TabMeta| matches!(t.lifecycle, Lifecycle::Live | Lifecycle::Throttled);
@@ -152,6 +153,22 @@ mod tests {
     fn fresh_background_tab_is_throttled_immediately() {
         let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, NOW)];
         assert_eq!(run(&tabs, Some(1), MemoryPressure::Normal), vec![MemoryAction::Throttle(TabId(2))]);
+    }
+
+    #[test]
+    fn silent_pip_tab_stays_live_under_critical_pressure() {
+        let active = tab(1, Lifecycle::Live, NOW);
+        let mut pip = tab(2, Lifecycle::Live, NOW);
+        pip.protection.pip = true;
+        assert!(!pip.protection.audio_playing);
+        assert!(run(&[active.clone(), pip.clone()], Some(1), MemoryPressure::Normal).is_empty());
+
+        pip.last_active_ms = 0;
+        let other = tab(3, Lifecycle::Live, NOW);
+        assert_eq!(
+            run(&[active, pip, other], Some(1), MemoryPressure::Critical),
+            vec![MemoryAction::Hibernate(TabId(3))],
+        );
     }
 
     #[test]

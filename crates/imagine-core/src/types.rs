@@ -393,11 +393,38 @@ pub struct TabProtection {
     pub downloading: bool,
     pub form_dirty: bool,
     pub pinned: bool,
+    #[serde(skip)]
+    pub pip: bool,
 }
 
 impl TabProtection {
     pub fn is_protected(&self) -> bool {
-        self.audio_playing || self.media_capture || self.downloading || self.form_dirty || self.pinned
+        self.audio_playing
+            || self.media_capture
+            || self.downloading
+            || self.form_dirty
+            || self.pinned
+            || self.pip
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PipCorner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopRight,
+    TopLeft,
+}
+
+impl PipCorner {
+    pub fn next(self) -> Self {
+        match self {
+            Self::BottomRight => Self::BottomLeft,
+            Self::BottomLeft => Self::TopLeft,
+            Self::TopLeft => Self::TopRight,
+            Self::TopRight => Self::BottomRight,
+        }
     }
 }
 
@@ -573,6 +600,40 @@ mod tests {
         assert!(!TabProtection::default().is_protected());
         assert!(TabProtection { pinned: true, ..Default::default() }.is_protected());
         assert!(TabProtection { form_dirty: true, ..Default::default() }.is_protected());
+        assert!(TabProtection { pip: true, ..Default::default() }.is_protected());
+    }
+
+    #[test]
+    fn pip_corner_cycles_through_all_four_corners() {
+        let mut corner = PipCorner::default();
+        for expected in [
+            PipCorner::BottomRight,
+            PipCorner::BottomLeft,
+            PipCorner::TopLeft,
+            PipCorner::TopRight,
+        ] {
+            assert_eq!(corner, expected);
+            corner = corner.next();
+        }
+        assert_eq!(corner, PipCorner::BottomRight);
+    }
+
+    #[test]
+    fn pip_protection_is_ignored_when_deserializing() {
+        use serde::de::value::{Error, MapDeserializer};
+
+        let flags = [
+            ("audio_playing", false),
+            ("media_capture", false),
+            ("downloading", false),
+            ("form_dirty", false),
+            ("pinned", true),
+        ];
+        let expected = TabProtection { pinned: true, ..Default::default() };
+        let without_pip = MapDeserializer::<_, Error>::new(flags.into_iter());
+        assert_eq!(TabProtection::deserialize(without_pip).unwrap(), expected);
+        let with_pip = MapDeserializer::<_, Error>::new(flags.into_iter().chain([("pip", true)]));
+        assert_eq!(TabProtection::deserialize(with_pip).unwrap(), expected);
     }
 
     #[test]
