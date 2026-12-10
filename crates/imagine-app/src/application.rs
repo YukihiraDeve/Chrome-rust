@@ -513,6 +513,7 @@ impl App {
             return false;
         }
         let source_win = &mut self.windows[from];
+        source_win.pip_drag = None;
         let has_video = source_win.video_tabs.remove(&tab);
         let now = now_ms();
         let meta = shared.tabs.detach(&mut source_win.browser, &mut source_win.ui, tab, now)
@@ -1580,6 +1581,7 @@ impl WinState {
             window,
             browser,
             ui: UiState::default(),
+            pip_drag: None,
             video_tabs: Default::default(),
             modifiers: Default::default(),
             select_all_field: false,

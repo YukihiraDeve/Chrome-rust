@@ -321,6 +321,7 @@ pub struct UiState {
     pub content_fullscreen: bool,
     pub pip_tab: Option<TabId>,
     pub pip_corner: PipCorner,
+    pub pip_custom_rect: Option<Rect>,
     pub active_tab_has_video: bool,
     pub dragging_tab: Option<TabId>,
     /// Position d'insertion dans la liste complète des onglets.

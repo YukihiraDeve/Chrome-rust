@@ -1,6 +1,6 @@
 //! Parsing des messages IPC envoyés par le script d'initialisation.
 
-use imagine_core::TabId;
+use imagine_core::{PipDragMode, TabId};
 use imagine_engine::{EngineEvent, PipAction};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +67,26 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
             "focus-tab" => PipAction::FocusTab,
             "close" => PipAction::Close,
             "corner" => PipAction::NextCorner,
+            "drag-start" => PipAction::DragStart(match v.get("mode")?.as_str()? {
+                "move" => PipDragMode::Move,
+                "n" => PipDragMode::North,
+                "s" => PipDragMode::South,
+                "e" => PipDragMode::East,
+                "w" => PipDragMode::West,
+                "nw" => PipDragMode::NorthWest,
+                "ne" => PipDragMode::NorthEast,
+                "sw" => PipDragMode::SouthWest,
+                "se" => PipDragMode::SouthEast,
+                _ => return None,
+            }),
+            "drag-move" => {
+                let delta = |key| {
+                    let value = v.get(key)?.as_f64()?;
+                    (value.is_finite() && value.abs() <= 100_000.0).then_some(value as f32)
+                };
+                PipAction::DragMove { dx: delta("dx")?, dy: delta("dy")? }
+            }
+            "drag-end" => PipAction::DragEnd,
             "unavailable" => PipAction::Unavailable,
             _ => return None,
         })),
@@ -227,6 +247,7 @@ mod tests {
             ("focus-tab", PipAction::FocusTab),
             ("close", PipAction::Close),
             ("corner", PipAction::NextCorner),
+            ("drag-end", PipAction::DragEnd),
             ("unavailable", PipAction::Unavailable),
         ] {
             let message = parse_ipc_message(&format!(r#"{{"type":"pip","action":"{name}"}}"#));
@@ -240,6 +261,43 @@ mod tests {
         ] {
             assert_eq!(parse_ipc_message(invalid), None);
         }
+    }
+
+    #[test]
+    fn parses_pip_drag_modes() {
+        for (name, mode) in [
+            ("move", PipDragMode::Move),
+            ("n", PipDragMode::North),
+            ("s", PipDragMode::South),
+            ("e", PipDragMode::East),
+            ("w", PipDragMode::West),
+            ("nw", PipDragMode::NorthWest),
+            ("ne", PipDragMode::NorthEast),
+            ("sw", PipDragMode::SouthWest),
+            ("se", PipDragMode::SouthEast),
+        ] {
+            let body = format!(r#"{{"type":"pip","action":"drag-start","mode":"{name}"}}"#);
+            assert_eq!(parse_ipc_message(&body), Some(IpcMessage::Pip(PipAction::DragStart(mode))));
+        }
+        for mode in ["null", "true", r#""center""#] {
+            let body = format!(r#"{{"type":"pip","action":"drag-start","mode":{mode}}}"#);
+            assert_eq!(parse_ipc_message(&body), None);
+        }
+        assert_eq!(parse_ipc_message(r#"{"type":"pip","action":"drag-start"}"#), None);
+    }
+
+    #[test]
+    fn pip_drag_deltas_must_be_finite_numbers_in_range() {
+        let body = r#"{"type":"pip","action":"drag-move","dx":-38.5,"dy":12.25}"#;
+        let action = PipAction::DragMove { dx: -38.5, dy: 12.25 };
+        assert_eq!(parse_ipc_message(body).unwrap().into_event(TabId(7)), EngineEvent::Pip(action));
+        for invalid in ["NaN", "Infinity", "-Infinity", "1e400", "1e39", "-100001", "null", r#""25""#] {
+            for (dx, dy) in [(invalid, "0"), ("0", invalid)] {
+                let body = format!(r#"{{"type":"pip","action":"drag-move","dx":{dx},"dy":{dy}}}"#);
+                assert_eq!(parse_ipc_message(&body), None, "{body}");
+            }
+        }
+        assert_eq!(parse_ipc_message(r#"{"type":"pip","action":"drag-move","dx":1}"#), None);
     }
 
     #[test]

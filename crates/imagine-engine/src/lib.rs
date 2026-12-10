@@ -1,6 +1,6 @@
 //! Contrat commun des moteurs d'onglet : WebView (Option C) et Reader/Rust (Option B).
 
-use imagine_core::{EngineKind, TabId};
+use imagine_core::{EngineKind, PipDragMode, TabId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
@@ -32,13 +32,16 @@ pub enum ThrottleOutcome {
     NoOp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PipAction {
     Enter,
     Exit,
     FocusTab,
     Close,
     NextCorner,
+    DragStart(PipDragMode),
+    DragMove { dx: f32, dy: f32 },
+    DragEnd,
     /// La demande a été effectuée sans vidéo disponible.
     Unavailable,
 }

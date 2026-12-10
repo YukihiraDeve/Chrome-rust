@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use imagine_core::{
     extract_monogram, Bookmark, BookmarkFolder, BrowserState, DownloadItem, EngineKind, InternalPage,
-    LayoutMode, Lifecycle, PasswordMeta, PipCorner, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
+    LayoutMode, Lifecycle, PasswordMeta, PipCorner, PipDragMode, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::{Rect, ReaderDocument};
@@ -32,6 +32,9 @@ const PIP_SPACE: f32 = 32.0;
 const UPDATE_W: f32 = 116.0;
 const UPDATE_H: f32 = 28.0;
 const UPDATE_GAP: f32 = 8.0;
+const PIP_ASPECT: f32 = 16.0 / 9.0;
+const PIP_DRAG_MARGIN: f32 = 8.0;
+const PIP_MIN_WIDTH: f32 = 200.0;
 
 /// Données de pages et d'état de la page active fournies par l'application.
 #[derive(Debug, Default, Clone, Copy)]
@@ -134,12 +137,11 @@ pub fn pip_rect(content: Rect, corner: PipCorner) -> Rect {
         return Rect::default();
     }
     const MARGIN: f32 = 16.0;
-    const ASPECT: f32 = 16.0 / 9.0;
     let available_w = content.width - 2.0 * MARGIN;
     let available_h = content.height - 2.0 * MARGIN;
     // Utiliser toute la place autorisée garantit 160 × 90 dès que les deux plafonds le permettent.
-    let width = 384.0_f32.min(0.45 * available_w).min(0.45 * available_h * ASPECT);
-    let height = width / ASPECT;
+    let width = 384.0_f32.min(0.45 * available_w).min(0.45 * available_h * PIP_ASPECT);
+    let height = width / PIP_ASPECT;
     let x = match corner {
         PipCorner::BottomLeft | PipCorner::TopLeft => content.x + MARGIN,
         PipCorner::BottomRight | PipCorner::TopRight => content.x + content.width - MARGIN - width,
@@ -149,6 +151,88 @@ pub fn pip_rect(content: Rect, corner: PipCorner) -> Rect {
         PipCorner::BottomLeft | PipCorner::BottomRight => content.y + content.height - MARGIN - height,
     };
     r(x, y, width, height)
+}
+
+fn pip_drag_area(content: Rect) -> Option<Rect> {
+    (content.width >= 180.0 && content.height >= 110.0).then(|| r(
+        content.x + PIP_DRAG_MARGIN,
+        content.y + PIP_DRAG_MARGIN,
+        content.width - 2.0 * PIP_DRAG_MARGIN,
+        content.height - 2.0 * PIP_DRAG_MARGIN,
+    ))
+}
+
+fn pip_max_width(area: Rect) -> f32 {
+    (0.75 * area.width).min(0.75 * area.height * PIP_ASPECT)
+}
+
+fn clamp_pip_position(rect: Rect, area: Rect) -> Rect {
+    r(
+        rect.x.clamp(area.x, area.x + (area.width - rect.width).max(0.0)),
+        rect.y.clamp(area.y, area.y + (area.height - rect.height).max(0.0)),
+        rect.width,
+        rect.height,
+    )
+}
+
+/// Recale une géométrie personnalisée dans une zone de contenu qui a changé.
+pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>) -> Rect {
+    let Some(rect) = custom else { return pip_rect(content, corner) };
+    let Some(area) = pip_drag_area(content) else { return Rect::default() };
+    let max_width = pip_max_width(area);
+    let width = rect.width.clamp(PIP_MIN_WIDTH.min(max_width), max_width);
+    clamp_pip_position(r(rect.x, rect.y, width, width / PIP_ASPECT), area)
+}
+
+/// Applique le delta total d'un geste à son rectangle de départ, en points logiques.
+pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content: Rect) -> Rect {
+    let Some(area) = pip_drag_area(content) else { return Rect::default() };
+    let start = if start.width > area.width || start.height > area.height {
+        let width = area.width.min(area.height * PIP_ASPECT);
+        r(start.x, start.y, width, width / PIP_ASPECT)
+    } else {
+        start
+    };
+    if mode == PipDragMode::Move {
+        let moved = r(start.x + dx, start.y + dy, start.width, start.height);
+        return clamp_pip_position(moved, area);
+    }
+
+    use PipDragMode::*;
+    let (horizontal, vertical, width_delta) = match mode {
+        Move => unreachable!(),
+        North => (0, -1, -dy * PIP_ASPECT),
+        South => (0, 1, dy * PIP_ASPECT),
+        East => (1, 0, dx),
+        West => (-1, 0, -dx),
+        NorthWest => (-1, -1, (-dx - dy * PIP_ASPECT) * 0.5),
+        NorthEast => (1, -1, (dx - dy * PIP_ASPECT) * 0.5),
+        SouthWest => (-1, 1, (-dx + dy * PIP_ASPECT) * 0.5),
+        SouthEast => (1, 1, (dx + dy * PIP_ASPECT) * 0.5),
+    };
+    let start = clamp_pip_position(start, area);
+    let (anchor_x, width_limit) = pip_resize_anchor(start.x, start.width, area.x, area.width, horizontal);
+    let (anchor_y, height_limit) = pip_resize_anchor(start.y, start.height, area.y, area.height, vertical);
+    let window_limit = pip_max_width(area);
+    let max_width = window_limit.min(width_limit).min(height_limit * PIP_ASPECT);
+    let min_width = if window_limit < PIP_MIN_WIDTH { 160.0 } else { PIP_MIN_WIDTH };
+    let width = (start.width + width_delta).clamp(min_width.min(max_width), max_width);
+    let height = width / PIP_ASPECT;
+    let x = anchor_x - width * f32::from(1 - horizontal) * 0.5;
+    let y = anchor_y - height * f32::from(1 - vertical) * 0.5;
+    clamp_pip_position(r(x, y, width, height), area)
+}
+
+/// Position fixe et espace disponible dans l'axe du geste.
+fn pip_resize_anchor(origin: f32, size: f32, area_origin: f32, area_size: f32, direction: i8) -> (f32, f32) {
+    match direction {
+        -1 => {
+            let far = origin + size;
+            (far, far - area_origin)
+        }
+        1 => (origin, (area_origin + area_size - origin).max(0.0)),
+        _ => (origin + size * 0.5, area_size),
+    }
 }
 
 /// Rectangle de la barre d'adresse en mode Horizontal (centrée entre boutons gauche et contrôles droite).

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crossbeam_channel::{Receiver, Sender};
 use imagine_core::{
     evaluate_memory_policy, extract_monogram, AppSettings, BrowserState, EngineKind, InternalPage, Lifecycle,
-    MemoryAction, MemoryPolicy, MemoryPressure, Shortcut, TabId, TabMeta, TabProtection,
+    MemoryAction, MemoryPolicy, MemoryPressure, PipCorner, Shortcut, TabId, TabMeta, TabProtection,
 };
 use imagine_engine::{EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument, Rect, TabRenderer};
 use imagine_engine_reader::ReaderTabRenderer;
@@ -153,10 +153,7 @@ impl TabManager {
                 return false;
             }
         }
-        if let Some(old) = ui.pip_tab {
-            if old == tab {
-                return false;
-            }
+        if let Some(old) = ui.pip_tab.filter(|&old| old != tab) {
             self.stop_pip(browser, ui, old, true);
         }
         browser.mark_tab_live(tab);
@@ -164,12 +161,16 @@ impl TabManager {
             meta.protection.pip = true;
         }
         ui.pip_tab = Some(tab);
+        ui.pip_corner = PipCorner::BottomRight;
+        ui.pip_custom_rect = None;
         true
     }
 
     pub fn stop_pip(&mut self, browser: &mut BrowserState, ui: &mut UiState, tab: TabId, exit: bool) {
         if ui.pip_tab == Some(tab) {
             ui.pip_tab = None;
+            ui.pip_corner = PipCorner::BottomRight;
+            ui.pip_custom_rect = None;
             if let Some(meta) = browser.tabs.iter_mut().find(|t| t.id == tab) {
                 meta.protection.pip = false;
             }
@@ -512,7 +513,11 @@ impl TabManager {
             EngineEvent::FullscreenChanged { tab, active } => {
                 self.pending_effects.push(TabSideEffect::FullscreenChanged { tab, active });
             }
-            EngineEvent::Pip(action) => self.pending_effects.push(TabSideEffect::Pip { tab: tab_id, action }),
+            EngineEvent::Pip(action) => {
+                self.pending_effects.push(TabSideEffect::Pip { tab: tab_id, action });
+                // Les gestes modifient directement les bornes de la WebView flottante.
+                return !matches!(action, PipAction::DragStart(_) | PipAction::DragMove { .. } | PipAction::DragEnd);
+            }
             EngineEvent::VideoPresenceChanged(present) => {
                 self.pending_effects.push(TabSideEffect::VideoPresence { tab: tab_id, present });
             }
@@ -953,6 +958,31 @@ mod tests {
         }
         manager.drop_tab(source);
         assert!(tx.send(EngineEvent::Pip(PipAction::Exit)).is_err());
+    }
+
+    #[test]
+    fn pip_enter_resets_geometry_after_a_replacement_or_reopening() {
+        let mut b = BrowserState::new_with_defaults(0);
+        let source = b.open_url_in_new_tab("https://example.com/video", 1);
+        let mut manager = manager_with_reader(source);
+        let storage = Storage::open_in_memory().unwrap();
+        let mut ui = UiState::default();
+        let moved = Rect { x: 10.0, y: 120.0, width: 512.0, height: 288.0 };
+
+        assert!(manager.enter_pip(&mut b, &mut ui, source));
+        ui.pip_corner = PipCorner::TopLeft;
+        ui.pip_custom_rect = Some(moved);
+        assert!(manager.handle_event(&mut b, &storage, (source, EngineEvent::Pip(PipAction::Enter)), 2, true));
+        assert_eq!(manager.pending_effects.pop(), Some(TabSideEffect::Pip { tab: source, action: PipAction::Enter }));
+        assert!(manager.enter_pip(&mut b, &mut ui, source));
+        assert_eq!((ui.pip_corner, ui.pip_custom_rect), (PipCorner::BottomRight, None));
+
+        ui.pip_corner = PipCorner::BottomLeft;
+        ui.pip_custom_rect = Some(moved);
+        manager.stop_pip(&mut b, &mut ui, source, true);
+        assert_eq!((ui.pip_tab, ui.pip_corner, ui.pip_custom_rect), (None, PipCorner::BottomRight, None));
+        assert!(manager.enter_pip(&mut b, &mut ui, source));
+        assert_eq!((ui.pip_corner, ui.pip_custom_rect), (PipCorner::BottomRight, None));
     }
 
     #[test]

@@ -100,7 +100,7 @@ if (window === window.top) {
     let removeOverlay = null;
     let videoPresent = null;
     let presenceTimer = null;
-    const pipAction = action => P({type: 'pip', action});
+    const pipAction = (action, fields) => P({type: 'pip', action, ...fields});
     const hasVideo = video => video.readyState >= 1 || !!video.currentSrc ||
         !!video.src || video.videoWidth > 0 || !video.paused;
     const pipWindow = {width: 384, height: 216, addEventListener() {}, removeEventListener() {}};
@@ -194,23 +194,78 @@ if (window === window.top) {
         const shadow = host.attachShadow({mode: 'closed'});
         const controlsStyle = document.createElement('style');
         controlsStyle.textContent = `
-            div {
+            .drag-surface {
+                position: fixed;
+                inset: 0;
+                z-index: 1;
+                border-radius: 12px;
+                pointer-events: auto;
+                touch-action: none;
+                cursor: grab;
+            }
+            .drag-surface[data-dragging] { cursor: grabbing; }
+            .resize-handle {
                 position: absolute;
-                right: 8px;
+                z-index: 2;
+                pointer-events: auto;
+                touch-action: none;
+            }
+            [data-resize="n"], [data-resize="s"] {
+                left: 18px; right: 18px; height: 8px; cursor: ns-resize;
+            }
+            [data-resize="e"], [data-resize="w"] {
+                top: 18px; bottom: 18px; width: 8px; cursor: ew-resize;
+            }
+            .resize-corner { width: 18px; height: 18px; }
+            [data-resize="nw"], [data-resize="se"] { cursor: nwse-resize; }
+            [data-resize="ne"], [data-resize="sw"] { cursor: nesw-resize; }
+            [data-resize^="n"] { top: 0; }
+            [data-resize^="s"] { bottom: 0; }
+            [data-resize$="e"] { right: 0; }
+            [data-resize$="w"] { left: 0; }
+            [data-resize="nw"]::after, [data-resize="se"]::after {
+                content: '';
+                position: absolute;
+                width: 10px;
+                height: 10px;
+                border: 0 solid rgba(255, 255, 255, .6);
+                filter: drop-shadow(0 1px 2px #000);
+                opacity: 0;
+                transition: opacity .15s;
+            }
+            [data-resize="nw"]::after {
+                top: 4px; left: 4px;
+                border-width: 1px 0 0 1px;
+                border-top-left-radius: 8px;
+            }
+            [data-resize="se"]::after {
+                bottom: 4px; right: 4px;
+                border-width: 0 1px 1px 0;
+                border-bottom-right-radius: 8px;
+            }
+            [data-resize]:hover::after { opacity: 1; }
+            .controls {
+                position: absolute;
+                z-index: 3;
+                right: 18px;
                 bottom: 8px;
                 display: flex;
                 gap: 4px;
                 padding: 4px;
+                box-sizing: border-box;
+                max-width: calc(100% - 36px);
                 border-radius: 8px;
                 background: rgba(0, 0, 0, .75);
                 opacity: 0;
                 pointer-events: none;
                 transition: opacity .15s;
             }
-            div[data-visible], div:focus-within { opacity: 1; pointer-events: auto; }
+            .controls[data-visible], .controls:focus-within { opacity: 1; }
+            .controls[data-visible] button, .controls:focus-within button { pointer-events: auto; }
             button {
                 appearance: none;
-                min-width: 32px;
+                min-width: 0;
+                width: 32px;
                 min-height: 30px;
                 padding: 2px;
                 border: 0;
@@ -218,11 +273,16 @@ if (window === window.top) {
                 background: transparent;
                 color: white;
                 font: 16px system-ui, sans-serif;
+                overflow: hidden;
                 cursor: pointer;
             }
             button:hover, button:focus-visible { background: #ffffff33; }
         `;
+        const dragSurface = document.createElement('div');
+        dragSurface.className = 'drag-surface';
         const bar = document.createElement('div');
+        bar.className = 'controls';
+        bar.addEventListener('pointerdown', event => event.stopPropagation());
         const togglePlayback = () => {
             if (video.paused) video.play().catch(() => {});
             else video.pause();
@@ -249,7 +309,7 @@ if (window === window.top) {
         addButton('↗', 'Retour à l’onglet', () => pipAction('focus-tab'));
         addButton('×', 'Fermer PiP', () => pipAction('close'));
         shadow.appendChild(controlsStyle);
-        shadow.appendChild(bar);
+        shadow.appendChild(dragSurface);
 
         const handlers = new AbortController();
         const options = {signal: handlers.signal};
@@ -269,18 +329,111 @@ if (window === window.top) {
         root.addEventListener('pointerleave', () => bar.removeAttribute('data-visible'), options);
         if (root.matches(':hover')) showControls();
 
-        // Attend un éventuel double-clic avant de modifier la lecture.
+        // Arbitre les clics à la fin du geste, même si la WebView a bougé sous le curseur.
         let clickTimer;
-        const interceptVideoClick = event => {
-            if (event.target !== video) return;
-            event.preventDefault();
-            event.stopImmediatePropagation();
+        let lastClick;
+        const cancelClick = () => {
             clearTimeout(clickTimer);
-            if (event.type === 'dblclick') pipAction('focus-tab');
-            else if (event.detail <= 1) clickTimer = setTimeout(togglePlayback, 300);
+            lastClick = null;
         };
-        window.addEventListener('click', interceptVideoClick, {...options, capture: true});
-        window.addEventListener('dblclick', interceptVideoClick, {...options, capture: true});
+        const clickVideo = event => {
+            const {screenX, screenY} = event;
+            if (lastClick) {
+                const doubleClick = Math.hypot(screenX - lastClick.x, screenY - lastClick.y) < 5;
+                cancelClick();
+                if (doubleClick) {
+                    pipAction('focus-tab');
+                    return;
+                }
+                togglePlayback();
+            }
+            lastClick = {x: screenX, y: screenY};
+            clickTimer = setTimeout(() => {
+                lastClick = null;
+                togglePlayback();
+            }, 260);
+        };
+
+        let gesture = null;
+        let frame = null;
+        const sendMove = () => {
+            frame = null;
+            pipAction('drag-move', {dx: gesture.dx, dy: gesture.dy});
+        };
+        const startDrag = () => {
+            gesture.dragging = true;
+            cancelClick();
+            if (gesture.mode === 'move') dragSurface.setAttribute('data-dragging', '');
+            pipAction('drag-start', {mode: gesture.mode});
+        };
+        const updateDrag = event => {
+            const dx = event.screenX - gesture.x;
+            const dy = event.screenY - gesture.y;
+            if (!gesture.dragging) {
+                if (Math.hypot(dx, dy) < 5) return;
+                startDrag();
+            }
+            if (dx === gesture.dx && dy === gesture.dy) return;
+            gesture.dx = dx;
+            gesture.dy = dy;
+            if (frame === null) frame = requestAnimationFrame(sendMove);
+        };
+        const finishDrag = event => {
+            if (!gesture || (event && gesture.id !== event.pointerId)) return;
+            const released = event?.type === 'pointerup';
+            if (released) updateDrag(event);
+            if (frame !== null) {
+                cancelAnimationFrame(frame);
+                if (released) sendMove();
+                frame = null;
+            }
+            const {target, id, dragging} = gesture;
+            gesture = null;
+            dragSurface.removeAttribute('data-dragging');
+            if (target.hasPointerCapture(id)) target.releasePointerCapture(id);
+            if (dragging) pipAction('drag-end');
+            else if (released) clickVideo(event);
+        };
+        const bindGesture = (target, mode) => {
+            target.addEventListener('pointerdown', event => {
+                if (event.button !== 0 || gesture) return;
+                event.stopPropagation();
+                event.preventDefault();
+                target.setPointerCapture(event.pointerId);
+                gesture = {
+                    target, mode, id: event.pointerId, x: event.screenX, y: event.screenY,
+                    dx: 0, dy: 0, dragging: false
+                };
+                if (mode !== 'move') startDrag();
+            }, options);
+            target.addEventListener('pointermove', event => {
+                if (gesture?.id !== event.pointerId) return;
+                event.stopPropagation();
+                updateDrag(event);
+            }, options);
+            for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                target.addEventListener(name, finishDrag, options);
+            }
+            for (const name of ['click', 'dblclick']) {
+                target.addEventListener(name, event => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                }, options);
+            }
+        };
+        bindGesture(dragSurface, 'move');
+        for (const mode of ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se']) {
+            const handle = document.createElement('div');
+            handle.className = mode.length === 2 ? 'resize-handle resize-corner' : 'resize-handle';
+            handle.setAttribute('data-resize', mode);
+            bindGesture(handle, mode);
+            shadow.appendChild(handle);
+        }
+        shadow.appendChild(bar);
+        window.addEventListener('blur', () => {
+            finishDrag();
+            cancelClick();
+        }, options);
 
         const ancestors = [];
         for (let parent = video.parentElement; parent; parent = parent.parentElement) {
@@ -293,7 +446,8 @@ if (window === window.top) {
         root.classList.add('__imagine-pip-active');
         removeOverlay = () => {
             handlers.abort();
-            clearTimeout(clickTimer);
+            finishDrag();
+            cancelClick();
             root.classList.remove('__imagine-pip-active');
             video.removeAttribute('data-imagine-pip-video');
             for (const parent of ancestors) parent.removeAttribute('data-imagine-pip-ancestor');
@@ -671,6 +825,30 @@ mod tests {
     }
 
     #[test]
+    fn floating_pip_has_captured_drag_and_eight_resize_handles() {
+        let (_, overlay) = BASE_SCRIPT.split_once("const shadow = host.attachShadow({mode: 'closed'});").unwrap();
+        let (overlay, _) = overlay.split_once("function exit()").unwrap();
+        for feature in [
+            "bindGesture(dragSurface, 'move');",
+            "for (const mode of ['n', 's', 'e', 'w', 'nw', 'ne', 'sw', 'se'])",
+            "target.setPointerCapture(event.pointerId)",
+            "Math.hypot(dx, dy) < 5",
+            "['pointerup', 'pointercancel', 'lostpointercapture']",
+            "requestAnimationFrame(sendMove)",
+            "pipAction('drag-start'",
+            "pipAction('drag-move'",
+            "pipAction('drag-end'",
+            "cursor: ns-resize;",
+            "cursor: ew-resize;",
+            "cursor: nwse-resize;",
+            "cursor: nesw-resize;",
+        ] {
+            assert!(overlay.contains(feature), "{feature}");
+        }
+        assert!(!BASE_SCRIPT.contains("innerHTML"));
+    }
+
+    #[test]
     fn fullscreen_listeners_use_capture_and_reset_on_pagehide() {
         for listener in [
             "['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true))",
@@ -741,6 +919,6 @@ mod tests {
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
         // Le pont PiP et ses styles s'ajoutent au script chargé par page.
-        assert!(on.len() < 22 * 1024, "script trop gros : {}", on.len());
+        assert!(on.len() < 28 * 1024, "script trop gros : {}", on.len());
     }
 }

@@ -1,4 +1,4 @@
-use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, PipCorner, ResolvedTheme, TabId, ThemeMode};
+use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, PipCorner, PipDragMode, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{ImageId, TextAlign};
 use imagine_platform::MemorySnapshot;
@@ -261,6 +261,95 @@ fn pip_rect_respects_corners_margins_and_aspect_ratio() {
             Rect::default(),
         );
     }
+}
+
+#[test]
+fn resolve_pip_rect_places_the_default_and_refits_custom_geometry_after_a_window_resize() {
+    let corner = PipCorner::BottomRight;
+    let content = r(240.0, 98.0, 1100.0, 650.0);
+    assert_eq!(crate::resolve_pip_rect(content, corner, None), r(940.0, 516.0, 384.0, 216.0));
+
+    let custom = r(700.0, 330.0, 600.0, 337.5);
+    assert_eq!(crate::resolve_pip_rect(content, corner, Some(custom)), custom);
+    let smaller = r(300.0, 125.0, 400.0, 250.0);
+    assert_eq!(
+        crate::resolve_pip_rect(smaller, corner, Some(custom)),
+        r(404.0, 205.0, 288.0, 162.0),
+    );
+    assert_eq!(
+        crate::resolve_pip_rect(smaller, corner, Some(r(0.0, 0.0, 30.0, 99.0))),
+        r(308.0, 133.0, 200.0, 112.5),
+    );
+    let short = r(10.0, 20.0, 300.0, 120.0);
+    let fitted = crate::resolve_pip_rect(short, corner, Some(custom));
+    assert!((fitted.height - 78.0).abs() < 0.001);
+    assert_eq!(fitted.height, fitted.width / (16.0 / 9.0));
+    assert_eq!(crate::resolve_pip_rect(r(0.0, 0.0, 179.0, 300.0), corner, Some(custom)), Rect::default());
+    assert_eq!(crate::resolve_pip_rect(r(0.0, 0.0, 300.0, 109.0), corner, Some(custom)), Rect::default());
+}
+
+#[test]
+fn pip_move_preserves_size_and_clamps_to_all_four_edges() {
+    let content = r(240.0, 98.0, 1000.0, 600.0);
+    let start = r(520.0, 360.0, 160.0, 90.0);
+    for (dx, dy, x, y) in [
+        (36.0, -21.0, 556.0, 339.0),
+        (-2000.0, 0.0, 248.0, 360.0),
+        (2000.0, 0.0, 1072.0, 360.0),
+        (0.0, -2000.0, 520.0, 106.0),
+        (0.0, 2000.0, 520.0, 600.0),
+    ] {
+        assert_eq!(crate::apply_pip_drag(start, PipDragMode::Move, dx, dy, content), r(x, y, 160.0, 90.0));
+    }
+}
+
+#[test]
+fn pip_resize_preserves_the_opposite_anchor_for_every_handle() {
+    use PipDragMode::*;
+    let content = r(40.0, 60.0, 1200.0, 800.0);
+    let start = r(444.0, 340.0, 320.0, 180.0);
+    for (mode, hx, hy, expected_max) in [
+        (North, 0.0, -1.0, 452.0 * (16.0 / 9.0)),
+        (South, 0.0, 1.0, 888.0),
+        (East, 1.0, 0.0, 788.0),
+        (West, -1.0, 0.0, 716.0),
+        (NorthWest, -1.0, -1.0, 716.0),
+        (NorthEast, 1.0, -1.0, 788.0),
+        (SouthWest, -1.0, 1.0, 716.0),
+        (SouthEast, 1.0, 1.0, 788.0),
+    ] {
+        for (dx, dy, expected_width) in [(64.0, 36.0, 384.0), (-2000.0, -2000.0, 200.0), (2000.0, 2000.0, expected_max)] {
+            let rect = crate::apply_pip_drag(start, mode, hx * dx, hy * dy, content);
+            assert!((rect.width - expected_width).abs() < 0.001, "{mode:?} {rect:?}");
+            assert_eq!(rect.height, rect.width / (16.0 / 9.0));
+            let anchor = |rect: Rect| (
+                rect.x + rect.width * (1.0 - hx) * 0.5,
+                rect.y + rect.height * (1.0 - hy) * 0.5,
+            );
+            let (x, y) = anchor(rect);
+            let (sx, sy) = anchor(start);
+            assert!((x - sx).abs() < 0.001 && (y - sy).abs() < 0.001, "{mode:?} {rect:?}");
+            assert!(rect.x >= 48.0 && rect.y >= 68.0);
+            assert!(rect.x + rect.width <= 1232.001 && rect.y + rect.height <= 852.001);
+        }
+    }
+}
+
+#[test]
+fn pip_resize_respects_tight_anchors_and_centers_side_handles_when_space_allows() {
+    let content = r(40.0, 60.0, 1000.0, 600.0);
+    let start = r(48.0, 68.0, 320.0, 180.0);
+    let east = crate::apply_pip_drag(start, PipDragMode::East, 2000.0, 0.0, content);
+    assert_eq!(east, r(48.0, 68.0, 738.0, 415.125));
+    let south = crate::apply_pip_drag(start, PipDragMode::South, 0.0, 2000.0, content);
+    assert_eq!(south, east);
+
+    let near_edge = r(780.0, 540.0, 160.0, 90.0);
+    let corner = crate::apply_pip_drag(near_edge, PipDragMode::SouthEast, 2000.0, 2000.0, content);
+    assert_eq!(corner, r(780.0, 540.0, 112.0 * (16.0 / 9.0), 112.0));
+    let small = r(0.0, 0.0, 270.0, 160.0);
+    let min = crate::apply_pip_drag(r(20.0, 30.0, 176.0, 99.0), PipDragMode::East, -500.0, 0.0, small);
+    assert_eq!(min, r(20.0, 34.5, 160.0, 90.0));
 }
 
 #[test]

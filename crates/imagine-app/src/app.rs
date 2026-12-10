@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use imagine_core::{
     AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
-    InternalPage, Lifecycle, PasswordMeta, Shortcut, StartupBehavior, TabId, UpdateStatus,
+    InternalPage, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::{PipAction, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
@@ -93,6 +93,16 @@ fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> f32 {
         MouseScrollDelta::LineDelta(_, y) => y * 48.0,
         MouseScrollDelta::PixelDelta(position) => position.to_logical::<f32>(scale).y,
     }
+}
+
+fn pip_cursor_delta(
+    start: Option<(f64, f64)>, current: Option<(f64, f64)>, platform: PlatformChrome,
+    scale: f64, fallback: (f32, f32),
+) -> (f32, f32) {
+    let Some((start, current)) = start.zip(current) else { return fallback };
+    // AppKit fournit déjà des points, alors que GetCursorPos donne des pixels physiques.
+    let scale = if platform == PlatformChrome::Windows { scale } else { 1.0 };
+    (((current.0 - start.0) / scale) as f32, ((current.1 - start.1) / scale) as f32)
 }
 
 fn update_hover(
@@ -295,6 +305,13 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PipDragState {
+    mode: PipDragMode,
+    start_rect: Rect,
+    start_cursor: Option<(f64, f64)>,
+}
+
 struct WinState {
     key: u32,
     is_private: bool,
@@ -304,6 +321,7 @@ struct WinState {
     window: Arc<Window>,
     browser: BrowserState,
     ui: UiState,
+    pip_drag: Option<PipDragState>,
     video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
     select_all_field: bool,
@@ -652,10 +670,11 @@ impl<'a> WindowContext<'a> {
             PipAction::Enter => {
                 if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                     self.shared.tabs.exit_pip(tab);
-                } else if self.shared.tabs.enter_pip(&mut self.win.browser, &mut self.win.ui, tab)
-                    && self.win.browser.active_tab == Some(tab)
-                {
-                    self.show_pip_toast("Incrustation vidéo active — changez d'onglet pour la garder affichée");
+                } else if self.shared.tabs.enter_pip(&mut self.win.browser, &mut self.win.ui, tab) {
+                    self.win.pip_drag = None;
+                    if self.win.browser.active_tab == Some(tab) {
+                        self.show_pip_toast("Incrustation vidéo active — changez d'onglet pour la garder affichée");
+                    }
                 }
             }
             PipAction::Exit => self.stop_pip(tab, false),
@@ -664,7 +683,33 @@ impl<'a> WindowContext<'a> {
                 let action = if action == PipAction::FocusTab { UiAction::FocusPipTab } else { UiAction::CyclePipCorner };
                 self.dispatch(action);
             }
-            PipAction::FocusTab | PipAction::NextCorner => {}
+            PipAction::DragStart(mode) if self.win.ui.pip_tab == Some(tab) => {
+                self.win.pip_drag = self.win.last_frame.as_ref()
+                    .and_then(|frame| pip_target(&self.win.browser, &self.win.ui, frame.content_rect))
+                    .map(|(_, start_rect)| PipDragState {
+                        mode,
+                        start_rect,
+                        start_cursor: imagine_platform::global_cursor_position(),
+                    });
+            }
+            PipAction::DragMove { dx, dy } if self.win.ui.pip_tab == Some(tab) => {
+                let Some(drag) = self.win.pip_drag else { return };
+                let Some(frame) = &self.win.last_frame else { return };
+                if self.win.browser.active_tab == Some(tab) {
+                    self.win.pip_drag = None;
+                    return;
+                }
+                let (dx, dy) = pip_cursor_delta(
+                    drag.start_cursor, imagine_platform::global_cursor_position(), PlatformChrome::current(),
+                    self.win.window.scale_factor(), (dx, dy),
+                );
+                let rect = imagine_ui::apply_pip_drag(drag.start_rect, drag.mode, dx, dy, frame.content_rect);
+                self.win.ui.pip_custom_rect = Some(rect);
+                self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
+            }
+            PipAction::DragEnd if self.win.ui.pip_tab == Some(tab) => self.win.pip_drag = None,
+            PipAction::FocusTab | PipAction::NextCorner
+            | PipAction::DragStart(_) | PipAction::DragMove { .. } | PipAction::DragEnd => {}
             PipAction::Unavailable => self.show_pip_toast("Aucune vidéo détectée sur cette page"),
         }
     }
@@ -682,6 +727,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn stop_pip(&mut self, tab: TabId, exit: bool) {
+        if self.win.ui.pip_tab == Some(tab) {
+            self.win.pip_drag = None;
+        }
         self.shared.tabs.stop_pip(&mut self.win.browser, &mut self.win.ui, tab, exit);
     }
 
@@ -784,6 +832,7 @@ impl<'a> WindowContext<'a> {
         if !self.shared.tabs.close(&mut self.win.browser, &mut self.win.ui, id, now) {
             return;
         }
+        self.win.pip_drag = None;
         self.win.video_tabs.remove(&id);
         self.shared.owner.remove(&id);
         // BrowserState crée un nouvel onglet quand le dernier est fermé.
@@ -832,7 +881,7 @@ impl<'a> WindowContext<'a> {
             self.win.window.request_redraw();
         }
         let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        if animating {
+        if animating || self.win.pip_drag.is_some() {
             self.win.frame_interval()
         } else if loading {
             TICK_LOADING
@@ -910,6 +959,7 @@ impl<'a> WindowContext<'a> {
             }
             WindowEvent::Focused(false) => {
                 self.win.title_bar_click = None;
+                self.win.pip_drag = None;
                 if self.win.ui.bookmark_drag.is_some() {
                     self.shared.pointer_drag = None;
                     self.win.cancel_bookmark_drag();
@@ -1774,6 +1824,9 @@ impl<'a> WindowContext<'a> {
         self.leave_fullscreen(true);
         if self.win.browser.navigate_active(raw, now_ms()).is_some() {
             if let Some(tab) = self.win.browser.active_tab {
+                if self.win.ui.pip_tab == Some(tab) {
+                    self.win.pip_drag = None;
+                }
                 self.win.video_tabs.remove(&tab);
             }
             self.clear_internal_editors();
@@ -2040,7 +2093,11 @@ impl<'a> WindowContext<'a> {
                     self.activate(tab);
                 }
             }
-            UiAction::CyclePipCorner => self.win.ui.pip_corner = self.win.ui.pip_corner.next(),
+            UiAction::CyclePipCorner => {
+                self.win.pip_drag = None;
+                self.win.ui.pip_custom_rect = None;
+                self.win.ui.pip_corner = self.win.ui.pip_corner.next();
+            }
             UiAction::HibernateTab(id) => {
                 self.shared.tabs.hibernate(&mut self.win.browser, id);
             }
@@ -2735,6 +2792,14 @@ impl<'a> WindowContext<'a> {
             self.win.advance_bookmark_animation(Duration::ZERO);
         }
         let mut out = self.build(false, w, h);
+        if self.win.ui.pip_custom_rect.is_some()
+            && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
+        {
+            let rect = imagine_ui::resolve_pip_rect(out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect);
+            if rect.width > 0.0 {
+                self.win.ui.pip_custom_rect = Some(rect);
+            }
+        }
         let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
         let pip_visible = pip_target.is_some();
         let use_window = use_overlay_window(overlay_requested, active_is_webview, pip_visible, self.win.overlay_failed);
@@ -2773,6 +2838,9 @@ impl<'a> WindowContext<'a> {
         let hide = overlay_requested && (active_is_webview || pip_visible) && inline;
         if hide {
             pip_target = None;
+        }
+        if pip_target.is_none() {
+            self.win.pip_drag = None;
         }
         if !onboarding {
             self.shared.tabs.sync_active(
@@ -2931,8 +2999,10 @@ fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(Ta
     {
         return None;
     }
-    let rect = imagine_ui::pip_rect(content, ui.pip_corner);
-    (rect.width > 0.0 && rect.height > 0.0).then_some((tab, rect))
+    let default = imagine_ui::resolve_pip_rect(content, ui.pip_corner, None);
+    // Le rectangle interactif est déjà borné pour ce contenu. Un déplacement
+    // conserve notamment une taille initiale inférieure au minimum de resize.
+    (default.width > 0.0).then_some((tab, ui.pip_custom_rect.unwrap_or(default)))
 }
 
 fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: bool, failed: bool) -> bool {
@@ -3070,6 +3140,17 @@ mod tests {
     }
 
     #[test]
+    fn pip_cursor_delta_uses_logical_points_and_falls_back_to_ipc() {
+        let start = Some((-24.0, 52.0));
+        let current = Some((51.0, 22.0));
+        let fallback = (8.5, 9.5);
+        assert_eq!(pip_cursor_delta(start, current, PlatformChrome::MacOs, 2.0, fallback), (75.0, -30.0));
+        assert_eq!(pip_cursor_delta(start, current, PlatformChrome::Windows, 1.5, fallback), (50.0, -20.0));
+        assert_eq!(pip_cursor_delta(start, None, PlatformChrome::Windows, 1.5, fallback), fallback);
+        assert_eq!(pip_cursor_delta(None, current, PlatformChrome::MacOs, 2.0, fallback), fallback);
+    }
+
+    #[test]
     fn floating_pip_uses_an_overlay_window_even_above_native_content() {
         let mut browser = BrowserState::new_with_defaults(0);
         let source = browser.open_url_in_new_tab("https://example.com/video", 1);
@@ -3084,6 +3165,9 @@ mod tests {
         assert!(use_overlay_window(true, false, target.is_some(), false));
         assert!(!use_overlay_window(true, false, target.is_some(), true));
         assert!(!use_overlay_window(false, false, target.is_some(), false));
+        let moved = Rect { x: 8.0, y: 120.0, width: 160.0, height: 90.0 };
+        ui.pip_custom_rect = Some(moved);
+        assert_eq!(pip_target(&browser, &ui, content), Some((source, moved)));
         ui.content_fullscreen = true;
         assert!(pip_target(&browser, &ui, content).is_none());
 
