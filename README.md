@@ -2,14 +2,14 @@
 
 Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
 
-Version du workspace et des paquets documentés **0.2.1**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
+Version du workspace et des paquets documentés **0.2.2**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
 Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.2.1-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
-- **Windows x64.** Lancez `Imagine-0.2.1-windows-x64.exe` directement ou extrayez `Imagine-0.2.1-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.2.2-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.2.2-windows-x64.exe` directement ou extrayez `Imagine-0.2.2-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
 ## Fonctionnalités
 
