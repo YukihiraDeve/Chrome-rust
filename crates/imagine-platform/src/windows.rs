@@ -755,7 +755,9 @@ pub fn set_floating_overlay_hit_regions(
             let max_dim = (x2 - x1).min(y2 - y1).max(0);
             let diameter = to_physical(f64::from(region.radius.max(0.0)) * 2.0).clamp(0, max_dim);
             let next = if diameter > 0 {
-                CreateRoundRectRgn(x1, y1, x2, y2, diameter, diameter)
+                // `CreateRoundRectRgn` exclut les bords droit et bas d'un pixel supplémentaire
+                // par rapport à `CreateRectRgn` (contrat GDI Win32).
+                CreateRoundRectRgn(x1, y1, x2 + 1, y2 + 1, diameter, diameter)
             } else {
                 CreateRectRgn(x1, y1, x2, y2)
             };
@@ -842,15 +844,16 @@ pub fn set_overlay_clip_regions(
         let mut region = HRGN::default();
         for &(x, y, width, height, radius) in panels {
             let (x, y) = (f64::from(x), f64::from(y));
+            let x1 = to_physical(x);
+            let y1 = to_physical(y);
+            let x2 = to_physical(x + f64::from(width));
+            let y2 = to_physical(y + f64::from(height));
             let diameter = to_physical(f64::from(radius.max(0.0)) * 2.0);
-            let next = CreateRoundRectRgn(
-                to_physical(x),
-                to_physical(y),
-                to_physical(x + f64::from(width)),
-                to_physical(y + f64::from(height)),
-                diameter,
-                diameter,
-            );
+            let next = if diameter > 0 {
+                CreateRoundRectRgn(x1, y1, x2 + 1, y2 + 1, diameter, diameter)
+            } else {
+                CreateRectRgn(x1, y1, x2, y2)
+            };
             if next.is_invalid() {
                 if !region.is_invalid() {
                     let _ = DeleteObject(region.into());

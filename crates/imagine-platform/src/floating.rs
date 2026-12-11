@@ -38,6 +38,58 @@ impl FloatingRegion {
     }
 }
 
+/// Marge horizontale (en px logiques) autour d'une pilule flottante Windows transparente
+/// afin d'englober l'anti-aliasing SDF et l'ombre douce sans coupure GDI `SetWindowRgn`.
+pub const WINDOWS_TRANSPARENT_PAD_X: f32 = 22.0;
+/// Marge supérieure (en px logiques) autour d'une pilule flottante Windows transparente.
+pub const WINDOWS_TRANSPARENT_PAD_TOP: f32 = 18.0;
+/// Marge inférieure (en px logiques) autour d'une pilule flottante Windows transparente
+/// (inclut le décalage vertical d'ombre douce `offset_y <= 6` + `blur <= 18`).
+pub const WINDOWS_TRANSPARENT_PAD_BOTTOM: f32 = 26.0;
+
+/// Étend chaque région valide de la marge transparente Windows, la borne dans
+/// `[0.0, viewport_w] × [0.0, viewport_h]` et force `radius = 0.0` afin que `SetWindowRgn`
+/// utilise un rectangle (`CreateRectRgn`) dans des pixels 100 % transparents (`alpha = 0`).
+pub fn expand_transparent_floating_regions(
+    regions: &[FloatingRegion],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<FloatingRegion> {
+    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(regions.len());
+    for region in regions {
+        if !region.x.is_finite()
+            || !region.y.is_finite()
+            || !region.width.is_finite()
+            || !region.height.is_finite()
+            || region.width <= 0.0
+            || region.height <= 0.0
+        {
+            continue;
+        }
+        let x0 = (region.x - WINDOWS_TRANSPARENT_PAD_X).clamp(0.0, viewport_w);
+        let y0 = (region.y - WINDOWS_TRANSPARENT_PAD_TOP).clamp(0.0, viewport_h);
+        let x1 = (region.x + region.width + WINDOWS_TRANSPARENT_PAD_X).clamp(0.0, viewport_w);
+        let y1 = (region.y + region.height + WINDOWS_TRANSPARENT_PAD_BOTTOM).clamp(0.0, viewport_h);
+        let width = x1 - x0;
+        let height = y1 - y0;
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        out.push(FloatingRegion {
+            x: x0,
+            y: y0,
+            width,
+            height,
+            radius: 0.0,
+        });
+    }
+    out
+}
+
 /// Type de fond translucide appliqué derrière les pilules flottantes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatingBackdrop {
@@ -876,5 +928,123 @@ mod tests {
     fn accessibility_queries_do_not_panic() {
         let _ = prefers_reduced_motion();
         let _ = prefers_reduced_transparency();
+    }
+
+    #[test]
+    fn expand_transparent_floating_regions_expands_and_clears_radius() {
+        let regions = [
+            FloatingRegion {
+                x: 100.0,
+                y: 100.0,
+                width: 32.0,
+                height: 32.0,
+                radius: 16.0,
+            },
+            FloatingRegion {
+                x: 200.0,
+                y: 80.0,
+                width: 560.0,
+                height: 36.0,
+                radius: 18.0,
+            },
+        ];
+        let expanded = expand_transparent_floating_regions(&regions, 1280.0, 800.0);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(
+            expanded[0],
+            FloatingRegion {
+                x: 100.0 - WINDOWS_TRANSPARENT_PAD_X,
+                y: 100.0 - WINDOWS_TRANSPARENT_PAD_TOP,
+                width: 32.0 + 2.0 * WINDOWS_TRANSPARENT_PAD_X,
+                height: 32.0 + WINDOWS_TRANSPARENT_PAD_TOP + WINDOWS_TRANSPARENT_PAD_BOTTOM,
+                radius: 0.0,
+            }
+        );
+        assert_eq!(
+            expanded[1],
+            FloatingRegion {
+                x: 200.0 - WINDOWS_TRANSPARENT_PAD_X,
+                y: 80.0 - WINDOWS_TRANSPARENT_PAD_TOP,
+                width: 560.0 + 2.0 * WINDOWS_TRANSPARENT_PAD_X,
+                height: 36.0 + WINDOWS_TRANSPARENT_PAD_TOP + WINDOWS_TRANSPARENT_PAD_BOTTOM,
+                radius: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn expand_transparent_floating_regions_clamps_to_viewport_bounds() {
+        let regions = [
+            FloatingRegion {
+                x: 8.0,
+                y: 6.0,
+                width: 32.0,
+                height: 32.0,
+                radius: 16.0,
+            },
+            FloatingRegion {
+                x: 1260.0,
+                y: 780.0,
+                width: 32.0,
+                height: 32.0,
+                radius: 16.0,
+            },
+        ];
+        let expanded = expand_transparent_floating_regions(&regions, 1280.0, 800.0);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(
+            expanded[0],
+            FloatingRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 8.0 + 32.0 + WINDOWS_TRANSPARENT_PAD_X,
+                height: 6.0 + 32.0 + WINDOWS_TRANSPARENT_PAD_BOTTOM,
+                radius: 0.0,
+            }
+        );
+        assert_eq!(
+            expanded[1],
+            FloatingRegion {
+                x: 1260.0 - WINDOWS_TRANSPARENT_PAD_X,
+                y: 780.0 - WINDOWS_TRANSPARENT_PAD_TOP,
+                width: 1280.0 - (1260.0 - WINDOWS_TRANSPARENT_PAD_X),
+                height: 800.0 - (780.0 - WINDOWS_TRANSPARENT_PAD_TOP),
+                radius: 0.0,
+            }
+        );
+    }
+
+    #[test]
+    fn expand_transparent_floating_regions_skips_invalid_and_outside() {
+        let regions = [
+            FloatingRegion::default(),
+            FloatingRegion {
+                x: 10.0,
+                y: 10.0,
+                width: -5.0,
+                height: 20.0,
+                radius: 4.0,
+            },
+            FloatingRegion {
+                x: 1500.0,
+                y: 100.0,
+                width: 32.0,
+                height: 32.0,
+                radius: 16.0,
+            },
+        ];
+        assert!(expand_transparent_floating_regions(&regions, 1280.0, 800.0).is_empty());
+        assert!(expand_transparent_floating_regions(
+            &[FloatingRegion {
+                x: 10.0,
+                y: 10.0,
+                width: 32.0,
+                height: 32.0,
+                radius: 16.0,
+            }],
+            0.0,
+            800.0
+        )
+        .is_empty());
     }
 }

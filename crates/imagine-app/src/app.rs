@@ -3350,17 +3350,26 @@ impl<'a> WindowContext<'a> {
 
         #[cfg(target_os = "windows")]
         if out.compact_active && floating_separate_layer {
-            let mut regions = to_floating_regions(&out.floating_hit_regions);
-            if !out.compact_tabs_visible && !self.win.browser.settings.compact_tabs_pinned {
-                regions.push(FloatingRegion {
-                    x: 0.0,
-                    y: 0.0,
-                    width: w,
-                    height: imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H,
-                    radius: 0.0,
-                });
-            }
             if let Some(floating) = self.win.floating_overlay.as_mut() {
+                let base_regions = to_floating_regions(&out.floating_hit_regions);
+                let mut regions = if floating.surface.transparent {
+                    imagine_platform::floating::expand_transparent_floating_regions(
+                        &base_regions,
+                        w,
+                        h,
+                    )
+                } else {
+                    base_regions
+                };
+                if !out.compact_tabs_visible && !self.win.browser.settings.compact_tabs_pinned {
+                    regions.push(FloatingRegion {
+                        x: 0.0,
+                        y: 0.0,
+                        width: w,
+                        height: imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H,
+                        radius: 0.0,
+                    });
+                }
                 let scale_changed = (floating.scale - scale).abs() > 1e-4;
                 if scale_changed || floating.regions != regions {
                     imagine_platform::set_floating_overlay_hit_regions(
