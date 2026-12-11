@@ -1048,13 +1048,19 @@ fn build_overlay(
         }
         let panel = split_ui::draw_drop_preview(&mut op, target, edge);
         panels.push((panel, 12.0));
-        if let Some(chip) = split_ui::draw_drop_chip(&mut op, input, panel) {
+        let chip = split_ui::draw_drop_chip(&mut op, input, viewport);
+        if let Some(chip) = chip {
             panels.push((chip, 9.0));
         }
         if out.compact_active {
             overlay_top = TAB_BAR_H;
         }
-        (panel, panel, UiAction::NoOp)
+        let bounds = chip.map_or(panel, |c| rect_union(panel, c));
+        (bounds, bounds, UiAction::NoOp)
+    } else if input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some() && !input.overlay_opaque {
+        let chip = split_ui::draw_drop_chip(&mut op, input, viewport)?;
+        panels.push((chip, 10.0));
+        (chip, chip, UiAction::NoOp)
     } else if let Some(drag) = &input.ui.bookmark_drag {
         let panel = drag.rect();
         op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)

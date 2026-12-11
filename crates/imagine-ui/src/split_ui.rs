@@ -981,16 +981,18 @@ pub(crate) fn draw_drop_chip(
         .clamp(96.0, 220.0)
         .min(viewport.width);
     let height = 30.0_f32.min(viewport.height);
+    let below = y + 12.0 + height <= viewport.y + viewport.height;
+    let chip_y = if below { y + 12.0 } else { y - height - 8.0 };
     let chip = r(
-        clamp_safe(x + 10.0, viewport.x, viewport.x + viewport.width - width),
-        clamp_safe(y - height - 8.0, viewport.y, viewport.y + viewport.height - height),
+        clamp_safe(x - width / 2.0, viewport.x, viewport.x + viewport.width - width),
+        clamp_safe(chip_y, viewport.y, viewport.y + viewport.height - height),
         width,
         height,
     );
     p.push_quad(
-        Quad::rounded(chip.x, chip.y, chip.width, chip.height, pal.surface, 9.0)
-            .with_border(pal.border, 1.0)
-            .with_shadow(pal.shadow, 18.0, 4.0),
+        Quad::rounded(chip.x, chip.y, chip.width, chip.height, pal.overlay_bg, 9.0)
+            .with_border(pal.accent, 1.2)
+            .with_shadow(pal.shadow, 20.0, 6.0),
     );
     let icon = r(chip.x + 9.0, chip.y + 6.0, 18.0, 18.0);
     if let Some(tab) = tab {

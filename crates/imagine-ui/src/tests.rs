@@ -1259,6 +1259,7 @@ fn bookmarks_bar_follows_settings_on_native_and_web_pages() {
     let browse = UiAction::OpenInternalPage(InternalPage::Bookmarks);
     let ui = UiState::default();
     let mut b = browser(LayoutMode::Horizontal);
+    b.settings.show_newtab_shortcuts = false;
     let base_y = TAB_BAR_H + TOOLBAR_H;
     assert_eq!(b.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
     for mode in BookmarksBarMode::ALL {
@@ -1298,7 +1299,8 @@ fn bookmarks_bar_follows_settings_on_native_and_web_pages() {
 
 #[test]
 fn bookmarks_bar_fits_empty_state_and_overflow_links() {
-    let b = browser(LayoutMode::Horizontal);
+    let mut b = browser(LayoutMode::Horizontal);
+    b.settings.show_newtab_shortcuts = false;
     let ui = UiState::default();
     let f = build_frame(&test_input(&b, &ui));
     assert!(has(&f, &UiAction::OpenInternalPage(InternalPage::Import)));
@@ -4225,4 +4227,68 @@ fn split_tab_context_actions_draw_their_section_and_edge_icons() {
         assert_overlay_click(&f, &UiAction::SplitTabWithActive { tab: target, edge });
         assert!(overlay.texts.iter().any(|t| t.text == label));
     }
+}
+
+#[test]
+fn tab_drag_chip_follows_cursor_without_a_split_edge() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let dragged = b.open_url_in_new_tab("https://docs.example.org", 2);
+    b.tabs.iter_mut().find(|tab| tab.id == dragged).unwrap().title = "Guide tenu".into();
+    let ui = UiState {
+        dragging_tab: Some(dragged),
+        split_drop_cursor: Some((500.0, 300.0)),
+        split_drop_edge: None,
+        ..UiState::default()
+    };
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.overlay_pointer_passthrough);
+    let rect = f.overlay_rect.expect("puce flottante");
+    assert!(rect.x <= 500.0 && rect.x + rect.width >= 500.0);
+    assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Guide tenu"));
+}
+
+#[test]
+fn split_drop_overlay_rect_includes_the_chip_outside_the_panel() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let dragged = b.open_url_in_new_tab("https://docs.example.org", 2);
+    let base_ui = UiState { dragging_tab: Some(dragged), ..UiState::default() };
+    let with_edge = |cursor| UiState {
+        split_drop_edge: Some(SplitEdge::Right),
+        split_drop_cursor: Some(cursor),
+        ..base_ui.clone()
+    };
+    let near = build_frame(&test_input(&b, &with_edge((1100.0, 400.0)))).overlay_rect.unwrap();
+    let far_ui = with_edge((200.0, 400.0));
+    let far = build_frame(&test_input(&b, &far_ui));
+    let far = far.overlay_rect.unwrap();
+    assert!(far.x < near.x && far.x <= 200.0, "{far:?} {near:?}");
+    assert!(far.x + far.width >= near.x + near.width - 1.0);
+}
+
+#[test]
+fn newtab_shows_bar_bookmarks_as_deduplicated_squares() {
+    use imagine_core::{Bookmark, OTHER_BOOKMARKS_FOLDER_ID};
+    let mut b = browser(LayoutMode::Horizontal);
+    let shortcut_url = b.shortcuts[0].url.clone();
+    let mk = |id, url: &str, folder_id| Bookmark {
+        id, url: url.into(), title: format!("Fav{id}"), folder: String::new(),
+        folder_id, created_at_ms: 1, position: id,
+    };
+    let bms = [
+        mk(1, "https://bar.example.org/", BOOKMARKS_BAR_FOLDER_ID),
+        mk(2, "https://other.example.org/", OTHER_BOOKMARKS_FOLDER_ID),
+        mk(3, &format!("{}/", shortcut_url.to_uppercase()), BOOKMARKS_BAR_FOLDER_ID),
+    ];
+    let ui = UiState::default();
+    let f = frame_data(&b, &ui, true, PageData { bookmarks: &bms, ..PageData::default() });
+    let content_y = f.content_rect.y;
+    let opens = |id: i64| f.hit_boxes.iter().any(|h| h.rect.y >= content_y
+        && matches!(&h.action, UiAction::OpenBookmark { id: i, .. } if *i == id));
+    assert!(opens(1));
+    assert!(!opens(2));
+    assert!(!opens(3));
+    assert!(has(&f, &UiAction::OpenAddShortcut));
+    b.settings.show_newtab_shortcuts = false;
+    let f = frame_data(&b, &ui, true, PageData { bookmarks: &bms, ..PageData::default() });
+    assert!(!f.hit_boxes.iter().any(|h| h.rect.y >= f.content_rect.y && matches!(h.action, UiAction::OpenBookmark { .. })));
 }

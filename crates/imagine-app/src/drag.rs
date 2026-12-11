@@ -9,7 +9,7 @@ use imagine_ui::{BookmarkDragPreview, BookmarkDragSurface, FrameOutput, BOOKMARK
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::window::Window;
 
-pub const DETACH_MARGIN: f32 = 28.0;
+pub const DETACH_MARGIN: f32 = 32.0;
 
 pub(super) enum DragKind {
     Tab(TabId),
@@ -167,11 +167,11 @@ pub(super) fn classify_tab_drop(
     let content = content.filter(|rect| rect.width > 0.0 && rect.height > 0.0)?;
     let x = (x - content.x).max(0.0).min(content.width);
     let y = (y - content.y).max(0.0).min(content.height);
-    let edge = if x <= content.width * 0.24 {
+    let edge = if x <= content.width * 0.32 {
         SplitEdge::Left
-    } else if x >= content.width * 0.76 {
+    } else if x >= content.width * 0.68 {
         SplitEdge::Right
-    } else if y >= content.height * 0.75 {
+    } else if y >= content.height * 0.70 {
         SplitEdge::Bottom
     } else {
         return None;
@@ -807,7 +807,7 @@ mod tests {
                 assert_eq!(drop(point), Some(TabDrop::Split(edge)), "{point:?}");
             }
         }
-        for point in [(-35.0, 60.0), (235.0, 60.0), (100.0, 175.0), (100.0, -35.0)] {
+        for point in [(-33.0, 60.0), (233.0, 60.0), (100.0, 173.0), (100.0, -33.0)] {
             assert_eq!(drop(point), Some(TabDrop::Detach), "{point:?}");
         }
     }
@@ -826,7 +826,13 @@ mod tests {
         assert_eq!(at((152.0, tab_row_bottom), None), Some(TabDrop::Split(SplitEdge::Right)));
         assert_eq!(at((48.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Left)));
         assert_eq!(at((100.0, 105.0), None), Some(TabDrop::Split(SplitEdge::Bottom)));
-        assert_eq!(at((100.0, 104.0), None), None);
+        assert_eq!(at((100.0, 97.0), None), None);
+        assert_eq!(at((100.0, 98.0), None), Some(TabDrop::Split(SplitEdge::Bottom)));
+        assert_eq!(at((64.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Left)));
+        assert_eq!(at((65.0, 70.0), None), None);
+        assert_eq!(at((135.0, 70.0), None), None);
+        assert_eq!(at((136.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Right)));
+        assert_eq!(DETACH_MARGIN, 32.0);
     }
 
     #[test]

@@ -176,7 +176,15 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
         let compact = rc.height < 220.0;
         // Rangée de raccourcis + tuile « Ajouter ».
         let (tw, th, gap) = if compact { (32.0, COMPACT_SHORTCUT_HEIGHT, 12.0) } else { (56.0, 88.0, 24.0) };
-        let count = input.browser.shortcuts.len() + 1;
+        let norm = |url: &str| url.trim().to_lowercase().trim_end_matches('/').to_string();
+        let mut seen: std::collections::HashSet<String> =
+            input.browser.shortcuts.iter().map(|s| norm(&s.url)).collect();
+        let favorites: Vec<&imagine_core::Bookmark> =
+            crate::menu::bookmarks_in(imagine_core::BOOKMARKS_BAR_FOLDER_ID, input.data.bookmarks)
+                .filter(|b| seen.insert(norm(&b.url)))
+                .collect();
+        let shortcut_count = input.browser.shortcuts.len();
+        let count = shortcut_count + favorites.len() + 1;
         let margin = if compact { 16.0 } else { 48.0 };
         let per_row = (((rc.width - margin + gap) / (tw + gap)).floor() as usize).max(1);
         let mut y = bar.y + bar.height + if compact { COMPACT_SHORTCUT_GAP } else { 40.0 };
@@ -203,6 +211,16 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
                     if hov {
                         p.icon_button(r(tile.x + tw - 20.0, tile.y + 2.0, 18.0, 18.0), "×", pal.text_muted, rm);
                     }
+                } else if let Some(b) = favorites.get(idx - shortcut_count) {
+                    let open = crate::menu::bookmark_action(b);
+                    let fill = if p.is_hovered(&open) { pal.surface_hover } else { pal.surface_alt };
+                    p.bordered(tile, fill, 14.0, pal.border);
+                    let mono = imagine_core::extract_monogram(&b.url, &b.title);
+                    p.centered(tile, &mono, 18.0, pal.text_secondary, FontWeight::SemiBold);
+                    let label_len = if compact { 7 } else { 12 };
+                    p.centered(label, &truncate(crate::menu::bookmark_label(b), label_len), 12.0, pal.text_secondary, FontWeight::Medium);
+                    p.centered(r(tile.x + tw - 16.0, tile.y + 2.0, 14.0, 14.0), "★", 10.0, pal.text_muted, FontWeight::Regular);
+                    p.hit(tile, open);
                 } else {
                     p.push_quad(
                         Quad::rounded(tile.x, tile.y, tile.width, tile.height, pal.surface_alt.with_alpha(0.0), 14.0)

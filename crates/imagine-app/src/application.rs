@@ -1171,6 +1171,25 @@ impl App {
         cx.win.window.request_redraw();
     }
 
+    /// Suivi 60 Hz du curseur global pendant un drag d'onglet : WebView2 / WKWebView
+    /// peuvent absorber les `CursorMoved` de la fenêtre principale.
+    fn poll_drag_cursor(&mut self, el: &ActiveEventLoop) {
+        let Some(shared) = self.shared.as_ref() else {
+            return;
+        };
+        let tab_drag = shared.pointer_drag.as_ref().is_some_and(|d| matches!(d.kind, DragKind::Tab(_)));
+        let divider = self.windows.iter().any(|w| w.dragging_split_divider.is_some());
+        if !tab_drag && !divider {
+            return;
+        }
+        if tab_drag {
+            if let Some(position) = imagine_platform::global_cursor_position() {
+                self.update_drag(el, ScreenPoint::from_global(position));
+            }
+        }
+        el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + std::time::Duration::from_millis(16)));
+    }
+
     fn update_drag(&mut self, el: &ActiveEventLoop, screen: ScreenPoint) {
         let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
@@ -1235,7 +1254,7 @@ impl App {
                                 drop_at = Some((window_key, index));
                             }
                             Some(TabDrop::Split(edge)) => {
-                                split_drop = Some((source.key, edge, point));
+                                split_drop = Some((source.key, Some(edge), point));
                             }
                             Some(TabDrop::Detach) => {
                                 drag.live_detached = self.detach_tab_live_window(el, drag.window_key, *tab, screen);
@@ -1244,6 +1263,9 @@ impl App {
                                 }
                             }
                             None => {}
+                        }
+                        if drag.live_detached.is_none() && split_drop.is_none() && dragging_tab.is_some() {
+                            split_drop = Some((self.windows[index].key, None, point));
                         }
                     }
                 }
@@ -1352,7 +1374,7 @@ impl App {
 
     fn set_drag_visuals(
         &mut self, dragging: Option<(u32, TabId)>, drop_at: Option<(u32, usize)>,
-        split_drop: Option<(u32, SplitEdge, (f32, f32))>,
+        split_drop: Option<(u32, Option<SplitEdge>, (f32, f32))>,
     ) {
         for win in &mut self.windows {
             let tab = dragging
@@ -1362,10 +1384,17 @@ impl App {
                 .filter(|(key, _)| *key == win.key)
                 .map(|(_, index)| index);
             let preview = split_drop.filter(|&(key, _, _)| key == win.key);
-            let edge = preview.map(|(_, edge, _)| edge);
+            let edge = preview.and_then(|(_, edge, _)| edge);
             let cursor = preview.map(|(_, _, cursor)| cursor);
             let preview_changed = win.ui.split_drop_edge != edge || win.ui.split_drop_cursor != cursor;
             let tab_changed = win.ui.dragging_tab != tab;
+            let label = tab.and_then(|id| win.browser.tab(id)).map(|meta| {
+                if meta.title.trim().is_empty() { meta.url.clone() } else { meta.title.clone() }
+            }).filter(|_| cursor.is_some());
+            if win.ui.split_drop_label != label {
+                win.ui.split_drop_label = label;
+                win.dirty = true;
+            }
             if preview_changed || tab_changed || win.ui.tab_drop_index != index {
                 win.ui.split_drop_edge = edge;
                 win.ui.split_drop_cursor = cursor;
@@ -1678,6 +1707,7 @@ impl ApplicationHandler<UserEvent> for App {
         if self.shared.as_ref().is_some_and(|s| !s.smoke) {
             self.tick(el);
         }
+        self.poll_drag_cursor(el);
         self.sync_mascot_texture();
         self.exit_if_requested(el);
     }
