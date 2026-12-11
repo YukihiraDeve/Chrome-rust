@@ -11,7 +11,7 @@ use imagine_engine::{EngineEvent, EngineResult, NavRequest, PipAction, ReaderDoc
 use imagine_engine_reader::ReaderTabRenderer;
 use imagine_engine_webview::{WebViewHub, WebViewOptions, WebViewTabRenderer};
 use imagine_storage::{SavedSession, SavedTab, Storage};
-use imagine_ui::UiState;
+use imagine_ui::{UiState, DEFAULT_PIP_ASPECT};
 use winit::window::Window;
 
 use crate::shortcuts::WEBVIEW_PIP_SHORTCUT;
@@ -163,6 +163,7 @@ impl TabManager {
         }
         ui.pip_tab = Some(tab);
         ui.pip_corner = PipCorner::BottomRight;
+        ui.pip_aspect = DEFAULT_PIP_ASPECT;
         ui.pip_custom_rect = None;
         true
     }
@@ -171,6 +172,7 @@ impl TabManager {
         if ui.pip_tab == Some(tab) {
             ui.pip_tab = None;
             ui.pip_corner = PipCorner::BottomRight;
+            ui.pip_aspect = DEFAULT_PIP_ASPECT;
             ui.pip_custom_rect = None;
             if let Some(meta) = browser.tabs.iter_mut().find(|t| t.id == tab) {
                 meta.protection.pip = false;
@@ -523,8 +525,10 @@ impl TabManager {
             }
             EngineEvent::Pip(action) => {
                 self.pending_effects.push(TabSideEffect::Pip { tab: tab_id, action });
-                // Les gestes modifient directement les bornes de la WebView flottante.
-                return !matches!(action, PipAction::DragStart(_) | PipAction::DragMove { .. } | PipAction::DragEnd);
+                // Les changements de géométrie modifient directement les bornes de la WebView flottante.
+                return !matches!(
+                    action, PipAction::AspectRatio { .. } | PipAction::DragStart(_) | PipAction::DragMove { .. } | PipAction::DragEnd
+                );
             }
             EngineEvent::VideoPresenceChanged(present) => {
                 self.pending_effects.push(TabSideEffect::VideoPresence { tab: tab_id, present });
@@ -970,6 +974,12 @@ mod tests {
             assert!(manager.handle_event(&mut b, &storage, routed, 3, true));
             assert_eq!(manager.pending_effects.pop(), Some(expected));
         }
+        let action = PipAction::AspectRatio { width: 2560, height: 1080 };
+        tx.send(EngineEvent::Pip(action)).unwrap();
+        let routed = manager.try_event().unwrap();
+        assert_eq!(routed.0, source);
+        assert!(!manager.handle_event(&mut b, &storage, routed, 4, true));
+        assert_eq!(manager.pending_effects.pop(), Some(TabSideEffect::Pip { tab: source, action }));
         manager.drop_tab(source);
         assert!(tx.send(EngineEvent::Pip(PipAction::Exit)).is_err());
     }
@@ -985,16 +995,20 @@ mod tests {
 
         assert!(manager.enter_pip(&mut b, &mut ui, source));
         ui.pip_corner = PipCorner::TopLeft;
+        ui.pip_aspect = 2560.0 / 1080.0;
         ui.pip_custom_rect = Some(moved);
         assert!(manager.handle_event(&mut b, &storage, (source, EngineEvent::Pip(PipAction::Enter)), 2, true));
         assert_eq!(manager.pending_effects.pop(), Some(TabSideEffect::Pip { tab: source, action: PipAction::Enter }));
         assert!(manager.enter_pip(&mut b, &mut ui, source));
         assert_eq!((ui.pip_corner, ui.pip_custom_rect), (PipCorner::BottomRight, None));
+        assert_eq!(ui.pip_aspect, DEFAULT_PIP_ASPECT);
 
         ui.pip_corner = PipCorner::BottomLeft;
+        ui.pip_aspect = 9.0 / 16.0;
         ui.pip_custom_rect = Some(moved);
         manager.stop_pip(&mut b, &mut ui, source, true);
         assert_eq!((ui.pip_tab, ui.pip_corner, ui.pip_custom_rect), (None, PipCorner::BottomRight, None));
+        assert_eq!(ui.pip_aspect, DEFAULT_PIP_ASPECT);
         assert!(manager.enter_pip(&mut b, &mut ui, source));
         assert_eq!((ui.pip_corner, ui.pip_custom_rect), (PipCorner::BottomRight, None));
     }

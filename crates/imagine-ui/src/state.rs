@@ -316,12 +316,15 @@ pub struct HitBox {
     pub action: UiAction,
 }
 
-#[derive(Debug, Clone, Default)]
+pub const DEFAULT_PIP_ASPECT: f32 = 16.0 / 9.0;
+
+#[derive(Debug, Clone)]
 pub struct UiState {
     pub onboarding: Option<OnboardingState>,
     pub content_fullscreen: bool,
     pub pip_tab: Option<TabId>,
     pub pip_corner: PipCorner,
+    pub pip_aspect: f32,
     pub pip_custom_rect: Option<Rect>,
     pub active_tab_has_video: bool,
     pub dragging_tab: Option<TabId>,
@@ -394,6 +397,82 @@ pub struct UiState {
     /// Réserve de l'espace pour afficher le toast au-dessus de la WebView native.
     pub dock_toast: bool,
     pub context_menu: Option<ContextMenuState>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            onboarding: None,
+            content_fullscreen: false,
+            pip_tab: None,
+            pip_corner: PipCorner::default(),
+            pip_aspect: DEFAULT_PIP_ASPECT,
+            pip_custom_rect: None,
+            active_tab_has_video: false,
+            dragging_tab: None,
+            tab_drop_index: None,
+            omnibox_open: false,
+            omnibox_input: String::new(),
+            omnibox_cursor: 0,
+            omnibox_suggestions: Vec::new(),
+            omnibox_selected: 0,
+            omnibox_cursor_x_px: 0.0,
+            omnibox_all_selected: false,
+            menu_open: false,
+            update_status: UpdateStatus::default(),
+            password_picker_open: false,
+            password_picker_scroll_y: 0.0,
+            active_submenu: None,
+            open_bookmark_folder: None,
+            open_bookmark_subfolder: None,
+            bookmark_dropdown_scroll_y: 0.0,
+            bookmark_subfolder_scroll_y: HashMap::new(),
+            bookmark_drag: None,
+            bookmark_anim_offsets: HashMap::new(),
+            bookmark_anim_surface: None,
+            expanded_sidebar_folders: Vec::new(),
+            bookmark_popover: None,
+            customize_open: false,
+            customize_scroll_y: 0.0,
+            settings_section: SettingsSection::default(),
+            settings_search: String::new(),
+            settings_search_focused: false,
+            bookmarks_selected_folder: 0,
+            bookmarks_search: String::new(),
+            bookmarks_search_focused: false,
+            bookmarks_selected_ids: Vec::new(),
+            add_bookmark_modal_open: false,
+            add_bookmark_title: String::new(),
+            add_bookmark_url: String::new(),
+            add_bookmark_field: 0,
+            new_folder_modal_open: false,
+            new_folder_name: String::new(),
+            move_bookmarks_menu_open: false,
+            add_shortcut_open: false,
+            add_shortcut_title: String::new(),
+            add_shortcut_url: String::new(),
+            add_shortcut_focus_url: false,
+            hovered_action: None,
+            reader_scroll_y: 0.0,
+            load_progress: 0.0,
+            find_open: false,
+            find_query: String::new(),
+            find_results: None,
+            history_search: String::new(),
+            history_search_focused: false,
+            page_scroll_y: 0.0,
+            revealed_password: None,
+            add_password_open: false,
+            add_password_origin: String::new(),
+            add_password_user: String::new(),
+            add_password_secret: String::new(),
+            add_password_field: 0,
+            pending_password: None,
+            toast: None,
+            dock_toast: false,
+            context_menu: None,
+        }
+    }
 }
 
 fn byte_index(s: &str, char_idx: usize) -> usize {

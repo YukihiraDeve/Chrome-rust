@@ -309,6 +309,8 @@ struct PipDragState {
     mode: PipDragMode,
     start_rect: Rect,
     start_cursor: Option<(f64, f64)>,
+    base_delta: (f32, f32),
+    last_delta: (f32, f32),
 }
 
 struct WinState {
@@ -682,6 +684,19 @@ impl<'a> WindowContext<'a> {
                     }
                 }
             }
+            PipAction::AspectRatio { width, height } => {
+                let content = self.win.last_frame.as_ref().map(|frame| frame.content_rect);
+                if update_pip_aspect(&mut self.win.ui, tab, width, height, content) {
+                    if let Some((_, rect)) = content.and_then(|content| pip_target(&self.win.browser, &self.win.ui, content)) {
+                        if let Some(drag) = &mut self.win.pip_drag {
+                            // Les deltas reçus restent relatifs au début du geste.
+                            drag.start_rect = rect;
+                            drag.base_delta = drag.last_delta;
+                        }
+                        self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
+                    }
+                }
+            }
             PipAction::Exit => self.stop_pip(tab, false),
             PipAction::Close => self.stop_pip(tab, true),
             PipAction::FocusTab | PipAction::NextCorner if self.win.ui.pip_tab == Some(tab) => {
@@ -695,10 +710,12 @@ impl<'a> WindowContext<'a> {
                         mode,
                         start_rect,
                         start_cursor: imagine_platform::global_cursor_position(),
+                        base_delta: (0.0, 0.0),
+                        last_delta: (0.0, 0.0),
                     });
             }
             PipAction::DragMove { dx, dy } if self.win.ui.pip_tab == Some(tab) => {
-                let Some(drag) = self.win.pip_drag else { return };
+                let Some(drag) = &mut self.win.pip_drag else { return };
                 let Some(frame) = &self.win.last_frame else { return };
                 if self.win.browser.active_tab == Some(tab) {
                     self.win.pip_drag = None;
@@ -708,7 +725,11 @@ impl<'a> WindowContext<'a> {
                     drag.start_cursor, imagine_platform::global_cursor_position(), PlatformChrome::current(),
                     self.win.window.scale_factor(), (dx, dy),
                 );
-                let rect = imagine_ui::apply_pip_drag(drag.start_rect, drag.mode, dx, dy, frame.content_rect);
+                drag.last_delta = (dx, dy);
+                let rect = imagine_ui::apply_pip_drag(
+                    drag.start_rect, drag.mode, dx - drag.base_delta.0, dy - drag.base_delta.1,
+                    frame.content_rect, self.win.ui.pip_aspect,
+                );
                 self.win.ui.pip_custom_rect = Some(rect);
                 self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
             }
@@ -2863,7 +2884,9 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.pip_custom_rect.is_some()
             && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
         {
-            let rect = imagine_ui::resolve_pip_rect(out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect);
+            let rect = imagine_ui::resolve_pip_rect(
+                out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect, self.win.ui.pip_aspect,
+            );
             if rect.width > 0.0 {
                 self.win.ui.pip_custom_rect = Some(rect);
             }
@@ -3058,6 +3081,24 @@ impl<'a> WindowContext<'a> {
     }
 }
 
+fn update_pip_aspect(ui: &mut UiState, tab: TabId, width: u32, height: u32, content: Option<Rect>) -> bool {
+    if ui.pip_tab != Some(tab) {
+        return false;
+    }
+    let aspect = imagine_ui::normalize_pip_aspect(width as f32 / height as f32);
+    if ui.pip_aspect == aspect {
+        return false;
+    }
+    ui.pip_aspect = aspect;
+    if let (Some(content), Some(rect)) = (content, ui.pip_custom_rect) {
+        let adapted = imagine_ui::resolve_pip_rect(content, ui.pip_corner, Some(rect), aspect);
+        if adapted.width > 0.0 {
+            ui.pip_custom_rect = Some(adapted);
+        }
+    }
+    true
+}
+
 fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(TabId, Rect)> {
     let tab = ui.pip_tab?;
     if browser.active_tab == Some(tab) || !browser.tab(tab).is_some_and(|t| t.engine == EngineKind::WebView)
@@ -3065,7 +3106,7 @@ fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(Ta
     {
         return None;
     }
-    let default = imagine_ui::resolve_pip_rect(content, ui.pip_corner, None);
+    let default = imagine_ui::pip_rect_for_aspect(content, ui.pip_corner, ui.pip_aspect);
     // Le rectangle interactif est déjà borné pour ce contenu. Un déplacement
     // conserve notamment une taille initiale inférieure au minimum de resize.
     (default.width > 0.0).then_some((tab, ui.pip_custom_rect.unwrap_or(default)))
@@ -3214,6 +3255,34 @@ mod tests {
         assert_eq!(pip_cursor_delta(start, current, PlatformChrome::Windows, 1.5, fallback), (50.0, -20.0));
         assert_eq!(pip_cursor_delta(start, None, PlatformChrome::Windows, 1.5, fallback), fallback);
         assert_eq!(pip_cursor_delta(None, current, PlatformChrome::MacOs, 2.0, fallback), fallback);
+    }
+
+    #[test]
+    fn pip_aspect_updates_only_the_source_and_refits_custom_geometry() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        let source = browser.open_url_in_new_tab("https://example.com/video", 1);
+        let other = browser.open_new_tab(2);
+        let mut ui = UiState { pip_tab: Some(source), ..UiState::default() };
+        let content = Rect { x: 0.0, y: 100.0, width: 1280.0, height: 720.0 };
+        let custom = Rect { x: 500.0, y: 350.0, width: 384.0, height: 216.0 };
+        ui.pip_custom_rect = Some(custom);
+
+        assert!(!update_pip_aspect(&mut ui, other, 2560, 1080, Some(content)));
+        assert_eq!(ui.pip_aspect, imagine_ui::DEFAULT_PIP_ASPECT);
+        assert_eq!(ui.pip_custom_rect, Some(custom));
+
+        assert!(update_pip_aspect(&mut ui, source, 2560, 1080, Some(content)));
+        assert_eq!(ui.pip_aspect, 2560.0 / 1080.0);
+        let rect = ui.pip_custom_rect.unwrap();
+        assert_eq!((rect.x, rect.y), (custom.x, custom.y));
+        assert!((rect.width / rect.height - ui.pip_aspect).abs() < 0.001);
+        assert_eq!(pip_target(&browser, &ui, content), Some((source, rect)));
+        assert!(!update_pip_aspect(&mut ui, source, 5120, 2160, Some(content)));
+
+        ui.pip_custom_rect = None;
+        assert!(update_pip_aspect(&mut ui, source, 1080, 1920, None));
+        let (_, rect) = pip_target(&browser, &ui, content).unwrap();
+        assert!((rect.width / rect.height - 9.0 / 16.0).abs() < 0.001);
     }
 
     #[test]

@@ -97,6 +97,8 @@ var la=null,au=function(){var p=pl();if(p!==la){la=p;P({type:'audio',playing:p})
 window.addEventListener('pageshow', au);
 if (window === window.top) {
     let pipVideo = null;
+    let aspectHandlers = null;
+    let lastAspect = null;
     let removeOverlay = null;
     let videoPresent = null;
     let presenceTimer = null;
@@ -104,6 +106,16 @@ if (window === window.top) {
     const hasVideo = video => video.readyState >= 1 || !!video.currentSrc ||
         !!video.src || video.videoWidth > 0 || !video.paused;
     const pipWindow = {width: 384, height: 216, addEventListener() {}, removeEventListener() {}};
+
+    function reportAspect(video) {
+        if (!aspectHandlers || pipVideo !== video) return;
+        const {videoWidth: width, videoHeight: height} = video;
+        if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return;
+        const aspect = width / height;
+        if (lastAspect !== null && Math.abs(aspect - lastAspect) <= 0.01) return;
+        lastAspect = aspect;
+        pipAction('aspect', {width, height});
+    }
 
     function setFloating(on) {
         if (!on) {
@@ -118,7 +130,9 @@ if (window === window.top) {
             else pipAction('exit');
             return;
         }
-        if (rejectShadowVideo(video) || removeOverlay) return;
+        if (rejectShadowVideo(video)) return;
+        reportAspect(video);
+        if (removeOverlay) return;
 
         const root = document.documentElement;
         const style = document.createElement('style');
@@ -159,6 +173,10 @@ if (window === window.top) {
             html.__imagine-pip-active video[data-imagine-pip-video="1"] {
                 position: fixed !important;
                 inset: 0 !important;
+                top: 0 !important;
+                left: 0 !important;
+                right: 0 !important;
+                bottom: 0 !important;
                 width: 100vw !important;
                 height: 100vh !important;
                 max-width: 100vw !important;
@@ -459,6 +477,8 @@ if (window === window.top) {
         if (!pipVideo) return;
         const video = pipVideo;
         setFloating(false);
+        aspectHandlers?.abort();
+        aspectHandlers = null;
         pipVideo = null;
         video.dispatchEvent(new Event('leavepictureinpicture'));
         pipAction('exit');
@@ -479,12 +499,23 @@ if (window === window.top) {
         const previous = pipVideo;
         const floating = removeOverlay !== null;
         setFloating(false);
+        aspectHandlers?.abort();
+        aspectHandlers = null;
         pipVideo = video;
         if (previous) previous.dispatchEvent(new Event('leavepictureinpicture'));
-        if (floating) setFloating(true);
+        if (floating && pipVideo === video) setFloating(true);
         if (pipVideo !== video) return false;
         video.dispatchEvent(new Event('enterpictureinpicture'));
-        if (pipVideo === video) pipAction('enter');
+        if (pipVideo === video) {
+            lastAspect = null;
+            aspectHandlers = new AbortController();
+            pipAction('enter');
+            reportAspect(video);
+            const options = {signal: aspectHandlers.signal};
+            for (const event of ['loadedmetadata', 'resize']) {
+                video.addEventListener(event, () => reportAspect(video), options);
+            }
+        }
         return true;
     }
 
@@ -776,9 +807,13 @@ XMLHttpRequest.prototype.send=function(){if(this.__blk){var x=this;setTimeout(fu
 
 /// Construit le script d'initialisation (surveillance + bloqueur optionnel).
 pub fn build_init_script(adblock_enabled: bool) -> String {
-    let mut s = String::from(BASE_SCRIPT);
-    if adblock_enabled {
+    let mut s = String::with_capacity(BASE_SCRIPT.len());
+    // Supprime une indentation de source, en gardant les sauts de ligne JavaScript.
+    for line in BASE_SCRIPT.lines() {
+        s.push_str(line.strip_prefix("    ").unwrap_or(line));
         s.push('\n');
+    }
+    if adblock_enabled {
         s.push_str(&build_adblock_script());
     }
     s
@@ -884,7 +919,7 @@ mod tests {
         let (guards, _) = floating.split_once("const style =").unwrap();
         assert!(guards.contains("if (!video || !video.isConnected || !body) {"));
         assert!(guards.contains("if (pipVideo) exit();\n            else pipAction('exit');"));
-        assert!(guards.contains("if (rejectShadowVideo(video) || removeOverlay) return;"));
+        assert!(guards.contains("if (rejectShadowVideo(video)) return;"));
 
         let (_, rejection) = BASE_SCRIPT.split_once("function rejectShadowVideo(video)").unwrap();
         let (rejection, enter) = rejection.split_once("function enter(video)").unwrap();
@@ -893,11 +928,108 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Node.js and jsdom available in NODE_PATH"]
+    fn pip_reports_native_dimensions_in_jsdom() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let test = r#"
+const assert = require('node:assert/strict');
+const {JSDOM} = require('jsdom');
+const {window} = new JSDOM('<video></video><video></video>', {
+    url: 'https://www.youtube.com/watch?v=test', runScripts: 'outside-only',
+});
+const messages = [];
+window.ipc = {postMessage: json => {
+    const message = JSON.parse(json);
+    if (message.type === 'pip') messages.push(message);
+}};
+const [first, second] = window.document.querySelectorAll('video');
+const dimensions = (video, width, height) => {
+    Object.defineProperties(video, {
+        videoWidth: {value: width, configurable: true},
+        videoHeight: {value: height, configurable: true},
+    });
+};
+const event = (video, name) => video.dispatchEvent(new window.Event(name));
+const enter = {type: 'pip', action: 'enter'};
+const exit = {type: 'pip', action: 'exit'};
+const aspect = (width, height) => ({type: 'pip', action: 'aspect', width, height});
+const expect = (...expected) => assert.deepEqual(messages.splice(0), expected);
+
+try {
+    window.eval(initScript);
+    dimensions(first, 2560, 1080);
+    first.requestPictureInPicture();
+    expect(enter, aspect(2560, 1080));
+
+    dimensions(first, 5120, 2160);
+    event(first, 'resize');
+    dimensions(first, 2561, 1080);
+    event(first, 'resize');
+    expect();
+    dimensions(first, 1440, 1080);
+    event(first, 'resize');
+    expect(aspect(1440, 1080));
+
+    dimensions(first, 1920, 1080);
+    window.__imaginePip.setFloating(true);
+    expect(aspect(1920, 1080));
+    dimensions(second, 1920, 1080);
+    second.requestPictureInPicture();
+    expect(enter, aspect(1920, 1080));
+    assert.equal(second.getAttribute('data-imagine-pip-video'), '1');
+    dimensions(first, 1080, 1920);
+    event(first, 'resize');
+    expect();
+
+    window.document.exitPictureInPicture();
+    expect(exit);
+    dimensions(second, 1920, 0);
+    second.requestPictureInPicture();
+    expect(enter);
+    dimensions(second, 1080, 1920);
+    event(second, 'loadedmetadata');
+    expect(aspect(1080, 1920));
+    window.document.exitPictureInPicture();
+    expect(exit);
+    dimensions(second, 1920, 1080);
+    event(second, 'resize');
+    expect();
+} finally {
+    window.close();
+}
+"#;
+        let mut child = Command::new("node")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("Node.js is required for the jsdom test");
+        let script = serde_json::to_string(&build_init_script(false)).unwrap();
+        writeln!(child.stdin.take().unwrap(), "const initScript = {script};\n{test}").unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
     fn floating_pip_uses_rounded_video_and_a_removable_control_frame() {
         let script = build_init_script(true);
         let (_, video_style) = script.split_once(r#"video[data-imagine-pip-video="1"] {"#).unwrap();
         let (video_style, rest) = video_style.split_once('}').unwrap();
-        assert!(video_style.contains("border-radius: 12px !important;"));
+        for rule in [
+            "border-radius: 12px !important;",
+            "inset: 0 !important;",
+            "top: 0 !important;",
+            "left: 0 !important;",
+            "right: 0 !important;",
+            "bottom: 0 !important;",
+            "width: 100vw !important;",
+            "height: 100vh !important;",
+            "object-fit: contain !important;",
+        ] {
+            assert!(video_style.contains(rule));
+        }
         let (_, host_style) = rest.split_once(r#"div[data-imagine-pip-host="1"] {"#).unwrap();
         let (host_style, _) = host_style.split_once('}').unwrap();
         for rule in [

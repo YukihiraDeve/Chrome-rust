@@ -13,7 +13,7 @@ use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
-use crate::state::{BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction, UiState};
+use crate::state::{BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction, UiState, DEFAULT_PIP_ASPECT};
 use crate::theme::ThemePalette;
 use crate::{customize, menu, omnibox, pages};
 
@@ -32,9 +32,8 @@ const PIP_SPACE: f32 = 32.0;
 const UPDATE_W: f32 = 116.0;
 const UPDATE_H: f32 = 28.0;
 const UPDATE_GAP: f32 = 8.0;
-const PIP_ASPECT: f32 = 16.0 / 9.0;
 const PIP_DRAG_MARGIN: f32 = 8.0;
-const PIP_MIN_WIDTH: f32 = 200.0;
+const PIP_MIN_SIDE: f32 = 110.0;
 
 /// Données de pages et d'état de la page active fournies par l'application.
 #[derive(Debug, Default, Clone, Copy)]
@@ -133,15 +132,31 @@ impl FrameOutput {
 
 /// Rectangle de l'incrustation, en coordonnées logiques dans la zone de contenu.
 pub fn pip_rect(content: Rect, corner: PipCorner) -> Rect {
+    pip_rect_for_aspect(content, corner, DEFAULT_PIP_ASPECT)
+}
+
+pub fn normalize_pip_aspect(ratio: f32) -> f32 {
+    if !ratio.is_finite() || ratio <= 0.0 {
+        DEFAULT_PIP_ASPECT
+    } else {
+        ratio.clamp(0.45, 3.0)
+    }
+}
+
+pub fn pip_rect_for_aspect(content: Rect, corner: PipCorner, aspect: f32) -> Rect {
     if content.width < 180.0 || content.height < 110.0 {
         return Rect::default();
     }
     const MARGIN: f32 = 16.0;
+    const TARGET_AREA: f32 = 384.0 * 216.0;
+    let aspect = normalize_pip_aspect(aspect);
     let available_w = content.width - 2.0 * MARGIN;
     let available_h = content.height - 2.0 * MARGIN;
-    // Utiliser toute la place autorisée garantit 160 × 90 dès que les deux plafonds le permettent.
-    let width = 384.0_f32.min(0.45 * available_w).min(0.45 * available_h * PIP_ASPECT);
-    let height = width / PIP_ASPECT;
+    let ideal_w = (TARGET_AREA * aspect).sqrt();
+    let max_w = 480.0_f32.min(0.45 * available_w);
+    let max_h = 360.0_f32.min(0.45 * available_h);
+    let width = ideal_w.min(max_w).min(max_h * aspect);
+    let height = width / aspect;
     let x = match corner {
         PipCorner::BottomLeft | PipCorner::TopLeft => content.x + MARGIN,
         PipCorner::BottomRight | PipCorner::TopRight => content.x + content.width - MARGIN - width,
@@ -162,8 +177,8 @@ fn pip_drag_area(content: Rect) -> Option<Rect> {
     ))
 }
 
-fn pip_max_width(area: Rect) -> f32 {
-    (0.75 * area.width).min(0.75 * area.height * PIP_ASPECT)
+fn pip_max_width(content: Rect, aspect: f32) -> f32 {
+    (0.75 * content.width).min(0.75 * content.height * aspect)
 }
 
 fn clamp_pip_position(rect: Rect, area: Rect) -> Rect {
@@ -175,21 +190,29 @@ fn clamp_pip_position(rect: Rect, area: Rect) -> Rect {
     )
 }
 
-/// Recale une géométrie personnalisée dans une zone de contenu qui a changé.
-pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>) -> Rect {
-    let Some(rect) = custom else { return pip_rect(content, corner) };
+/// Adapte la géométrie personnalisée à la zone de contenu et au format vidéo.
+pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>, aspect: f32) -> Rect {
+    let Some(rect) = custom else { return pip_rect_for_aspect(content, corner, aspect) };
     let Some(area) = pip_drag_area(content) else { return Rect::default() };
-    let max_width = pip_max_width(area);
-    let width = rect.width.clamp(PIP_MIN_WIDTH.min(max_width), max_width);
-    clamp_pip_position(r(rect.x, rect.y, width, width / PIP_ASPECT), area)
+    let aspect = normalize_pip_aspect(aspect);
+    let ideal_w = if (rect.width / rect.height - aspect).abs() <= 0.01 {
+        rect.width
+    } else {
+        (rect.width * rect.height * aspect).max(0.0).sqrt()
+    };
+    let max_width = pip_max_width(content, aspect);
+    let min_width = 140.0_f32.max(PIP_MIN_SIDE * aspect).min(max_width);
+    let width = ideal_w.clamp(min_width, max_width);
+    clamp_pip_position(r(rect.x, rect.y, width, width / aspect), area)
 }
 
 /// Applique le delta total d'un geste à son rectangle de départ, en points logiques.
-pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content: Rect) -> Rect {
+pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content: Rect, aspect: f32) -> Rect {
     let Some(area) = pip_drag_area(content) else { return Rect::default() };
+    let aspect = normalize_pip_aspect(aspect);
     let start = if start.width > area.width || start.height > area.height {
-        let width = area.width.min(area.height * PIP_ASPECT);
-        r(start.x, start.y, width, width / PIP_ASPECT)
+        let width = area.width.min(area.height * aspect);
+        r(start.x, start.y, width, width / aspect)
     } else {
         start
     };
@@ -201,23 +224,22 @@ pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content:
     use PipDragMode::*;
     let (horizontal, vertical, width_delta) = match mode {
         Move => unreachable!(),
-        North => (0, -1, -dy * PIP_ASPECT),
-        South => (0, 1, dy * PIP_ASPECT),
+        North => (0, -1, -dy * aspect),
+        South => (0, 1, dy * aspect),
         East => (1, 0, dx),
         West => (-1, 0, -dx),
-        NorthWest => (-1, -1, (-dx - dy * PIP_ASPECT) * 0.5),
-        NorthEast => (1, -1, (dx - dy * PIP_ASPECT) * 0.5),
-        SouthWest => (-1, 1, (-dx + dy * PIP_ASPECT) * 0.5),
-        SouthEast => (1, 1, (dx + dy * PIP_ASPECT) * 0.5),
+        NorthWest => (-1, -1, (-dx - dy * aspect) * 0.5),
+        NorthEast => (1, -1, (dx - dy * aspect) * 0.5),
+        SouthWest => (-1, 1, (-dx + dy * aspect) * 0.5),
+        SouthEast => (1, 1, (dx + dy * aspect) * 0.5),
     };
     let start = clamp_pip_position(start, area);
     let (anchor_x, width_limit) = pip_resize_anchor(start.x, start.width, area.x, area.width, horizontal);
     let (anchor_y, height_limit) = pip_resize_anchor(start.y, start.height, area.y, area.height, vertical);
-    let window_limit = pip_max_width(area);
-    let max_width = window_limit.min(width_limit).min(height_limit * PIP_ASPECT);
-    let min_width = if window_limit < PIP_MIN_WIDTH { 160.0 } else { PIP_MIN_WIDTH };
-    let width = (start.width + width_delta).clamp(min_width.min(max_width), max_width);
-    let height = width / PIP_ASPECT;
+    let max_width = pip_max_width(content, aspect).min(width_limit).min(height_limit * aspect);
+    let min_width = 160.0_f32.max(PIP_MIN_SIDE * aspect).min(max_width);
+    let width = (start.width + width_delta).clamp(min_width, max_width);
+    let height = width / aspect;
     let x = anchor_x - width * f32::from(1 - horizontal) * 0.5;
     let y = anchor_y - height * f32::from(1 - vertical) * 0.5;
     clamp_pip_position(r(x, y, width, height), area)

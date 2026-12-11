@@ -64,6 +64,14 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
         }),
         "pip" => Some(IpcMessage::Pip(match v.get("action")?.as_str()? {
             "enter" => PipAction::Enter,
+            "aspect" => {
+                const MAX_VIDEO_DIMENSION: u32 = 32_768;
+                let dimension = |key| {
+                    let value = u32::try_from(v.get(key)?.as_u64()?).ok()?;
+                    (1..=MAX_VIDEO_DIMENSION).contains(&value).then_some(value)
+                };
+                PipAction::AspectRatio { width: dimension("width")?, height: dimension("height")? }
+            }
             "exit" => PipAction::Exit,
             "focus-tab" => PipAction::FocusTab,
             "close" => PipAction::Close,
@@ -266,6 +274,21 @@ mod tests {
         ] {
             assert_eq!(parse_ipc_message(invalid), None);
         }
+    }
+
+    #[test]
+    fn parses_pip_aspect_and_rejects_invalid_dimensions() {
+        let body = r#"{"type":"pip","action":"aspect","width":2560,"height":1080}"#;
+        let action = PipAction::AspectRatio { width: 2560, height: 1080 };
+        assert_eq!(parse_ipc_message(body), Some(IpcMessage::Pip(action)));
+        assert_eq!(parse_ipc_message(body).unwrap().into_event(TabId(7)), EngineEvent::Pip(action));
+        for invalid in ["0", "-1", "1.5", "32769", "4294967296", "null", r#""1080""#] {
+            for (width, height) in [(invalid, "1080"), ("2560", invalid)] {
+                let body = format!(r#"{{"type":"pip","action":"aspect","width":{width},"height":{height}}}"#);
+                assert_eq!(parse_ipc_message(&body), None, "{body}");
+            }
+        }
+        assert_eq!(parse_ipc_message(r#"{"type":"pip","action":"aspect","width":2560}"#), None);
     }
 
     #[test]

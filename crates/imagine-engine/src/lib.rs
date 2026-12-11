@@ -32,9 +32,10 @@ pub enum ThrottleOutcome {
     NoOp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub enum PipAction {
     Enter,
+    AspectRatio { width: u32, height: u32 },
     Exit,
     FocusTab,
     Close,
@@ -45,6 +46,26 @@ pub enum PipAction {
     /// La demande a été effectuée sans vidéo disponible.
     Unavailable,
 }
+
+impl PartialEq for PipAction {
+    fn eq(&self, other: &Self) -> bool {
+        use PipAction::*;
+        match (*self, *other) {
+            (Enter, Enter) | (Exit, Exit) | (FocusTab, FocusTab) | (Close, Close)
+            | (NextCorner, NextCorner) | (DragEnd, DragEnd) | (Unavailable, Unavailable) => true,
+            (AspectRatio { width, height }, AspectRatio { width: w, height: h }) => width == w && height == h,
+            (DragStart(mode), DragStart(other)) => mode == other,
+            (DragMove { dx, dy }, DragMove { dx: x, dy: y }) => {
+                // L'IPC rejette les NaN, mais les actions construites en Rust restent réflexives.
+                let eq = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+                eq(dx, x) && eq(dy, y)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PipAction {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
