@@ -9,8 +9,8 @@ use imagine_gpu::{Color, FontWeight, Quad, QuadIcon, TextAlign, TextSpan};
 
 use crate::draw::{approx_text_width, r, truncate, Painter};
 use crate::layout::{
-    clamp_safe, draw_padlock, tab_icon, tab_title, FrameOutput, RenderInput, SPLIT_PANE_HEADER_H,
-    SPLIT_PANE_PAD,
+    clamp_safe, compact_glass_border, compact_glass_fill, draw_padlock, glass_quad, tab_icon,
+    tab_title, FrameOutput, RenderInput, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD, TAB_BAR_H,
 };
 use crate::pages;
 use crate::state::{PlatformChrome, SplitDividerDragVisual, UiAction};
@@ -250,13 +250,34 @@ fn rect(split: SplitRect) -> Rect {
     r(split.x, split.y, split.width, split.height)
 }
 
-pub(crate) fn pane_body_rect(pane: Rect) -> Rect {
-    r(
-        pane.x + 1.0,
-        pane.y + SPLIT_PANE_HEADER_H,
-        pane.width - 2.0,
-        pane.height - SPLIT_PANE_HEADER_H - 1.0,
-    )
+fn pane_body_rect(pane: Rect, top: f32) -> Rect {
+    r(pane.x + 1.0, pane.y + top, pane.width - 2.0, pane.height - top - 1.0)
+}
+
+fn touches_split_top(pane: Rect, content: Rect) -> bool {
+    pane.y <= content.y + SPLIT_PANE_PAD + 2.0
+}
+
+fn compact_header_offset(input: &RenderInput<'_>, pane: Rect, content: Rect, tabs_anim: f32) -> f32 {
+    if !input.browser.settings.compact_tabs_pinned && touches_split_top(pane, content) {
+        (TAB_BAR_H - 2.0) * tabs_anim
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn pane_page_rect(
+    input: &RenderInput<'_>,
+    pane: Rect,
+    tabs_anim: f32,
+    out: &FrameOutput,
+) -> Rect {
+    let offset = if out.compact_active {
+        compact_header_offset(input, pane, out.content_rect, tabs_anim)
+    } else {
+        0.0
+    };
+    pane_body_rect(pane, SPLIT_PANE_HEADER_H + offset)
 }
 
 pub(crate) fn draw_split_view(
@@ -264,6 +285,7 @@ pub(crate) fn draw_split_view(
     input: &RenderInput<'_>,
     content: Rect,
     group: &SplitGroup,
+    tabs_anim: f32,
     out: &mut FrameOutput,
 ) {
     let pal = p.pal;
@@ -296,16 +318,26 @@ pub(crate) fn draw_split_view(
                 pal.border
             },
         );
-        draw_pane_header(p, input, tab, pane, active, out);
+        if !out.compact_active {
+            let header = pane_header_rect(pane, 0.0);
+            p.hit(header, UiAction::ActivateSplitPane(id));
+            draw_pane_controls(p, input, tab, header, active, false, out);
+        }
 
-        let body = pane_body_rect(pane);
         if tab.engine == EngineKind::WebView {
-            out.pane_webview_rects.push((id, body));
-        } else if body.width > 0.0 && body.height > 0.0 {
-            let mut page = pages::page_painter(p, input);
-            page.hit(body, UiAction::ActivateSplitPane(id));
-            pages::draw_page(&mut page, input, tab, body, out);
-            pages::append_page_view(p, page, body);
+            let top = if out.compact_active { 1.0 } else { SPLIT_PANE_HEADER_H };
+            out.pane_webview_rects.push((id, pane_body_rect(pane, top)));
+        } else {
+            if out.compact_active {
+                p.hit(pane, UiAction::ActivateSplitPane(id));
+            }
+            let body = pane_page_rect(input, pane, tabs_anim, out);
+            if body.width > 0.0 && body.height > 0.0 {
+                let mut page = pages::page_painter(p, input);
+                page.hit(body, UiAction::ActivateSplitPane(id));
+                pages::draw_page(&mut page, input, tab, body, out);
+                pages::append_page_view(p, page, body);
+            }
         }
     }
 
@@ -319,22 +351,43 @@ pub(crate) fn draw_split_view(
     }
 }
 
-fn draw_pane_header(
+fn pane_header_rect(pane: Rect, offset: f32) -> Rect {
+    r(pane.x, pane.y + offset, pane.width, (pane.height - offset).min(SPLIT_PANE_HEADER_H))
+}
+
+pub(crate) fn draw_compact_pane_controls(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    tabs_anim: f32,
+    out: &mut FrameOutput,
+) {
+    for index in 0..out.pane_rects.len() {
+        let (id, pane) = out.pane_rects[index];
+        let Some(tab) = input.browser.tab(id) else { continue };
+        let offset = compact_header_offset(input, pane, out.content_rect, tabs_anim);
+        let header = pane_header_rect(pane, offset);
+        draw_pane_controls(
+            p,
+            input,
+            tab,
+            header,
+            Some(id) == input.browser.active_tab,
+            touches_split_top(pane, out.content_rect),
+            out,
+        );
+    }
+}
+
+fn draw_pane_controls(
     p: &mut Painter,
     input: &RenderInput<'_>,
     tab: &TabMeta,
-    pane: Rect,
+    header: Rect,
     active: bool,
+    keep_tabs: bool,
     out: &mut FrameOutput,
 ) {
     let pal = p.pal;
-    let header = r(
-        pane.x,
-        pane.y,
-        pane.width,
-        pane.height.min(SPLIT_PANE_HEADER_H),
-    );
-    p.hit(header, UiAction::ActivateSplitPane(tab.id));
     if header.width < 24.0 || header.height < 16.0 {
         return;
     }
@@ -358,35 +411,33 @@ fn draw_pane_header(
     } else {
         pal.text_muted.with_alpha(0.42)
     };
-    pane_bubble(p, back, Some(QuadIcon::Back), color, action);
+    pane_bubble(p, input, back, Some(QuadIcon::Back), color, action, out);
     let (icon, action) = if tab.is_loading {
         (QuadIcon::Stop, UiAction::PaneStopLoading(tab.id))
     } else {
         (QuadIcon::Reload, UiAction::PaneReload(tab.id))
     };
-    pane_bubble(p, reload, Some(icon), pal.text_secondary, Some(action));
+    pane_bubble(p, input, reload, Some(icon), pal.text_secondary, Some(action), out);
     pane_bubble(
         p,
+        input,
         dots,
         None,
         pal.text_secondary,
         Some(UiAction::TogglePaneMenu(tab.id)),
+        out,
     );
     out.pane_dots_rects.push((tab.id, dots));
     out.pane_url_rects.push((tab.id, bar));
 
     let action = UiAction::PaneOpenOmnibox(tab.id);
-    let fill = if p.is_hovered(&action) {
-        pal.surface_hover
-    } else {
-        pal.surface_alt
-    };
-    p.push_quad(
-        Quad::rounded(bar.x, bar.y, bar.width, bar.height, fill, bar.height / 2.0)
-            .with_border(pal.border, 1.0)
-            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.4), 9.0, 2.0),
-    );
+    draw_pane_control_bg(p, input, bar, p.is_hovered(&action), (0.4, 9.0, 2.0), out);
     p.hit(bar, action);
+    if keep_tabs {
+        let left = (back.x - 6.0).max(0.0);
+        let right = dots.x + dots.width + 6.0;
+        out.compact_hover_keep_rects.push(r(left, 0.0, right - left, bar.y + bar.height + 6.0));
+    }
 
     let url = split_display_url(&tab.url);
     let label = if InternalPage::from_url(&tab.url) == Some(InternalPage::SplitPicker)
@@ -442,30 +493,15 @@ fn draw_pane_header(
 
 fn pane_bubble(
     p: &mut Painter,
+    input: &RenderInput<'_>,
     area: Rect,
     icon: Option<QuadIcon>,
     color: Color,
     action: Option<UiAction>,
+    out: &mut FrameOutput,
 ) {
-    let pal = p.pal;
     let hovered = action.as_ref().is_some_and(|action| p.is_hovered(action));
-    let fill = if hovered {
-        pal.surface_hover
-    } else {
-        pal.surface_alt
-    };
-    p.push_quad(
-        Quad::rounded(
-            area.x,
-            area.y,
-            area.width,
-            area.height,
-            fill,
-            area.height / 2.0,
-        )
-        .with_border(pal.border, 1.0)
-        .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.3), 7.0, 1.5),
-    );
+    draw_pane_control_bg(p, input, area, hovered, (0.3, 7.0, 1.5), out);
     if let Some(icon) = icon {
         p.vector_icon(area, icon, 14.0_f32.min(area.width), 1.5, color);
     } else {
@@ -474,9 +510,39 @@ fn pane_bubble(
             p.quad(r(x + dx - 0.8, y - 0.8, 1.6, 1.6), color, 0.8);
         }
     }
-    if let Some(action) = action {
+    if let Some(action) = action.or(out.compact_active.then_some(UiAction::NoOp)) {
         p.hit(area, action);
     }
+}
+
+fn draw_pane_control_bg(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    area: Rect,
+    hovered: bool,
+    shadow: (f32, f32, f32),
+    out: &mut FrameOutput,
+) {
+    let pal = p.pal;
+    let radius = area.height / 2.0;
+    let quad = if out.compact_active {
+        out.floating_hit_regions.push((area, radius));
+        out.floating_backdrop_regions.push((area, radius));
+        glass_quad(
+            input.ui.reduce_transparency,
+            area,
+            compact_glass_fill(input, hovered, 1.0),
+            radius,
+            compact_glass_border(input, pal, 1.0),
+            (pal.shadow.with_alpha(pal.shadow.a * 0.75), 14.0, 4.0),
+        )
+    } else {
+        let fill = if hovered { pal.surface_hover } else { pal.surface_alt };
+        Quad::rounded(area.x, area.y, area.width, area.height, fill, radius)
+            .with_border(pal.border, 1.0)
+            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * shadow.0), shadow.1, shadow.2)
+    };
+    p.push_quad(quad);
 }
 
 fn center(rect: Rect) -> (f32, f32) {

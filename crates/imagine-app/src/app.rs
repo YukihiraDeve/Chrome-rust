@@ -1490,6 +1490,9 @@ impl<'a> WindowContext<'a> {
                     .map_or_else(|| self.win.window.scale_factor(), |f| f.scale);
                 let l = position.to_logical::<f64>(scale);
                 self.win.cursor = (l.x as f32, l.y as f32);
+                if self.update_split_divider_drag() {
+                    return;
+                }
                 if let Some(track) = self.win.dragging_opacity_slider {
                     let next = imagine_ui::opacity_from_slider_x(track, self.win.cursor.0);
                     if self.win.browser.settings.chrome_opacity != next {
@@ -1505,11 +1508,13 @@ impl<'a> WindowContext<'a> {
                     return;
                 }
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
-                let hover = self
-                    .win
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| f.hit_test_floating(self.win.cursor.0, self.win.cursor.1));
+                let (x, y) = self.win.cursor;
+                let hover = self.win.last_frame.as_ref().and_then(|frame| {
+                    frame.hit_test_floating(x, y).or_else(|| {
+                        // La marge d'ombre Windows peut recouvrir une partie de la gouttière.
+                        frame.hit_test_main(x, y).filter(|action| matches!(action, UiAction::StartSplitDividerDrag(_)))
+                    })
+                });
                 self.set_hover(hover, false);
             }
             WindowEvent::CursorLeft { .. } => {
@@ -1520,6 +1525,7 @@ impl<'a> WindowContext<'a> {
                 self.on_left_press();
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.finish_split_divider_drag();
                 if self.win.dragging_opacity_slider.take().is_some() {
                     self.save_settings();
                     self.win.dirty = true;
@@ -3602,8 +3608,9 @@ impl<'a> WindowContext<'a> {
         let wants_overlay = !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
         let active_is_webview = !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
         let split = !onboarding && !self.win.ui.content_fullscreen && self.win.browser.active_split_group().is_some();
-        let has_webview = if split {
-            self.win.browser.visible_tabs().iter().any(|&id| self.win.browser.tab(id)
+        let visible_tabs = self.win.browser.visible_tabs();
+        let visible_has_webview = if split {
+            visible_tabs.iter().any(|&id| self.win.browser.tab(id)
                 .is_some_and(|tab| tab.engine == EngineKind::WebView))
         } else {
             active_is_webview
@@ -3636,7 +3643,7 @@ impl<'a> WindowContext<'a> {
             if self.ensure_macos_floating(w, h, size, scale) {
                 true
             } else {
-                if active_is_webview {
+                if visible_has_webview {
                     self.win.ui.compact_force_classic = true;
                 }
                 false
@@ -3646,7 +3653,7 @@ impl<'a> WindowContext<'a> {
         };
 
         #[cfg(target_os = "windows")]
-        let mut floating_separate_layer = if compact_wanted && active_is_webview {
+        let mut floating_separate_layer = if compact_wanted && visible_has_webview {
             if self.ensure_windows_floating(el, size, scale) {
                 true
             } else {
@@ -3662,7 +3669,7 @@ impl<'a> WindowContext<'a> {
 
         let mut native_glass_active = cfg!(target_os = "macos") && floating_separate_layer;
 
-        for id in self.win.browser.visible_tabs() {
+        for id in visible_tabs {
             if let Some(tab) = self.win.browser.tab(id).filter(|tab| tab.engine == EngineKind::Reader) {
                 self.win.reader_scrolls.entry(id).or_insert(tab.scroll_y as f32);
                 if let Some(doc) = self.shared.tabs.reader_doc(Some(id)) {
@@ -3689,12 +3696,12 @@ impl<'a> WindowContext<'a> {
         let split_drop_window = split_drop_preview && !self.win.overlay_opaque;
         let use_window = use_overlay_window(
             overlay_requested && (!split_drop_preview || split_drop_window),
-            has_webview,
+            visible_has_webview,
             pip_can_cover_overlay || mac_floating_covers_overlay || split_drop_window,
             self.win.overlay_failed,
         );
         let mut inline = overlay_requested && !use_window && !split_drop_preview;
-        if cfg!(target_os = "macos") && inline && floating_separate_layer {
+        if inline && floating_separate_layer {
             floating_separate_layer = false;
             native_glass_active = false;
             input.floating_separate_layer = false;
@@ -3732,7 +3739,7 @@ impl<'a> WindowContext<'a> {
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
                 inline = !split_drop_preview;
-                if cfg!(target_os = "macos") && inline && floating_separate_layer {
+                if inline && floating_separate_layer {
                     floating_separate_layer = false;
                     native_glass_active = false;
                 }
@@ -3756,7 +3763,7 @@ impl<'a> WindowContext<'a> {
         }
         let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
         // En repli inline, la WebView native couvrirait les menus.
-        let hide = overlay_requested && (has_webview || pip_target.is_some()) && inline;
+        let hide = overlay_requested && (visible_has_webview || pip_target.is_some()) && inline;
         if hide {
             pip_target = None;
         }
@@ -3818,7 +3825,7 @@ impl<'a> WindowContext<'a> {
                 } else {
                     base_regions
                 };
-                if !out.compact_tabs_visible && !self.win.browser.settings.compact_tabs_pinned {
+                if !self.win.browser.settings.compact_tabs_pinned {
                     regions.push(FloatingRegion {
                         x: 0.0,
                         y: 0.0,
@@ -3847,7 +3854,7 @@ impl<'a> WindowContext<'a> {
             self.win.hide_floating_layer();
         }
 
-        self.win.sync_window_buttons(out.compact_active, out.split_active || out.compact_tabs_visible);
+        self.win.sync_window_buttons(out.compact_active, out.compact_tabs_visible);
 
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
@@ -4273,7 +4280,6 @@ impl WinState {
             && !self.ui.compact_force_classic
             && self.ui.onboarding.is_none()
             && !self.ui.content_fullscreen
-            && self.browser.active_split_group().is_none()
     }
 
     fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
@@ -4535,6 +4541,79 @@ impl WinState {
 mod tests {
     use super::*;
     use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn compact_split_tabs_hide_after_leaving_the_floating_controls() {
+        fn point(frame: &FrameOutput, (x, y): (f32, f32), now: Instant) -> CompactPointerInput<'_> {
+            CompactPointerInput {
+                x,
+                y,
+                now,
+                in_bounds: true,
+                compact_active: frame.compact_active,
+                pinned: false,
+                overlay_open: false,
+                hover_keep_rects: &frame.compact_hover_keep_rects,
+                pill_rect: frame.compact_pill_rect,
+                reduce_motion: true,
+            }
+        }
+
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        browser.settings.layout = LayoutMode::Compact;
+        browser.settings.compact_tabs_pinned = false;
+        browser.open_url_in_new_tab("https://web.example", 0);
+        browser.set_active_split_layout(SplitLayout::TwoColumns, 1);
+        let picker = browser.active_tab.unwrap();
+        assert_eq!(browser.tab(picker).unwrap().engine, EngineKind::Native);
+
+        let frame = |ui: &UiState| build_frame(&RenderInput {
+            browser: &browser,
+            ui,
+            theme: imagine_core::ResolvedTheme::Light,
+            chrome_translucent_effective: true,
+            platform: PlatformChrome::current(),
+            memory: MemorySnapshot {
+                app_bytes: 0,
+                web_subprocesses_bytes: 0,
+                total_bytes: 0,
+                subprocess_count: 0,
+                pressure: imagine_core::MemoryPressure::Normal,
+                metric_name: "test",
+            },
+            reader_doc: None,
+            pane_reader_docs: &[],
+            pane_reader_scrolls: &[],
+            width: 1280.0,
+            height: 800.0,
+            resize_inset: 0.0,
+            inline_overlay: false,
+            overlay_opaque: false,
+            floating_separate_layer: true,
+            native_glass_active: false,
+            data: imagine_ui::PageData::default(),
+        });
+        let now = Instant::now();
+        let mut controller = CompactController::new(now);
+        let mut ui = UiState::default();
+        let hidden = frame(&ui);
+        assert!(hidden.split_active && hidden.compact_active && !hidden.compact_tabs_visible);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H), now));
+        let revealed = frame(&ui);
+        assert!(revealed.compact_tabs_visible);
+        let (_, pill) = revealed.pane_url_rects.iter().find(|(id, _)| *id == picker).unwrap();
+        controller.on_pointer(&mut ui, point(&revealed, (pill.x + pill.width / 2.0, pill.y + pill.height / 2.0), now));
+        let keeps = &revealed.compact_hover_keep_rects;
+        let leave = now + Duration::from_millis(500);
+        controller.tick(&mut ui, revealed.compact_active, false, false, keeps, leave, true);
+        assert!(frame(&ui).compact_tabs_visible);
+
+        controller.on_pointer(&mut ui, point(&revealed, (640.0, 400.0), leave));
+        for (elapsed, visible) in [(349, true), (350, false)] {
+            controller.tick(&mut ui, revealed.compact_active, false, false, keeps, leave + Duration::from_millis(elapsed), true);
+            assert_eq!(frame(&ui).compact_tabs_visible, visible);
+        }
+    }
 
     #[test]
     fn split_selection_includes_the_active_tab_and_caps_at_four() {
