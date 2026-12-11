@@ -69,6 +69,7 @@ impl Eq for PipAction {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
+    PaneActivated { tab: TabId },
     UrlChanged { tab: TabId, url: String },
     TitleChanged { tab: TabId, title: String },
     LoadStateChanged { tab: TabId, loading: bool },

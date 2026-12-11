@@ -312,6 +312,7 @@ impl WebViewHub {
         let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_incognito(private)
             .with_bounds(to_wry_rect(bounds))
+            .with_focused(false)
             .with_autoplay(false)
             .with_devtools(true)
             .with_initialization_script_for_main_only(build_init_script(false), false)

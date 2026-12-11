@@ -5,6 +5,7 @@ use imagine_engine::{EngineEvent, PipAction};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcMessage {
+    PaneFocus,
     Audio {
         playing: bool,
     },
@@ -59,6 +60,7 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
     match v.get("type")?.as_str()? {
+        "pane_focus" => Some(IpcMessage::PaneFocus),
         "audio" => Some(IpcMessage::Audio {
             playing: flag("playing")?,
         }),
@@ -189,6 +191,7 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
 impl IpcMessage {
     pub fn into_event(self, tab: TabId) -> EngineEvent {
         match self {
+            IpcMessage::PaneFocus => EngineEvent::PaneActivated { tab },
             IpcMessage::Audio { playing } => EngineEvent::AudioPlaying { tab, playing },
             IpcMessage::Fullscreen { active } => EngineEvent::FullscreenChanged { tab, active },
             IpcMessage::Pip(action) => EngineEvent::Pip(action),
@@ -260,6 +263,13 @@ impl IpcMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_pane_focus_and_uses_the_sending_webview_tab() {
+        let message = parse_ipc_message(r#"{"type":"pane_focus","tab":99}"#);
+        assert_eq!(message, Some(IpcMessage::PaneFocus));
+        assert_eq!(message.unwrap().into_event(TabId(7)), EngineEvent::PaneActivated { tab: TabId(7) });
+    }
 
     #[test]
     fn parses_and_converts_pip_actions() {

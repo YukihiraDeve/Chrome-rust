@@ -1,6 +1,6 @@
 //! Palettes Clair / Sombre relevées sur les maquettes.
 
-use imagine_core::{AccentColor, ResolvedTheme};
+use imagine_core::{AccentColor, ResolvedTheme, MAX_CHROME_OPACITY, MIN_CHROME_OPACITY};
 use imagine_gpu::Color;
 
 use crate::state::PlatformChrome;
@@ -38,16 +38,23 @@ impl ThemePalette {
         platform: PlatformChrome,
     ) -> Self {
         if enabled {
-            let (chrome_alpha, toolbar_alpha) = match platform {
-                PlatformChrome::MacOs => {
-                    let alpha = f32::from(opacity_pct.clamp(60, 100)) / 100.0;
-                    (alpha, (alpha + 0.05).min(0.96))
+            let clamped = opacity_pct.clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY);
+            let (chrome_alpha, toolbar_alpha) = if clamped >= MAX_CHROME_OPACITY {
+                (1.0, 1.0)
+            } else {
+                match platform {
+                    PlatformChrome::MacOs => {
+                        let alpha = f32::from(clamped) / 100.0;
+                        (alpha, (alpha + 0.05).min(0.96))
+                    }
+                    PlatformChrome::Windows => {
+                        let t = f32::from(clamped - MIN_CHROME_OPACITY)
+                            / f32::from(MAX_CHROME_OPACITY - MIN_CHROME_OPACITY);
+                        let chrome = (t * 0.75).clamp(0.0, 0.96);
+                        let toolbar = (0.30 + t * 0.65).clamp(0.30, 0.96);
+                        (chrome, toolbar)
+                    }
                 }
-                PlatformChrome::Windows => match opacity_pct {
-                    88.. => (0.55, 0.85),
-                    78..=87 => (0.30, 0.70),
-                    _ => (0.00, 0.48),
-                },
             };
             self.chrome_bg = self.chrome_bg.with_alpha(chrome_alpha);
             self.toolbar_bg = self.toolbar_bg.with_alpha(toolbar_alpha);

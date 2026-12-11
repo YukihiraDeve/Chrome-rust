@@ -1,4 +1,5 @@
 use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, PipCorner, PipDragMode, ResolvedTheme, TabId, ThemeMode};
+use imagine_core::{SplitDividerKind, SplitEdge, SplitGroupId, SplitLayout};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{ImageId, QuadIcon, TextAlign};
 use imagine_platform::MemorySnapshot;
@@ -8,6 +9,7 @@ use crate::draw::{contains, r};
 use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, COMPACT_TOP_SAFE_H, MAC_TRAFFIC_LIGHTS_W, TAB_BAR_H, TOOLBAR_H};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction, UiState};
 use crate::DEFAULT_PIP_ASPECT;
+use crate::{SplitDividerDragVisual, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD};
 use imagine_core::{AvailableUpdate, SearchEngineId, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
 use crate::theme::ThemePalette;
 
@@ -48,6 +50,8 @@ fn test_input<'a>(b: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
         platform: PlatformChrome::MacOs,
         memory: mem(),
         reader_doc: None,
+        pane_reader_docs: &[],
+        pane_reader_scrolls: &[],
         width: 1280.0,
         height: 800.0,
         resize_inset: 0.0,
@@ -1230,6 +1234,8 @@ fn frame_data(b: &BrowserState, ui: &UiState, inline: bool, data: PageData<'_>) 
         platform: PlatformChrome::MacOs,
         memory: mem(),
         reader_doc: None,
+        pane_reader_docs: &[],
+        pane_reader_scrolls: &[],
         width: 1280.0,
         height: 800.0,
         resize_inset: 0.0,
@@ -1735,6 +1741,8 @@ fn opaque_overlay_has_no_margin() {
         platform: PlatformChrome::Windows,
         memory: mem(),
         reader_doc: None,
+        pane_reader_docs: &[],
+        pane_reader_scrolls: &[],
         width: 1280.0,
         height: 800.0,
         resize_inset: 0.0,
@@ -2197,22 +2205,30 @@ fn newtab_omnibox_keeps_search_and_suggestions_under_the_mascot() {
 #[test]
 fn chrome_translucency_preserves_the_content_and_foreground_palette() {
     let base = ThemePalette::for_theme(ResolvedTheme::Dark);
-    let alpha = base.with_chrome_translucency(true, 84, PlatformChrome::MacOs);
-    assert_eq!(alpha.chrome_bg.a, 0.84);
-    assert!((alpha.toolbar_bg.a - 0.89).abs() < f32::EPSILON);
+    let alpha = base.with_chrome_translucency(
+        true,
+        imagine_core::DEFAULT_CHROME_OPACITY,
+        PlatformChrome::MacOs,
+    );
+    assert!((alpha.chrome_bg.a - 0.68).abs() < 1e-4);
+    assert!((alpha.toolbar_bg.a - 0.73).abs() < 1e-4);
     assert_eq!(alpha.content_bg.a, 1.0);
     assert_eq!(alpha, ThemePalette { chrome_bg: alpha.chrome_bg, toolbar_bg: alpha.toolbar_bg, ..base });
     assert_eq!(
-        base.with_chrome_translucency(false, 84, PlatformChrome::MacOs),
+        base.with_chrome_translucency(false, 68, PlatformChrome::MacOs),
         base,
     );
+    assert!(
+        (base.with_chrome_translucency(true, 0, PlatformChrome::MacOs).chrome_bg.a - 0.20).abs()
+            < 1e-4,
+    );
     assert_eq!(
-        base.with_chrome_translucency(true, 0, PlatformChrome::MacOs).chrome_bg.a,
-        0.6,
+        base.with_chrome_translucency(true, 255, PlatformChrome::MacOs).chrome_bg.a,
+        1.0,
     );
     assert_eq!(
         base.with_chrome_translucency(true, 255, PlatformChrome::MacOs).toolbar_bg.a,
-        0.96,
+        1.0,
     );
 
     let mut b = browser(LayoutMode::Horizontal);
@@ -2236,29 +2252,23 @@ fn chrome_translucency_preserves_the_content_and_foreground_palette() {
 fn windows_chrome_translucency_uses_the_configured_opacity_tiers() {
     for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
         let base = ThemePalette::for_theme(theme);
-        for (opacity, chrome, toolbar) in [
-            (92, 0.55, 0.85),
-            (88, 0.55, 0.85),
-            (87, 0.30, 0.70),
-            (84, 0.30, 0.70),
-            (78, 0.30, 0.70),
-            (77, 0.00, 0.48),
-            (74, 0.00, 0.48),
-        ] {
-            let palette = base.with_chrome_translucency(true, opacity, PlatformChrome::Windows);
-            assert_eq!(palette.content_bg.a, 1.0);
-            assert_eq!(
-                palette,
-                ThemePalette {
-                    chrome_bg: base.chrome_bg.with_alpha(chrome),
-                    toolbar_bg: base.toolbar_bg.with_alpha(toolbar),
-                    ..base
-                },
-                "thème {theme:?}, opacité {opacity}",
-            );
-        }
+        let p20 = base.with_chrome_translucency(true, 20, PlatformChrome::Windows);
+        let p68 = base.with_chrome_translucency(true, 68, PlatformChrome::Windows);
+        let p92 = base.with_chrome_translucency(true, 92, PlatformChrome::Windows);
+        let p100 = base.with_chrome_translucency(true, 100, PlatformChrome::Windows);
+        assert_eq!(p20.content_bg.a, 1.0);
+        assert!((p20.chrome_bg.a - 0.0).abs() < 1e-4);
+        assert!((p20.toolbar_bg.a - 0.30).abs() < 1e-4);
+        assert!(p20.chrome_bg.a < p68.chrome_bg.a && p68.chrome_bg.a < p92.chrome_bg.a);
+        assert!(p20.toolbar_bg.a < p68.toolbar_bg.a && p68.toolbar_bg.a < p92.toolbar_bg.a);
+        assert_eq!(p100.chrome_bg.a, 1.0);
+        assert_eq!(p100.toolbar_bg.a, 1.0);
         assert_eq!(
-            base.with_chrome_translucency(false, 74, PlatformChrome::Windows),
+            base.with_chrome_translucency(true, 0, PlatformChrome::Windows),
+            p20,
+        );
+        assert_eq!(
+            base.with_chrome_translucency(false, 68, PlatformChrome::Windows),
             base,
         );
     }
@@ -2297,15 +2307,17 @@ fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
             assert_eq!(has(&f, &action), layout == LayoutMode::Horizontal, "{action:?}");
         }
         for action in [
-            UiAction::ToggleChromeTranslucency, UiAction::SetChromeOpacity(92),
-            UiAction::SetChromeOpacity(84), UiAction::SetChromeOpacity(74),
+            UiAction::ToggleChromeTranslucency,
+            UiAction::DragChromeOpacitySlider,
         ] {
             assert!(has(&f, &action), "{action:?}");
         }
+        assert_eq!(f.opacity_slider_rects.len(), 1);
         b.settings.chrome_translucent = false;
         let opaque = build_frame(&test_input(&b, &ui));
         assert!(has(&opaque, &UiAction::ToggleChromeTranslucency));
-        assert!(!has(&opaque, &UiAction::SetChromeOpacity(84)));
+        assert!(!has(&opaque, &UiAction::DragChromeOpacitySlider));
+        assert!(opaque.opacity_slider_rects.is_empty());
         if layout == LayoutMode::Vertical {
             assert!(f.main_list.texts.iter().any(|t| t.text == "Disponible en disposition Classique"));
             assert!(f.main_list.texts.iter().any(|t| t.text.starts_with("Remplacés par les favoris")));
@@ -3172,7 +3184,7 @@ fn compact_separate_floating_layer_and_liquid_glass_alpha() {
     assert!(!sep.floating_backdrop_regions.is_empty());
     let (px, py) = center(&sep.compact_pill_rect);
     assert_eq!(sep.hit_test_floating(px, py), Some(UiAction::OpenOmnibox));
-    assert!(fl.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.54).abs() < 0.02));
+    assert!(fl.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.544).abs() < 0.02));
 
     let sep_dark = build_frame(&RenderInput {
         theme: ResolvedTheme::Dark,
@@ -3181,9 +3193,9 @@ fn compact_separate_floating_layer_and_liquid_glass_alpha() {
         ..test_input(&b, &ui)
     });
     let fl_sep_dark = sep_dark.floating_list.as_ref().unwrap();
-    assert!(fl_sep_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.48).abs() < 0.02));
+    assert!(fl_sep_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.503).abs() < 0.02));
 
-    // native_glass_active = false -> alpha plus soutenu (~0.78 clair / ~0.76 sombre).
+    // native_glass_active = false -> translucide basé sur chrome_opacity (0.68 * 0.92 ≈ 0.626).
     let fallback_light = build_frame(&RenderInput {
         theme: ResolvedTheme::Light,
         floating_separate_layer: true,
@@ -3191,7 +3203,7 @@ fn compact_separate_floating_layer_and_liquid_glass_alpha() {
         ..test_input(&b, &ui)
     });
     let fl_light = fallback_light.floating_list.as_ref().unwrap();
-    assert!(fl_light.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.78).abs() < 0.02));
+    assert!(fl_light.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.626).abs() < 0.02));
 
     let fallback_dark = build_frame(&RenderInput {
         theme: ResolvedTheme::Dark,
@@ -3200,7 +3212,7 @@ fn compact_separate_floating_layer_and_liquid_glass_alpha() {
         ..test_input(&b, &ui)
     });
     let fl_dark = fallback_dark.floating_list.as_ref().unwrap();
-    assert!(fl_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.76).abs() < 0.02));
+    assert!(fl_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.626).abs() < 0.02));
 
     // reduce_transparency = true -> opaque (alpha 1.0, pas de glass_rim).
     ui.reduce_transparency = true;
@@ -3355,5 +3367,707 @@ fn nav_buttons_emit_vector_icons_across_all_layouts() {
         let f_load = build_frame(&test_input(&b, &ui));
         assert!(f_load.main_list.quads.iter().any(|q| q.icon == QuadIcon::Stop && q.width == 15.0));
         assert!(!f_load.main_list.quads.iter().any(|q| q.icon == QuadIcon::Reload));
+    }
+}
+
+#[test]
+fn opacity_slider_math_maps_bounds_and_clamps() {
+    use crate::{opacity_from_slider_x, slider_fraction_from_opacity};
+
+    let track = Rect { x: 100.0, y: 40.0, width: 200.0, height: 6.0 };
+    assert_eq!(opacity_from_slider_x(track, 100.0), 100);
+    assert_eq!(opacity_from_slider_x(track, 200.0), 60);
+    assert_eq!(opacity_from_slider_x(track, 300.0), 20);
+    // Bornes hors piste clampées.
+    assert_eq!(opacity_from_slider_x(track, -40.0), 100);
+    assert_eq!(opacity_from_slider_x(track, 500.0), 20);
+
+    assert!((slider_fraction_from_opacity(100) - 0.0).abs() < 1e-6);
+    assert!((slider_fraction_from_opacity(60) - 0.5).abs() < 1e-6);
+    assert!((slider_fraction_from_opacity(20) - 1.0).abs() < 1e-6);
+    assert!((slider_fraction_from_opacity(0) - 1.0).abs() < 1e-6);
+    assert!((slider_fraction_from_opacity(255) - 0.0).abs() < 1e-6);
+}
+
+#[test]
+fn compact_glass_fill_and_tab_bar_follow_chrome_opacity_across_themes_and_platforms() {
+    use crate::layout::{compact_glass_fill, compact_tab_bar_fill};
+
+    let ui = UiState::default();
+    for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+        for native_glass_active in [false, true] {
+            let mut b = browser(LayoutMode::Compact);
+            b.settings.chrome_translucent = true;
+            let pal = ThemePalette::for_theme(theme);
+
+            b.settings.chrome_opacity = 20;
+            let i20 = RenderInput { theme, native_glass_active, ..test_input(&b, &ui) };
+            let f20 = compact_glass_fill(&i20, false, 1.0).a;
+            let t20 = compact_tab_bar_fill(&i20, pal, 1.0).a;
+
+            b.settings.chrome_opacity = 68;
+            let i68 = RenderInput { theme, native_glass_active, ..test_input(&b, &ui) };
+            let f68 = compact_glass_fill(&i68, false, 1.0).a;
+            let f68_hover = compact_glass_fill(&i68, true, 1.0).a;
+            let t68 = compact_tab_bar_fill(&i68, pal, 1.0).a;
+
+            b.settings.chrome_opacity = 100;
+            let i100 = RenderInput { theme, native_glass_active, ..test_input(&b, &ui) };
+            let f100 = compact_glass_fill(&i100, false, 1.0).a;
+            let t100 = compact_tab_bar_fill(&i100, pal, 1.0).a;
+
+            assert!(
+                f20 < f68 && f68 < f100,
+                "compact_glass_fill doit varier ({theme:?}, native={native_glass_active}): {f20} < {f68} < {f100}"
+            );
+            assert!(
+                t20 < t68 && t68 < t100,
+                "compact_tab_bar_fill doit varier ({theme:?}, native={native_glass_active}): {t20} < {t68} < {t100}"
+            );
+            assert_eq!(f100, 1.0);
+            assert_eq!(t100, 1.0);
+            assert!(f68_hover > f68);
+            if theme == ResolvedTheme::Light && !native_glass_active {
+                assert!(f68 < 0.68, "mode clair Windows doit être vraiment translucide (alpha={f68})");
+            }
+
+            // Opacité forcée à 1.0 si chrome_translucent = false ou reduce_transparency = true.
+            b.settings.chrome_opacity = 20;
+            b.settings.chrome_translucent = false;
+            let off = RenderInput { theme, native_glass_active, ..test_input(&b, &ui) };
+            assert_eq!(compact_glass_fill(&off, false, 1.0).a, 1.0);
+            assert_eq!(compact_tab_bar_fill(&off, pal, 1.0).a, 1.0);
+
+            b.settings.chrome_translucent = true;
+            let reduced_ui = UiState { reduce_transparency: true, ..UiState::default() };
+            let reduced = RenderInput { theme, native_glass_active, ..test_input(&b, &reduced_ui) };
+            assert_eq!(compact_glass_fill(&reduced, false, 1.0).a, 1.0);
+            assert_eq!(compact_tab_bar_fill(&reduced, pal, 1.0).a, 1.0);
+        }
+    }
+}
+
+#[test]
+fn opacity_slider_appears_in_customize_and_settings_only_when_translucent() {
+    use crate::customize::customize_scroll_limit;
+
+    // 1. Panneau Personnaliser Imagine.
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://example.com", 1);
+    let mut cui = UiState { customize_open: true, ..UiState::default() };
+    let initial = build_frame(&test_input(&b, &cui));
+    let panel = initial.customize_panel_rect.unwrap();
+    cui.customize_scroll_y = customize_scroll_limit(panel);
+
+    let f_on = build_frame(&test_input(&b, &cui));
+    assert!(has(&f_on, &UiAction::DragChromeOpacitySlider));
+    assert_eq!(f_on.opacity_slider_rects.len(), 1);
+    assert!(f_on.opacity_slider_rects[0].width > 100.0);
+
+    b.settings.chrome_translucent = false;
+    let f_off = build_frame(&test_input(&b, &cui));
+    assert!(!has(&f_off, &UiAction::DragChromeOpacitySlider));
+    assert!(f_off.opacity_slider_rects.is_empty());
+
+    // 2. Page Paramètres → Apparence.
+    b.settings.chrome_translucent = true;
+    b.navigate_active(InternalPage::Settings.url(), 2);
+    let mut sui = UiState { settings_section: SettingsSection::Appearance, ..UiState::default() };
+    let s_on = build_frame(&RenderInput { height: 1200.0, ..test_input(&b, &sui) });
+    assert!(has(&s_on, &UiAction::DragChromeOpacitySlider));
+    assert_eq!(s_on.opacity_slider_rects.len(), 1);
+    assert!(s_on.opacity_slider_rects[0].width > 200.0);
+
+    // Recherche « Liquid Glass » et « Opacité ».
+    for query in ["Liquid Glass", "Opacité"] {
+        sui.settings_search = query.into();
+        let s_search = build_frame(&RenderInput { height: 1200.0, ..test_input(&b, &sui) });
+        assert!(
+            has(&s_search, &UiAction::DragChromeOpacitySlider),
+            "la recherche '{query}' doit afficher le slider"
+        );
+        assert_eq!(s_search.opacity_slider_rects.len(), 1);
+    }
+
+    sui.settings_search.clear();
+    b.settings.chrome_translucent = false;
+    let s_off = build_frame(&RenderInput { height: 1200.0, ..test_input(&b, &sui) });
+    assert!(!has(&s_off, &UiAction::DragChromeOpacitySlider));
+    assert!(s_off.opacity_slider_rects.is_empty());
+}
+
+fn open_split_tabs(browser: &mut BrowserState, layout: SplitLayout) -> (SplitGroupId, Vec<TabId>) {
+    let tabs: Vec<_> = (0..layout.pane_count())
+        .map(|index| {
+            let name = ["carnet", "docs", "projet", "plans"][index];
+            browser.open_url_in_new_tab(&format!("https://{name}.example.org/article"), 1)
+        })
+        .collect();
+    browser.activate_tab(tabs[0], 2);
+    let group = browser.split_tabs_together(&tabs, Some(layout), 2).unwrap();
+    (group, tabs)
+}
+
+fn assert_main_click(frame: &FrameOutput, rect: Rect, action: UiAction) {
+    let (x, y) = center(&rect);
+    assert_eq!(frame.hit_test_main(x, y), Some(action));
+}
+
+#[test]
+fn split_tab_groups_render_one_pill_and_keep_each_segment_clickable() {
+    for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        for layout in [SplitLayout::TwoColumns, SplitLayout::ThreeColumns, SplitLayout::GridFour] {
+            let mut b = browser(mode);
+            let (group, tabs) = open_split_tabs(&mut b, layout);
+            let active = tabs[1];
+            b.activate_split_pane(active, 3);
+            let ui = UiState::default();
+            let f = build_frame(&test_input(&b, &ui));
+            let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+            let segments: Vec<_> = f.tab_rects.iter().filter(|(id, _)| tabs.contains(id)).collect();
+            assert_eq!(segments.len(), tabs.len());
+            let first = segments[0].1;
+            let close = find(&f, &UiAction::CloseSplitGroup(group));
+            assert_main_click(&f, close, UiAction::CloseSplitGroup(group));
+            assert!(f.main_list.quads.iter().any(|q| {
+                q.corner_radius == 10.0 && q.fill == pal.surface && q.border_color == pal.border
+                    && q.shadow_blur > 0.0 && q.x < first.x && q.x + q.width >= close.x + close.width
+                    && q.y == first.y && q.height == first.height
+            }));
+            assert!(f.main_list.quads.iter().any(|q| {
+                q.width == 13.0 && q.border_color == pal.accent && q.x + q.width < first.x
+                    && q.y > first.y && q.y + q.height < first.y + first.height
+            }));
+            for (index, &&(id, segment)) in segments.iter().enumerate() {
+                assert_main_click(&f, segment, UiAction::ActivateSplitPane(id));
+                assert!(!has(&f, &UiAction::CloseTab(id)));
+                if index > 0 {
+                    assert!(f.main_list.quads.iter().any(|q| {
+                        q.width == 1.0 && q.x == segment.x && q.y == segment.y + 5.0
+                            && q.fill == pal.border
+                    }));
+                }
+                let underlined = f.main_list.quads.iter().any(|q| {
+                    q.height == 2.0 && q.y == segment.y + segment.height - 2.0
+                        && q.x > segment.x && q.x + q.width < segment.x + segment.width
+                        && q.fill == pal.accent
+                });
+                assert_eq!(underlined, id == active);
+            }
+        }
+    }
+}
+
+#[test]
+fn split_tab_bar_renders_independent_groups_and_multiple_selected_tabs() {
+    for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(mode);
+        let solo = b.active_tab.unwrap();
+        let (first, first_tabs) = open_split_tabs(&mut b, SplitLayout::TwoColumns);
+        let (second, second_tabs) = open_split_tabs(&mut b, SplitLayout::ThreeColumns);
+        let (third, third_tabs) = open_split_tabs(&mut b, SplitLayout::GridFour);
+        let selected = vec![solo, first_tabs[0], third_tabs[2]];
+        let ui = UiState { split_selected_tabs: selected.clone(), ..UiState::default() };
+        let f = build_frame(&test_input(&b, &ui));
+        let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+        assert!(has(&f, &UiAction::CloseSplitGroup(third)));
+        assert!(!has(&f, &UiAction::CloseSplitGroup(first)));
+        assert!(!has(&f, &UiAction::CloseSplitGroup(second)));
+        assert_eq!(f.tab_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [&[solo][..], &first_tabs, &second_tabs, &third_tabs].concat());
+        for (id, rect) in &f.tab_rects {
+            let action = if *id == solo { UiAction::ActivateTab(*id) } else { UiAction::ActivateSplitPane(*id) };
+            assert_main_click(&f, *rect, action);
+            assert_eq!(f.main_list.quads.iter().any(|q| {
+                q.border_width == 1.5 && q.border_color == pal.accent && q.fill == pal.accent_soft
+                    && contains(rect, q.x + q.width / 2.0, q.y + q.height / 2.0)
+            }), selected.contains(id));
+        }
+        let inactive_icons = f.main_list.quads.iter().filter(|q| q.width == 13.0 && q.border_color == pal.text_muted).count();
+        assert_eq!(inactive_icons, 2);
+
+        b.activate_split_pane(first_tabs[1], 3);
+        let f = build_frame(&test_input(&b, &ui));
+        assert!(has(&f, &UiAction::CloseSplitGroup(first)));
+        assert!(!has(&f, &UiAction::CloseSplitGroup(third)));
+        assert_eq!(f.pane_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(), first_tabs);
+    }
+}
+
+#[test]
+fn split_button_is_accessible_in_all_chrome_layouts() {
+    for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let mut b = browser(mode);
+            let ui = UiState { compact_tabs_revealed: true, compact_tabs_anim: 1.0, ..UiState::default() };
+            let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+            let button = f.split_button_rect.unwrap();
+            assert_main_click(&f, button, UiAction::ToggleSplitPopover);
+            assert!(button.y >= 0.0 && button.y + button.height <= TAB_BAR_H);
+            if mode != LayoutMode::Vertical {
+                assert!(f.tab_bar_rect.x + f.tab_bar_rect.width <= button.x);
+            }
+            if mode == LayoutMode::Compact {
+                let pin = find(&f, &UiAction::ToggleCompactTabsPinned);
+                assert!(button.x + button.width <= pin.x);
+            }
+            if platform == PlatformChrome::Windows {
+                let minimize = find(&f, &UiAction::WindowMinimize);
+                assert!(button.x + button.width <= minimize.x);
+            }
+
+            open_split_tabs(&mut b, SplitLayout::TwoColumns);
+            let ui = UiState { compact_force_classic: true, ..UiState::default() };
+            let f = build_frame(&RenderInput { platform, floating_separate_layer: true, ..test_input(&b, &ui) });
+            let button = f.split_button_rect.unwrap();
+            assert_main_click(&f, button, UiAction::ToggleSplitPopover);
+            assert!(f.split_active);
+            let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+            assert!(f.main_list.quads.iter().any(|q| q.x == button.x && q.y == button.y && q.fill == pal.accent_soft));
+            if mode == LayoutMode::Compact {
+                assert_eq!(f.tab_bar_rect.y, 0.0);
+                assert_eq!(f.tab_bar_rect.height, TAB_BAR_H);
+                assert_eq!(f.content_rect.y, TAB_BAR_H);
+                assert!(f.compact_tabs_visible);
+                assert_eq!(f.compact_pill_rect, Rect::default());
+                assert!(f.floating_list.is_none());
+                assert!(!has(&f, &UiAction::OpenOmnibox));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_geometry_reserves_exact_webview_bodies_and_draws_each_separator() {
+    use SplitDividerKind::{Cross, Horizontal, Vertical};
+    let cases: [(SplitLayout, &[SplitDividerKind]); 5] = [
+        (SplitLayout::TwoColumns, &[Vertical]),
+        (SplitLayout::TwoRows, &[Horizontal]),
+        (SplitLayout::ThreeColumns, &[Vertical, Vertical]),
+        (SplitLayout::OnePlusTwo, &[Vertical, Horizontal]),
+        (SplitLayout::GridFour, &[Vertical, Horizontal, Cross]),
+    ];
+    for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        for (layout, dividers) in cases {
+            let mut b = browser(mode);
+            let (_, tabs) = open_split_tabs(&mut b, layout);
+            let ui = UiState::default();
+            let (platform, theme) = if mode == LayoutMode::Horizontal {
+                (PlatformChrome::Windows, ResolvedTheme::Dark)
+            } else {
+                (PlatformChrome::MacOs, ResolvedTheme::Light)
+            };
+            let f = build_frame(&RenderInput { platform, theme, ..test_input(&b, &ui) });
+            assert_eq!(f.pane_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(), tabs);
+            assert_eq!(f.pane_rects[0].1.x, f.content_rect.x + SPLIT_PANE_PAD);
+            assert_eq!(f.pane_rects[0].1.y, f.content_rect.y + SPLIT_PANE_PAD);
+            let bodies: Vec<_> = f.pane_rects.iter().map(|&(id, pane)| {
+                (id, r(pane.x + 1.0, pane.y + SPLIT_PANE_HEADER_H, pane.width - 2.0, pane.height - SPLIT_PANE_HEADER_H - 1.0))
+            }).collect();
+            assert_eq!(f.pane_webview_rects, bodies);
+            assert_eq!(f.pane_dots_rects.len(), tabs.len());
+            assert_eq!(f.pane_url_rects.len(), tabs.len());
+            assert_eq!(f.splitter_rects.iter().map(|&(_, kind, _)| kind).collect::<Vec<_>>(), dividers);
+            for (index, kind, hit) in &f.splitter_rects {
+                assert!(hit.width >= 10.0 && hit.height >= 10.0);
+                assert_eq!(find(&f, &UiAction::StartSplitDividerDrag(*index)), *hit);
+                let (x, y) = center(hit);
+                let dimensions: &[(f32, f32)] = match kind {
+                    Vertical => &[(3.5, 36.0)],
+                    Horizontal => &[(36.0, 3.5)],
+                    Cross => &[(14.0, 2.5), (2.5, 14.0)],
+                };
+                for &(width, height) in dimensions {
+                    assert!(f.main_list.quads.iter().any(|q| q.width == width && q.height == height
+                        && contains(hit, q.x + width / 2.0, q.y + height / 2.0)));
+                }
+                if *kind == Cross {
+                    assert_eq!(f.hit_test_main(x, y), Some(UiAction::StartSplitDividerDrag(*index)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn split_pane_controls_use_their_own_ids_and_follow_animation() {
+    let mut b = browser(LayoutMode::Compact);
+    let (_, tabs) = open_split_tabs(&mut b, SplitLayout::TwoColumns);
+    let (first, second) = (tabs[0], tabs[1]);
+    let tab = b.tabs.iter_mut().find(|t| t.id == first).unwrap();
+    tab.can_go_back = true;
+    tab.is_loading = false;
+    let animated = r(12.0, 52.0, 500.0, 400.0);
+    let ui = UiState { split_animated_panes: [(first, animated)].into(), ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    assert_eq!(f.pane_rects[0], (first, animated));
+    assert_eq!(f.pane_webview_rects[0], (first, r(13.0, 100.0, 498.0, 351.0)));
+    for (id, rect) in f.pane_dots_rects.iter().copied() {
+        assert_eq!((rect.width, rect.height), (28.0, 28.0));
+        assert_main_click(&f, rect, UiAction::TogglePaneMenu(id));
+    }
+    for (id, rect) in f.pane_url_rects.iter().copied() {
+        assert_eq!(rect.height, 30.0);
+        assert_main_click(&f, rect, UiAction::PaneOpenOmnibox(id));
+    }
+    for action in [UiAction::PaneGoBack(first), UiAction::PaneReload(first), UiAction::PaneStopLoading(second)] {
+        assert_main_click(&f, find(&f, &action), action);
+    }
+    assert!(!has(&f, &UiAction::PaneGoBack(second)));
+    assert_eq!(f.hit_test_main(animated.x + 2.0, animated.y + 2.0), Some(UiAction::ActivateSplitPane(first)));
+    assert!(f.main_list.texts.iter().any(|text| text.text == "carnet.example.org"));
+    for icon in [QuadIcon::Back, QuadIcon::Reload, QuadIcon::Stop] {
+        assert!(f.main_list.quads.iter().any(|quad| quad.icon == icon));
+    }
+}
+
+#[test]
+fn split_popover_lists_six_layouts_and_only_offers_exit_when_split() {
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        let mut b = browser(LayoutMode::Compact);
+        let mut ui = UiState { split_popover_open: true, ..UiState::default() };
+        for layout in [SplitLayout::Single, SplitLayout::TwoRows] {
+            if layout.is_split() {
+                open_split_tabs(&mut b, layout);
+            }
+            let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+            let button = f.split_button_rect.unwrap();
+            let panel = f.overlay_panel_rect.unwrap();
+            let origin = f.overlay_rect.unwrap();
+            assert_eq!(panel.width, 308.0);
+            assert_eq!(panel.x + panel.width, button.x + button.width);
+            assert!(panel.y >= button.y + button.height);
+            let overlay = f.overlay_list.as_ref().unwrap();
+            let shortcut = if platform == PlatformChrome::MacOs { "⌥⌘D" } else { "Ctrl+Alt+D" };
+            for label in ["Diviser l'écran", shortcut, "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l'ouvrir à côté."] {
+                assert!(overlay.texts.iter().any(|t| t.text == label));
+            }
+            let active_color = ThemePalette::for_theme(ResolvedTheme::Light).accent;
+            for option in SplitLayout::ALL {
+                let tile = assert_overlay_click(&f, &UiAction::SetSplitLayout(option));
+                assert!(overlay.texts.iter().any(|t| t.text == option.label()));
+                assert_eq!(overlay.quads.iter().any(|q| q.x + origin.x == tile.x && q.y + origin.y == tile.y
+                    && q.width == tile.width && q.height == tile.height && q.border_color == active_color), option == layout);
+            }
+            if layout.is_split() {
+                let exit = assert_overlay_click(&f, &UiAction::ExitSplitView);
+                assert_eq!(exit.width, panel.width - 28.0);
+            } else {
+                assert!(!f.overlay_hit_boxes.iter().any(|h| h.action == UiAction::ExitSplitView));
+            }
+            assert!(!f.overlay_pointer_passthrough);
+        }
+        ui.split_pane_menu = Some((b.active_tab.unwrap(), Rect::default()));
+        ui.close_all_menus();
+        assert!(!ui.split_popover_open && ui.split_pane_menu.is_none());
+    }
+}
+
+#[test]
+fn split_pane_menu_preserves_labels_platform_shortcuts_and_actions() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let (_, tabs) = open_split_tabs(&mut b, SplitLayout::OnePlusTwo);
+    let ui = UiState::default();
+    let f = build_frame(&test_input(&b, &ui));
+    let (id, anchor) = f.pane_dots_rects[1];
+    assert_eq!(id, tabs[1]);
+    let ui = UiState { split_pane_menu: Some((id, anchor)), ..ui };
+    for (platform, swap, close) in [
+        (PlatformChrome::MacOs, "⌥⌘→", "⌘W"),
+        (PlatformChrome::Windows, "Ctrl+Alt+→", "Ctrl+W"),
+    ] {
+        let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+        let panel = f.overlay_panel_rect.unwrap();
+        assert_eq!(panel.width, 246.0);
+        assert_eq!(panel.x + panel.width, anchor.x + anchor.width);
+        assert!(panel.y > anchor.y + anchor.height);
+        let items = [
+            (UiAction::SwapSplitPaneNext(id), "Inverser avec le panneau suivant"),
+            (UiAction::OpenSplitPopoverFromPane, "Changer de disposition…"),
+            (UiAction::DetachSplitPane(id), "Ouvrir dans un onglet séparé"),
+            (UiAction::CloseSplitPane(id), "Fermer ce panneau"),
+        ];
+        let overlay = f.overlay_list.as_ref().unwrap();
+        let mut previous = panel.y;
+        for (action, label) in items {
+            let rect = assert_overlay_click(&f, &action);
+            assert!(rect.y > previous);
+            previous = rect.y;
+            let label = overlay.texts.iter().find(|text| text.text == label).unwrap();
+            if action == UiAction::CloseSplitPane(id) {
+                assert_eq!(label.color, ThemePalette::for_theme(ResolvedTheme::Light).danger);
+            }
+        }
+        assert!(overlay.texts.iter().any(|t| t.text == swap));
+        assert!(overlay.texts.iter().any(|t| t.text == close));
+        assert_eq!(f.overlay_hit_boxes.iter().filter(|h| h.action != UiAction::NoOp).count(), 4);
+    }
+}
+
+#[test]
+fn split_picker_lists_only_open_tabs_outside_the_active_group() {
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://carnet.example.org", 1);
+    let primary = b.active_tab.unwrap();
+    let docs = b.open_url_in_new_tab("https://docs.example.org/guide", 2);
+    let plans = b.open_url_in_new_tab("https://plans.example.org", 3);
+    b.open_url_in_new_tab(InternalPage::SplitPicker.url(), 4);
+    b.activate_tab(primary, 5);
+    b.set_active_split_layout(SplitLayout::TwoColumns, 5);
+    let picker = b.active_tab.unwrap();
+    assert_eq!(b.tab(picker).unwrap().url, InternalPage::SplitPicker.url());
+    let action = UiAction::SplitPickerChooseTab { picker, chosen: docs };
+    let ui = UiState { hovered_action: Some(action.clone()), ..UiState::default() };
+    let f = build_frame(&test_input(&b, &ui));
+    let choices: Vec<_> = f.hit_boxes.iter().filter_map(|hit| {
+        if let UiAction::SplitPickerChooseTab { picker: owner, chosen } = hit.action {
+            assert_eq!(picker, owner);
+            assert_main_click(&f, hit.rect, hit.action.clone());
+            Some(chosen)
+        } else {
+            None
+        }
+    }).collect();
+    assert_eq!(choices, [docs, plans]);
+    let focus = UiAction::SplitPickerFocusInput(picker);
+    assert_main_click(&f, find(&f, &focus), focus);
+    assert_eq!(f.pane_webview_rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [primary]);
+    for label in [
+        "Que voulez-vous ouvrir ici ?", "Rechercher un onglet ou saisir une adresse",
+        "Choisir un onglet ou saisir une adresse", "Onglets ouverts", "docs.example.org",
+        "plans.example.org",
+    ] {
+        assert!(f.main_list.texts.iter().any(|text| text.text == label), "{label}");
+    }
+}
+
+#[test]
+fn split_pane_menu_clamps_its_panel_in_a_fractional_viewport() {
+    let mut b = browser(LayoutMode::Compact);
+    open_split_tabs(&mut b, SplitLayout::TwoColumns);
+    let id = b.active_tab.unwrap();
+    let ui = UiState {
+        split_pane_menu: Some((id, r(1.0, 0.0, 1.0, 1.0))),
+        ..UiState::default()
+    };
+    let input = RenderInput { width: 101.0 / 11.0, height: 32.0 / 31.0, ..test_input(&b, &ui) };
+    let panel = build_frame(&input).overlay_panel_rect.unwrap();
+    assert!(panel.x >= 0.0 && panel.x + panel.width <= input.width);
+    assert!(panel.y >= 0.0 && panel.y + panel.height <= input.height);
+}
+
+#[test]
+fn compact_split_drop_preview_overlays_the_page_below_the_tabs() {
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://carnet.example.org", 1);
+    let dragged = b.open_url_in_new_tab("https://docs.example.org", 2);
+    b.tabs.iter_mut().find(|tab| tab.id == dragged).unwrap().title = "Guide de démarrage".into();
+    b.activate_tab(TabId(1), 3);
+    let mut ui = UiState {
+        compact_tabs_revealed: true,
+        compact_tabs_anim: 1.0,
+        dragging_tab: Some(dragged),
+        split_drop_cursor: Some((1020.0, TAB_BAR_H + 1.0)),
+        ..UiState::default()
+    };
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        ui.split_drop_edge = None;
+        let base = build_frame(&RenderInput {
+            platform, floating_separate_layer: true, ..test_input(&b, &ui)
+        });
+        assert!(base.compact_pill_rect.width > 0.0);
+        assert!(base.floating_hit_boxes.iter().any(|hit| hit.action == UiAction::OpenOmnibox));
+        let content = base.content_rect;
+        let half_w = content.width / 2.0;
+        let half_h = content.height / 2.0;
+        let cases = [
+            (SplitEdge::Left, r(half_w, 0.0, half_w, content.height),
+                r(0.0, TAB_BAR_H, half_w, content.height - TAB_BAR_H), "Ouvrir à gauche"),
+            (SplitEdge::Right, r(0.0, 0.0, half_w, content.height),
+                r(half_w, TAB_BAR_H, half_w, content.height - TAB_BAR_H), "Ouvrir à droite"),
+            (SplitEdge::Bottom, r(0.0, 0.0, content.width, half_h),
+                r(0.0, half_h, content.width, half_h), "Ouvrir en dessous"),
+        ];
+        for (edge, remaining, target, label) in cases {
+            ui.split_drop_edge = Some(edge);
+            for overlay_opaque in [false, true] {
+                let input = RenderInput {
+                    platform, overlay_opaque, floating_separate_layer: true, ..test_input(&b, &ui)
+                };
+                let f = build_frame(&input);
+                let expected_content = if overlay_opaque { remaining } else { content };
+                assert_eq!(f.content_rect, expected_content);
+                assert_eq!(f.tab_drop_content, content);
+                assert_eq!(crate::layout::content_bounds(&input), expected_content);
+                assert_eq!(f.compact_pill_rect, Rect::default());
+                assert!(f.compact_tabs_visible && f.tab_bar_rect.height > 0.0);
+                assert!(!f.floating_hit_boxes.iter().any(|hit| matches!(
+                    hit.action, UiAction::OpenOmnibox | UiAction::ExpandCompactPill |
+                    UiAction::Reload | UiAction::GoBack | UiAction::ToggleMenu
+                )));
+                let (list, origin) = if overlay_opaque {
+                    assert!(f.overlay_list.is_none());
+                    (&f.main_list, Rect::default())
+                } else {
+                    assert!(f.overlay_pointer_passthrough && f.overlay_hit_boxes.is_empty());
+                    assert!(f.main_list.quads.iter().all(|q| !q.dashed_border));
+                    let origin = f.overlay_rect.unwrap();
+                    assert!(origin.y >= TAB_BAR_H);
+                    (f.overlay_list.as_ref().unwrap(), origin)
+                };
+                let dashed = list.quads.iter().find(|q| q.dashed_border).unwrap();
+                assert_eq!(r(dashed.x + origin.x, dashed.y + origin.y, dashed.width, dashed.height),
+                    r(target.x + SPLIT_PANE_PAD, target.y + SPLIT_PANE_PAD,
+                        target.width - 2.0 * SPLIT_PANE_PAD, target.height - 2.0 * SPLIT_PANE_PAD));
+                assert_eq!(dashed.border_width, 2.0);
+                assert_eq!(dashed.corner_radius, 12.0);
+                assert!((0.0..1.0).contains(&dashed.fill.a));
+                for expected in [label, "Relâchez pour diviser l'écran · Échap pour annuler", "Guide de démarrage"] {
+                    assert!(list.texts.iter().any(|t| t.text == expected), "{expected}");
+                }
+            }
+        }
+    }
+
+    b.split_tabs_together(&[TabId(1), dragged], Some(SplitLayout::TwoColumns), 4).unwrap();
+    ui.split_drop_edge = None;
+    let base = build_frame(&test_input(&b, &ui));
+    ui.split_drop_edge = Some(SplitEdge::Right);
+    let f = build_frame(&RenderInput { inline_overlay: true, ..test_input(&b, &ui) });
+    assert_eq!(f.content_rect, base.content_rect);
+    assert_eq!(f.pane_webview_rects, base.pane_webview_rects);
+    assert!(f.overlay_list.as_ref().unwrap().quads.iter().any(|q| q.dashed_border));
+    assert!(f.overlay_pointer_passthrough);
+}
+
+#[test]
+fn split_divider_drag_places_the_ratio_overlay_without_consuming_pointer_events() {
+    let mut b = browser(LayoutMode::Compact);
+    open_split_tabs(&mut b, SplitLayout::TwoColumns);
+    b.split_groups[0].primary_ratio = 0.62;
+    let ui = UiState::default();
+    let f = build_frame(&test_input(&b, &ui));
+    let anchor = center(&f.splitter_rects[0].2);
+    let ui = UiState {
+        split_dragging_divider: Some(SplitDividerDragVisual {
+            divider_index: 0,
+            kind: SplitDividerKind::Vertical,
+            ratio_pair: (62, 38),
+            snapped: false,
+            anchor,
+        }),
+        ..ui
+    };
+    let accent = ThemePalette::for_theme(ResolvedTheme::Light).accent;
+    for inline_overlay in [false, true] {
+        let f = build_frame(&RenderInput { inline_overlay, ..test_input(&b, &ui) });
+        assert!(f.overlay_pointer_passthrough);
+        assert!(f.overlay_hit_boxes.is_empty());
+        let (panel, radius) = f.overlay_panels[0];
+        let (x, y) = center(&panel);
+        let (quads, texts, origin) = if inline_overlay {
+            (&f.main_list.overlay_quads, &f.main_list.overlay_texts, Rect::default())
+        } else {
+            let overlay = f.overlay_list.as_ref().unwrap();
+            (&overlay.quads, &overlay.texts, f.overlay_rect.unwrap())
+        };
+        assert_eq!((x + origin.x, y + origin.y), anchor);
+        assert_eq!(radius, 10.0);
+        assert_eq!(texts.iter().map(|text| text.text.as_str()).collect::<Vec<_>>(), ["62 %", "38 %"]);
+        assert!(quads.iter().any(|q| q.fill == accent && q.width == 1.0 && q.x + 0.5 == x));
+        assert!(f.main_list.quads.iter().any(|q| q.fill == accent && q.width == 3.5 && q.height == 36.0));
+        assert_eq!(f.hit_test_main(anchor.0, anchor.1), Some(UiAction::StartSplitDividerDrag(0)));
+    }
+}
+
+#[test]
+fn split_omnibox_reuses_the_active_pane_address_rect() {
+    for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(mode);
+        let (_, tabs) = open_split_tabs(&mut b, SplitLayout::OnePlusTwo);
+        let active = tabs[2];
+        b.activate_split_pane(active, 3);
+        let mut ui = UiState::default();
+        ui.open_omnibox("recherche");
+        ui.omnibox_suggestions.push(sugg("recherche", "recherche"));
+        let f = build_frame(&RenderInput { inline_overlay: true, ..test_input(&b, &ui) });
+        let (_, address) = f.pane_url_rects.iter().find(|(id, _)| *id == active).copied().unwrap();
+        assert_eq!(f.overlay_panels[0], (address, 15.0));
+        let suggestion = find(&f, &UiAction::SelectSuggestion(0));
+        assert_main_click(&f, suggestion, UiAction::SelectSuggestion(0));
+        assert_eq!(f.hit_test_main(1.0, 1.0), Some(UiAction::CloseOmnibox));
+        assert_eq!(crate::layout::omnibox_input_font_size(&b, &ui), crate::omnibox::COMPACT_INPUT_FONT);
+    }
+}
+
+#[test]
+fn split_panes_use_per_tab_reader_data_and_clip_native_content() {
+    let mut b = browser(LayoutMode::Compact);
+    let (_, tabs) = open_split_tabs(&mut b, SplitLayout::GridFour);
+    let (a, c) = (tabs[0], tabs[1]);
+    for (id, engine) in [(a, EngineKind::Reader), (c, EngineKind::Reader), (tabs[2], EngineKind::Native)] {
+        let tab = b.tabs.iter_mut().find(|t| t.id == id).unwrap();
+        tab.engine = engine;
+        if engine == EngineKind::Native {
+            tab.url = InternalPage::NewTab.url().to_string();
+        }
+    }
+    let doc_a = ReaderDocument {
+        title: "Premier document".into(),
+        url: "https://carnet.example.org".into(),
+        byline: None,
+        blocks: vec![ReaderBlock::Paragraph("Fin du premier document".into())],
+        word_count: 7,
+        estimated_bytes: 256,
+    };
+    let doc_c = ReaderDocument {
+        title: "Second document".into(),
+        blocks: vec![ReaderBlock::Paragraph("Fin du second document".into())],
+        ..doc_a.clone()
+    };
+    let ui = UiState::default();
+    let f = build_frame(&RenderInput {
+        pane_reader_docs: &[(a, &doc_a), (c, &doc_c)],
+        pane_reader_scrolls: &[(c, 48.0)],
+        ..test_input(&b, &ui)
+    });
+    let text = |value| f.main_list.texts.iter().find(|t| t.text == value).unwrap();
+    let first = text("Fin du premier document");
+    let second = text("Fin du second document");
+    assert_eq!(first.y - second.y, 48.0);
+    for (index, span) in [first, second].into_iter().enumerate() {
+        let pane = f.pane_rects[index].1;
+        assert!(contains(&pane, span.x, span.y));
+        assert!(span.y >= pane.y + SPLIT_PANE_HEADER_H);
+        assert!(span.x + span.max_width <= pane.x + pane.width);
+    }
+    let new_tab_pane = f.pane_rects[2].1;
+    assert!(f.main_list.images.iter().any(|image| image.id == ImageId::Mascot
+        && contains(&new_tab_pane, image.x, image.y) && image.y >= new_tab_pane.y + SPLIT_PANE_HEADER_H));
+    assert_eq!(f.pane_webview_rects.len(), 1);
+    assert_eq!(f.pane_webview_rects[0].0, tabs[3]);
+}
+
+#[test]
+fn split_tab_context_actions_draw_their_section_and_edge_icons() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let target = b.open_url_in_new_tab("https://docs.example.org", 1);
+    let mut items = vec![ctx_item("Nouvel onglet à droite", UiAction::NewTab, false, false)];
+    let directions = [(SplitEdge::Right, "À droite"), (SplitEdge::Left, "À gauche"), (SplitEdge::Bottom, "En dessous")];
+    items.extend(directions.into_iter().enumerate().map(|(index, (edge, label))| {
+        ctx_item(label, UiAction::SplitTabWithActive { tab: target, edge }, false, index == 0)
+    }));
+    let ui = UiState {
+        context_menu: Some(crate::ContextMenuState { x: 400.0, y: 30.0, items }),
+        ..UiState::default()
+    };
+    let f = build_frame(&test_input(&b, &ui));
+    let overlay = f.overlay_list.as_ref().unwrap();
+    let accent = ThemePalette::for_theme(ResolvedTheme::Light).accent;
+    assert!(overlay.texts.iter().any(|t| t.text == "Ouvrir en vue partagée"));
+    assert_eq!(overlay.quads.iter().filter(|q| q.fill == accent && q.corner_radius == 1.8).count(), 3);
+    for (edge, label) in directions {
+        assert_overlay_click(&f, &UiAction::SplitTabWithActive { tab: target, edge });
+        assert!(overlay.texts.iter().any(|t| t.text == label));
     }
 }

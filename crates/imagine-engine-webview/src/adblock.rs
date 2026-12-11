@@ -86,6 +86,7 @@ if (typeof origOpen === 'function') {
 }
 if (window.top !== window) return;
 const P = o => { try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {} };
+window.addEventListener('pointerdown', () => P({type:'pane_focus'}), {capture:true, passive:true});
 var lfs=null,fs=function(v){var a=typeof v==='boolean'?v:!!(document.fullscreenElement||document.webkitFullscreenElement);if(a!==lfs){lfs=a;P({type:'fullscreen',active:a})}};
 ['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true));
 document.addEventListener('webkitbeginfullscreen',()=>fs(true),true);
@@ -685,6 +686,8 @@ if(k==='F5'||k==='F6'||k==='F12')h=true;
 else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
 else if(a&&!x&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
+else if(a&&!s&&(m!==c)&&m===navigator.platform.startsWith('Mac')&&!e.getModifierState('AltGraph')&&e.code==='KeyD'){h=true;k='d';if(e.repeat){e.preventDefault();return}}
+else if(c&&!m&&a&&!s&&(k==='ArrowLeft'||k==='ArrowRight')){h=true;q=false}
 else if(m&&a&&!s&&['KeyI','KeyJ','KeyC'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
 else if(((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true;
 else if(m&&a&&!s&&['KeyB','KeyU'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
@@ -895,6 +898,15 @@ mod tests {
         assert!(js.contains("url === undefined || url === null || String(url).trim() === ''"));
         assert!(js.contains("? 'about:blank' : url"));
         assert!(js.contains("origOpen.call(this, safeUrl, target, features)"));
+    }
+
+    #[test]
+    fn pane_focus_listener_is_passive_and_scoped_to_the_main_frame() {
+        let (before, main_frame) = BASE_SCRIPT.split_once("if (window.top !== window) return;").unwrap();
+        assert!(!before.contains("pane_focus"));
+        assert!(main_frame.contains(
+            "window.addEventListener('pointerdown', () => P({type:'pane_focus'}), {capture:true, passive:true})"
+        ));
     }
 
     #[test]

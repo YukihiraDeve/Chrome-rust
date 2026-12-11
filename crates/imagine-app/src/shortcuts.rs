@@ -43,6 +43,8 @@ pub enum ShortcutCmd {
     Forward,
     ToggleLayout,
     ToggleCompactTabsPinned,
+    ToggleSplitPopover,
+    CycleSplitPane(isize),
     ToggleReader,
     TogglePip,
     OpenMemory,
@@ -195,6 +197,14 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
             return Some(ShortcutCmd::FindInPage);
         }
     }
+    if mods == primary | ModifiersState::ALT {
+        match key {
+            Key::Character(c) if c.eq_ignore_ascii_case("d") => return Some(ShortcutCmd::ToggleSplitPopover),
+            Key::Named(NamedKey::ArrowRight) => return Some(ShortcutCmd::CycleSplitPane(1)),
+            Key::Named(NamedKey::ArrowLeft) => return Some(ShortcutCmd::CycleSplitPane(-1)),
+            _ => {}
+        }
+    }
     if super_primary && mods.contains(primary) && mods.alt_key() {
         match key {
             Key::Character(c) if !shift => match c.to_ascii_lowercase().as_str() {
@@ -232,7 +242,7 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         }
     }
     if mods.alt_key() {
-        // Préserve AltGr (Ctrl+Alt) sous Windows.
+        // Préserve les autres combinaisons Ctrl+Alt sous Windows.
         return None;
     }
     if shift && matches!(key, Key::Named(NamedKey::Backspace | NamedKey::Delete)) {
@@ -533,10 +543,28 @@ mod tests {
         assert_eq!(map_shortcut_for(&tab, CTRL | ModifiersState::SHIFT, CTRL), Some(ShortcutCmd::PrevTab));
         assert_eq!(map_shortcut_for(&ch("f"), CTRL, CMD), Some(ShortcutCmd::FindInPage));
         let ca = CMD | ModifiersState::ALT;
-        assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowRight), ca, CMD), Some(ShortcutCmd::NextTab));
-        assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowLeft), ca, CMD), Some(ShortcutCmd::PrevTab));
+        assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowRight), ca, CMD), Some(ShortcutCmd::CycleSplitPane(1)));
+        assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowLeft), ca, CMD), Some(ShortcutCmd::CycleSplitPane(-1)));
         assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowLeft), CMD, CMD), Some(ShortcutCmd::Back));
         assert_eq!(map_shortcut_for(&Key::Named(NamedKey::ArrowRight), CMD, CMD), Some(ShortcutCmd::Forward));
+    }
+
+    #[test]
+    fn split_shortcuts_match_native_and_webview_on_both_platforms() {
+        for primary in [CMD, CTRL] {
+            let meta = primary == CMD;
+            let mods = primary | ModifiersState::ALT;
+            for (native, web, cmd) in [
+                (ch("d"), "d", ShortcutCmd::ToggleSplitPopover),
+                (Key::Named(NamedKey::ArrowRight), "ArrowRight", ShortcutCmd::CycleSplitPane(1)),
+                (Key::Named(NamedKey::ArrowLeft), "ArrowLeft", ShortcutCmd::CycleSplitPane(-1)),
+            ] {
+                assert_eq!(map_shortcut_for(&native, mods, primary), Some(cmd.clone()));
+                assert_eq!(map_webview_shortcut_for(web, meta, !meta, false, true, primary), Some(cmd));
+            }
+            assert_eq!(map_shortcut_for(&ch("d"), primary, primary), Some(ShortcutCmd::ToggleBookmark));
+            assert_eq!(map_shortcut_for(&ch("d"), mods | ModifiersState::SHIFT, primary), None);
+        }
     }
 
     #[test]

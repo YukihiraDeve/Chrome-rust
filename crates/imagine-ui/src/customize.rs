@@ -1,24 +1,46 @@
 //! Panneau de personnalisation docké à droite de la zone de contenu.
 
-use imagine_core::{AccentColor, BookmarksBarMode, LayoutMode, ThemeMode};
+use imagine_core::{
+    AccentColor, BookmarksBarMode, LayoutMode, ThemeMode, MAX_CHROME_OPACITY, MIN_CHROME_OPACITY,
+};
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, TextAlign};
+use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
 
 use crate::draw::{r, truncate, Painter};
-use crate::layout::RenderInput;
+use crate::layout::{FrameOutput, RenderInput};
 use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::state::UiAction;
 use crate::theme::ThemePalette;
 
 pub const CUSTOMIZE_PANEL_W: f32 = 320.0;
 const HEADER_H: f32 = 52.0;
-const BODY_H: f32 = 912.0;
+const BODY_H: f32 = 968.0;
+
+/// Calcule `chrome_opacity` (`100` à gauche = 0 % transparence → `20` à droite = 80 % transparence)
+/// à partir de la coordonnée horizontale `x` sur la piste `track`.
+pub fn opacity_from_slider_x(track: Rect, x: f32) -> u8 {
+    let t = ((x - track.x) / track.width.max(1.0)).clamp(0.0, 1.0);
+    let span = f32::from(MAX_CHROME_OPACITY - MIN_CHROME_OPACITY);
+    let raw = f32::from(MAX_CHROME_OPACITY) - t * span;
+    (raw.round() as u8).clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY)
+}
+
+/// Position normalisée (`0.0` = Opaque / 100 → `1.0` = Très transparent / 20) du curseur.
+pub fn slider_fraction_from_opacity(opacity: u8) -> f32 {
+    let clamped = opacity.clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY);
+    f32::from(MAX_CHROME_OPACITY - clamped) / f32::from(MAX_CHROME_OPACITY - MIN_CHROME_OPACITY)
+}
 
 pub fn customize_scroll_limit(panel: Rect) -> f32 {
     (BODY_H - (panel.height - HEADER_H).max(0.0)).max(0.0)
 }
 
-pub(crate) fn draw_customize(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
+pub(crate) fn draw_customize(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    panel: Rect,
+    out: &mut FrameOutput,
+) {
     let pal = p.pal;
     p.quad(panel, pal.content_bg, 0.0);
     p.quad(r(panel.x, panel.y, 1.0, panel.height), pal.border, 0.0);
@@ -68,8 +90,14 @@ pub(crate) fn draw_customize(p: &mut Painter, input: &RenderInput<'_>, panel: Re
     );
 
     let mut content = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
-    draw_body(&mut content, input, body);
+    let slider_track = draw_body(&mut content, input, body);
     append_visible(p, content, view);
+    if let Some(track) = slider_track {
+        let band = r(track.x, track.y - 11.0, track.width, track.height + 22.0);
+        if intersection(band, view).height > 0.0 {
+            out.opacity_slider_rects.push(track);
+        }
+    }
 
     if limit > 0.0 && view.height > 8.0 && panel.width >= 64.0 {
         let length = (view.height * view.height / BODY_H)
@@ -84,7 +112,7 @@ pub(crate) fn draw_customize(p: &mut Painter, input: &RenderInput<'_>, panel: Re
     }
 }
 
-fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
+fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rect> {
     let settings = &input.browser.settings;
     let compact = settings.layout == LayoutMode::Compact;
     let classic = settings.layout == LayoutMode::Horizontal;
@@ -199,22 +227,11 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
             height: 62.0,
         }],
     );
-    let newtab_y = if settings.chrome_translucent {
-        segments(
-            p,
-            at(666.0, 32.0),
-            true,
-            [("Légère", 92), ("Moyenne", 84), ("Marquée", 74)].map(|(label, value)| {
-                (
-                    label,
-                    UiAction::SetChromeOpacity(value),
-                    settings.chrome_opacity == value,
-                )
-            }),
-        );
-        710.0
+    let (slider_track, newtab_y) = if settings.chrome_translucent {
+        let track = draw_opacity_slider(p, at(668.0, 82.0), settings.chrome_opacity, true);
+        (Some(track), 764.0)
     } else {
-        672.0
+        (None, 674.0)
     };
     heading(p, at(newtab_y, 24.0), "Page Nouvel onglet");
     let shortcut_h = if vertical { 62.0 } else { 48.0 };
@@ -261,6 +278,115 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
         FontWeight::SemiBold,
     );
     p.hit(reset, action);
+    slider_track
+}
+
+pub(crate) fn draw_opacity_slider(
+    p: &mut Painter,
+    card: Rect,
+    opacity: u8,
+    enabled: bool,
+) -> Rect {
+    let pal = p.pal;
+    p.bordered(card, pal.surface_alt, 10.0, pal.border);
+
+    let pad_x = 12.0_f32.min(card.width * 0.1);
+    let inner_x = card.x + pad_x;
+    let inner_w = (card.width - 2.0 * pad_x).max(0.0);
+    let clamped = opacity.clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY);
+    let transparency_pct = MAX_CHROME_OPACITY.saturating_sub(clamped);
+    let value_text = format!("{transparency_pct} %");
+
+    let value_w = 42.0_f32.min(inner_w * 0.35);
+    let title_w = (inner_w - value_w - 6.0).max(0.0);
+    if title_w >= 16.0 {
+        p.text_ex(
+            r(inner_x, card.y + 8.0, title_w, 18.0),
+            &truncate("Intensité de transparence", (title_w / 6.3).max(1.0) as usize),
+            12.0,
+            if enabled { pal.text_primary } else { pal.text_muted },
+            FontWeight::SemiBold,
+            TextAlign::Left,
+        );
+    }
+    if value_w >= 16.0 {
+        p.text_ex(
+            r(inner_x + inner_w - value_w, card.y + 8.0, value_w, 18.0),
+            &value_text,
+            12.0,
+            if enabled { pal.accent } else { pal.text_muted },
+            FontWeight::SemiBold,
+            TextAlign::Right,
+        );
+    }
+
+    let thumb_r = 8.0;
+    let track_inset = if inner_w > 32.0 { thumb_r } else { 0.0 };
+    let track = r(
+        inner_x + track_inset,
+        card.y + 37.0,
+        (inner_w - 2.0 * track_inset).max(1.0),
+        6.0,
+    );
+    p.quad(track, pal.border_strong, 3.0);
+
+    let frac = slider_fraction_from_opacity(clamped);
+    let thumb_cx = track.x + frac * track.width;
+    let thumb_cy = track.y + track.height * 0.5;
+    let active_w = (thumb_cx - track.x).clamp(0.0, track.width);
+    if active_w > 0.5 {
+        p.quad(
+            r(track.x, track.y, active_w, track.height),
+            if enabled { pal.accent } else { pal.text_muted },
+            3.0,
+        );
+    }
+
+    let action = UiAction::DragChromeOpacitySlider;
+    if enabled && p.is_hovered(&action) {
+        p.quad(
+            r(thumb_cx - 12.0, thumb_cy - 12.0, 24.0, 24.0),
+            pal.accent.with_alpha(0.18),
+            12.0,
+        );
+    }
+    p.push_quad(
+        Quad::rounded(
+            thumb_cx - thumb_r,
+            thumb_cy - thumb_r,
+            thumb_r * 2.0,
+            thumb_r * 2.0,
+            Color::from_hex(0xFFFFFF),
+            thumb_r,
+        )
+        .with_border(if enabled { pal.accent } else { pal.border_strong }, 2.0)
+        .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.65), 6.0, 1.5),
+    );
+
+    let half_w = (inner_w * 0.5 - 4.0).max(0.0);
+    if half_w >= 28.0 {
+        p.text_ex(
+            r(inner_x, card.y + 56.0, half_w, 16.0),
+            "Opaque",
+            11.0,
+            pal.text_muted,
+            FontWeight::Regular,
+            TextAlign::Left,
+        );
+        p.text_ex(
+            r(inner_x + inner_w - half_w, card.y + 56.0, half_w, 16.0),
+            "Transparent",
+            11.0,
+            pal.text_muted,
+            FontWeight::Regular,
+            TextAlign::Right,
+        );
+    }
+
+    if enabled {
+        p.hit(r(inner_x, thumb_cy - 14.0, inner_w, 28.0), action);
+    }
+    track
 }
 
 fn heading(p: &mut Painter, rc: Rect, label: &str) {

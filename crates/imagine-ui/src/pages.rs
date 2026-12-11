@@ -3,7 +3,7 @@
 use imagine_core::{
     DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, ResolvedTheme, TabMeta,
 };
-use imagine_engine::{ReaderBlock, Rect};
+use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{Color, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
 use imagine_platform::format_bytes;
 
@@ -16,16 +16,73 @@ pub(crate) fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta,
     match tab.engine {
         EngineKind::Native => match InternalPage::from_url(&tab.url) {
             Some(InternalPage::Memory) => draw_memory(p, input, rc),
-            Some(InternalPage::Settings) => draw_settings(p, input, rc),
+            Some(InternalPage::Settings) => draw_settings(p, input, rc, out),
             Some(InternalPage::History) => draw_history(p, input, rc),
             Some(InternalPage::Bookmarks) => bookmarks_page::draw(p, input, rc, out),
             Some(InternalPage::Passwords) => draw_passwords(p, input, rc),
             Some(InternalPage::Downloads) => draw_downloads(p, input, rc),
             Some(InternalPage::Import) => draw_import(p, input, rc),
-            _ => draw_newtab(p, input, rc),
+            Some(InternalPage::SplitPicker) => draw_split_picker(p, input, tab, rc),
+            _ => draw_newtab(p, input, rc, Some(tab.id) == input.browser.active_tab),
         },
-        EngineKind::Reader => draw_reader(p, input, rc),
+        EngineKind::Reader => {
+            let active = Some(tab.id) == input.browser.active_tab;
+            let doc = input.pane_reader_docs.iter().find(|&&(id, _)| id == tab.id).map(|&(_, doc)| doc);
+            let scroll = input.pane_reader_scrolls.iter().find(|&&(id, _)| id == tab.id).map(|&(_, scroll)| scroll);
+            let doc = doc.or(if active { input.reader_doc } else { None });
+            let scroll = scroll.unwrap_or(if active { input.ui.reader_scroll_y } else { 0.0 });
+            draw_reader(p, doc, scroll, rc);
+        }
         EngineKind::WebView => {}
+    }
+}
+
+fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect) {
+    let pal = p.pal;
+    let col = column(rc, 380.0);
+    let top = rc.y + (rc.height * 0.05).clamp(8.0, 24.0);
+    p.centered(r(col.x, top, col.width, 28.0), "Que voulez-vous ouvrir ici ?", 16.0, pal.text_primary, FontWeight::SemiBold);
+
+    let field = r(col.x, top + 36.0, col.width, 36.0);
+    p.push_quad(
+        Quad::rounded(field.x, field.y, field.width, field.height, pal.surface_alt, 18.0)
+            .with_border(pal.accent, 1.5),
+    );
+    if field.width >= 42.0 {
+        p.magnifier(field.x + 14.0, field.y + 10.0, pal.text_muted);
+        let label = "Rechercher un onglet ou saisir une adresse";
+        let text = r(field.x + 38.0, field.y, field.width - 48.0, field.height);
+        p.label(text, &fit_label(label, text.width, 12.0), 12.0, pal.text_primary);
+    }
+    p.hit(field, UiAction::SplitPickerFocusInput(tab.id));
+
+    let list_y = field.y + field.height + 16.0;
+    p.text_ex(r(col.x, list_y, col.width, 20.0), "Onglets ouverts", 11.5, pal.text_secondary, FontWeight::SemiBold, TextAlign::Left);
+    let group = input.browser.active_split_group();
+    let candidates = input.browser.tabs.iter().filter(|other| {
+        other.id != tab.id && !group.is_some_and(|group| group.panes.contains(&other.id))
+            && InternalPage::from_url(&other.url) != Some(InternalPage::SplitPicker)
+    });
+    for (index, other) in candidates.enumerate() {
+        let row = r(col.x, list_y + 22.0 + index as f32 * 36.0, col.width, 34.0);
+        if row.y + row.height > rc.y + rc.height {
+            break;
+        }
+        let action = UiAction::SplitPickerChooseTab { picker: tab.id, chosen: other.id };
+        if p.is_hovered(&action) {
+            p.quad(row, pal.surface_hover, 7.0);
+        }
+        if row.width >= 32.0 {
+            crate::layout::tab_icon(p, other, r(row.x + 8.0, row.y + 8.0, 18.0, 18.0));
+        }
+        let url = imagine_core::split_display_url(&other.url);
+        let domain_w = if url.is_internal { 0.0 } else { (row.width * 0.36).min(144.0) };
+        let title = crate::layout::tab_title(other);
+        let title_rect = r(row.x + 33.0, row.y, row.width - 44.0 - domain_w, row.height);
+        p.label(title_rect, &fit_label(&title, title_rect.width, 12.0), 12.0, pal.text_primary);
+        let domain_rect = r(row.x + row.width - domain_w - 8.0, row.y, domain_w, row.height);
+        p.text_ex(domain_rect, &fit_label(&url.domain, domain_w, 11.0), 11.0, pal.text_secondary, FontWeight::Regular, TextAlign::Right);
+        p.hit(row, action);
     }
 }
 
@@ -80,7 +137,7 @@ pub(crate) fn newtab_search_text_rect(p: &mut Painter, bar: Rect, engine: &str) 
     r(bar.x + 38.0, bar.y, (bar.width - 38.0 - badge_space).max(0.0), bar.height)
 }
 
-fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool) {
     let pal = p.pal;
     let settings = &input.browser.settings;
     if settings.newtab_tinted_bg {
@@ -98,7 +155,7 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         });
     }
 
-    if !(input.ui.omnibox_open && input.ui.omnibox_from_newtab) {
+    if !(active && input.ui.omnibox_open && input.ui.omnibox_from_newtab) {
         p.push_quad(
             Quad::rounded(bar.x, bar.y, bar.width, bar.height, pal.surface_alt, bar.height / 2.0)
                 .with_border(pal.border, 1.0)
@@ -160,7 +217,7 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         }
     }
 
-    if input.ui.add_shortcut_open {
+    if active && input.ui.add_shortcut_open {
         // Modale dans la couche overlay : aucun texte de la page ne traverse.
         let mut modal = Painter::new(imagine_gpu::Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
         let scrim = imagine_gpu::Color::from_hex_alpha(0x000000, if input.theme == ResolvedTheme::Dark { 0.30 } else { 0.08 });
@@ -365,8 +422,8 @@ pub(crate) const PAGE_NAV_BREAKPOINT: f32 = 620.0;
 
 pub use settings_page::settings_scroll_limit;
 
-fn draw_settings(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
-    settings_page::draw(p, input, rc);
+fn draw_settings(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
+    settings_page::draw(p, input, rc, out);
 }
 
 pub(crate) fn split_page(rc: Rect, top_nav_height: f32) -> (Rect, Rect) {
@@ -428,21 +485,45 @@ fn draw_field(
 
 /// Découpe la scène et ses zones de clic au rectangle de défilement.
 pub(crate) fn append_page_view(p: &mut Painter, content: Painter, view: Rect) {
-    for mut quad in content.list.quads {
-        let visible = page_intersection(r(quad.x, quad.y, quad.width, quad.height), view);
-        if visible.width > 0.0 && visible.height > 0.0 {
-            quad.x = visible.x;
-            quad.y = visible.y;
-            quad.width = visible.width;
-            quad.height = visible.height;
-            p.push_quad(quad);
+    let list = content.list;
+    let layers = [
+        (list.quads, list.images, list.texts, &mut p.list.quads, &mut p.list.images, &mut p.list.texts),
+        (list.overlay_quads, list.overlay_images, list.overlay_texts, &mut p.list.overlay_quads, &mut p.list.overlay_images, &mut p.list.overlay_texts),
+    ];
+    for (quads, images, texts, out_quads, out_images, out_texts) in layers {
+        for mut quad in quads {
+            let bounds = r(quad.x, quad.y, quad.width, quad.height);
+            let visible = page_intersection(bounds, view);
+            if visible.width > 0.0 && visible.height > 0.0 {
+                quad.x = visible.x;
+                quad.y = visible.y;
+                quad.width = visible.width;
+                quad.height = visible.height;
+                if quad.shadow_color.a > 0.0 {
+                    let room = (visible.x - view.x)
+                        .min(view.x + view.width - visible.x - visible.width)
+                        .min(visible.y + quad.shadow_offset_y - view.y)
+                        .min(view.y + view.height - visible.y - visible.height - quad.shadow_offset_y);
+                    if room < 1.0 {
+                        quad.shadow_color = Color::TRANSPARENT;
+                    } else {
+                        quad.shadow_blur = quad.shadow_blur.min(2.0 * room);
+                    }
+                }
+                out_quads.push(quad);
+            }
         }
-    }
-    for mut text in content.list.texts {
-        if text.x >= view.x && text.y >= view.y && text.y + text.max_height <= view.y + view.height {
-            text.max_width = text.max_width.min(view.x + view.width - text.x);
-            if text.max_width > 0.0 {
-                p.list.push_text(text);
+        // Les images n'ont pas de coordonnées de texture ajustables.
+        out_images.extend(images.into_iter().filter(|image| {
+            image.x >= view.x && image.x + image.w <= view.x + view.width
+                && image.y >= view.y && image.y + image.h <= view.y + view.height
+        }));
+        for mut text in texts {
+            if text.x >= view.x && text.y >= view.y && text.y + text.max_height <= view.y + view.height {
+                text.max_width = text.max_width.min(view.x + view.width - text.x);
+                if text.max_width > 0.0 {
+                    out_texts.push(text);
+                }
             }
         }
     }
@@ -865,16 +946,16 @@ fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
 
 const READER_BANNER_H: f32 = 44.0;
 
-fn draw_reader(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: Rect) {
     let pal = p.pal;
-    let Some(doc) = input.reader_doc else {
+    let Some(doc) = doc else {
         p.centered(rc, "Chargement en Mode Lecture...", 15.0, pal.text_secondary, FontWeight::Medium);
         return;
     };
     let col_w = 720.0_f32.min(rc.width - 48.0).max(120.0).min(rc.width);
     let col_x = rc.x + (rc.width - col_w) / 2.0;
     let top = rc.y + READER_BANNER_H;
-    let mut y = top + 24.0 - input.ui.reader_scroll_y;
+    let mut y = top + 24.0 - scroll;
 
     if !doc.title.is_empty() {
         let hh = text_height(&doc.title, 30.0, 38.0, col_w);

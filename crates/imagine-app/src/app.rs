@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use imagine_core::{
-    classify_input, AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind,
-    ImportReport, InputIntent, InternalPage, LayoutMode, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
+    apply_divider_drag, classify_input, compute_split_geometry, AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind,
+    ImportReport, InputIntent, InternalPage, LayoutMode, Lifecycle, PasswordMeta, PipDragMode, Shortcut, SplitDividerKind, SplitEdge, SplitLayout, SplitRect, StartupBehavior, TabId, UpdateStatus,
 };
-use imagine_engine::{PipAction, Rect};
+use imagine_engine::{PipAction, ReaderDocument, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
     attach_overlay_window, detach_overlay_window, detect_system_theme, format_bytes, now_ms,
@@ -19,16 +19,17 @@ use imagine_platform::{
 use imagine_platform::FloatingRegion;
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
-use imagine_ui::{build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
+use imagine_ui::{build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, SplitDividerDragVisual, UiAction, UiState, SPLIT_PANE_PAD};
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
-use crate::compact::{CompactController, CompactPointerInput};
+use crate::compact::{CompactController, CompactPointerInput, CompactTickOutput};
 use crate::ctxmenu;
-use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
+use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, primary_modifier, EditCmd, ShortcutCmd};
+use crate::split_anim::SplitAnimator;
 use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
 use crate::updater::{StagedUpdate, UpdateWorker};
 
@@ -44,7 +45,7 @@ mod page_tools;
 mod drag;
 
 pub use application::{App, UserEvent};
-use drag::{contains, DragKind, PointerDrag};
+use drag::{contains, split_partner, DragKind, PointerDrag};
 
 const MEMORY_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_INTERVAL: Duration = Duration::from_secs(30);
@@ -71,7 +72,11 @@ impl TitleBarClick {
 }
 
 fn allow_native_shortcut(cmd: &ShortcutCmd, editing: bool, repeat: bool) -> bool {
-    *cmd != ShortcutCmd::TogglePip || !(editing || repeat)
+    match cmd {
+        ShortcutCmd::TogglePip => !(editing || repeat),
+        ShortcutCmd::ToggleSplitPopover => !repeat,
+        _ => true,
+    }
 }
 
 fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
@@ -168,7 +173,12 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
             settings.show_bookmarks_bar = mode != Never;
         }
         UiAction::ToggleChromeTranslucency => settings.chrome_translucent = !settings.chrome_translucent,
-        UiAction::SetChromeOpacity(value) => settings.chrome_opacity = value.clamp(60, 100),
+        UiAction::SetChromeOpacity(value) => {
+            settings.chrome_opacity = value.clamp(
+                imagine_core::MIN_CHROME_OPACITY,
+                imagine_core::MAX_CHROME_OPACITY,
+            );
+        }
         UiAction::ToggleNewTabShortcuts => settings.show_newtab_shortcuts = !settings.show_newtab_shortcuts,
         UiAction::ToggleNewTabTintedBg => settings.newtab_tinted_bg = !settings.newtab_tinted_bg,
         UiAction::ResetAppearanceDefaults => settings.reset_appearance_defaults(),
@@ -371,6 +381,16 @@ struct WinState {
     ui: UiState,
     compact: CompactController,
     pip_drag: Option<PipDragState>,
+    dragging_opacity_slider: Option<Rect>,
+    split_anim: SplitAnimator,
+    split_transition: Option<SplitTransition>,
+    dragging_split_divider: Option<usize>,
+    last_divider_click: Option<(usize, Instant)>,
+    divider_drag_origin: (f32, f32),
+    reader_docs: HashMap<TabId, ReaderDocument>,
+    reader_scrolls: HashMap<TabId, f32>,
+    frame_tab: Option<TabId>,
+    tab_drop_content: Rect,
     video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
     select_all_field: bool,
@@ -401,6 +421,16 @@ struct WinState {
     bookmark_anim_tick: Option<Instant>,
 }
 
+struct SplitTransition {
+    from: Vec<(TabId, Rect)>,
+    spawn: Option<Rect>,
+}
+
+struct PaneReaders<'a> {
+    docs: Vec<(TabId, &'a ReaderDocument)>,
+    scrolls: Vec<(TabId, f32)>,
+}
+
 struct ContentFullscreen {
     tab: TabId,
     #[cfg(not(target_os = "macos"))]
@@ -411,6 +441,7 @@ struct ContentFullscreen {
 
 /// Les actions qui changent la liste des fenêtres sont appliquées par App après le callback.
 enum WindowCommand {
+    SaveSession,
     Open { urls: Vec<String>, private: bool },
     Close,
     CloseLastTab(TabId),
@@ -535,6 +566,16 @@ impl<'a> WindowContext<'a> {
     fn handle_effects(&mut self) {
         for fx in std::mem::take(&mut self.shared.tabs.pending_effects) {
             match fx {
+                TabSideEffect::PaneActivated(tab) => {
+                    if self.win.browser.active_tab != Some(tab)
+                        && self.win.browser.active_split_group().is_some_and(|group| group.panes.contains(&tab))
+                        && !self.win.ui.content_fullscreen
+                    {
+                        self.win.close_popups();
+                        self.activate_split_pane(tab, now_ms());
+                        self.win.dirty = true;
+                    }
+                }
                 TabSideEffect::ActiveUrlChanged => {
                     self.leave_fullscreen(true);
                     self.win.ui.find_results = None;
@@ -592,11 +633,17 @@ impl<'a> WindowContext<'a> {
                         self.run_shortcut(cmd);
                     }
                 }
-                TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable, spell_word } => {
+                TabSideEffect::ContextMenu { tab, x, y, link_url, selection_text, image_url, is_editable, spell_word } => {
                     if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                         continue;
                     }
-                    let content = self.win.last_frame.as_ref().map(|f| f.content_rect);
+                    if self.win.browser.active_tab != Some(tab) {
+                        self.activate_split_pane(tab, now_ms());
+                    }
+                    let content = self.win.last_frame.as_ref().map(|frame| {
+                        frame.pane_webview_rects.iter().find(|&&(id, _)| id == tab)
+                            .map_or(frame.content_rect, |&(_, rect)| rect)
+                    });
                     let (cx, cy) = content.map_or((0.0, 0.0), |c| (c.x, c.y));
                     let spelling = spell_word.as_deref().filter(|_| is_editable)
                         .and_then(|word| imagine_platform::spellcheck_word(word, 5));
@@ -858,6 +905,9 @@ impl<'a> WindowContext<'a> {
             self.win.ui.close_find();
             self.shared.tabs.with_tab(tab, |r| r.clear_find_in_page());
         }
+        self.finish_split_divider_drag();
+        self.win.split_anim.cancel(&mut self.win.ui);
+        self.win.split_transition = None;
         self.win.focus_chrome_pending = false;
         self.win.last_frame = None;
         self.win.window.set_cursor(CursorIcon::Default);
@@ -918,21 +968,185 @@ impl<'a> WindowContext<'a> {
         if self.win.browser.active_tab == Some(id) {
             self.leave_fullscreen(true);
         }
+        let visible_pane = self.win.browser.active_split_group().is_some_and(|group| group.panes.contains(&id));
+        let grouped = self.win.browser.split_group_for_tab(id).is_some();
+        let transition = visible_pane.then(|| self.win.split_transition(None));
         if !self.shared.tabs.close(&mut self.win.browser, &mut self.win.ui, id, now) {
             return;
         }
         self.win.pip_drag = None;
-        self.win.video_tabs.remove(&id);
-        self.win.compact.remove_tab(id);
-        self.shared.owner.remove(&id);
+        self.unregister_tab(id);
         // BrowserState crée un nouvel onglet quand le dernier est fermé.
         if let Some(active) = self.win.browser.active_tab {
             self.register_tab(active);
         }
-        self.win.ui.reader_scroll_y = 0.0;
-        self.win.ui.page_scroll_y = 0.0;
+        if grouped {
+            self.finish_split_change(transition);
+        } else {
+            self.win.ui.reader_scroll_y = 0.0;
+            self.win.ui.page_scroll_y = 0.0;
+            self.sync_compact_active_tab();
+        }
         self.win.sync_video_presence();
-        self.sync_compact_active_tab();
+    }
+
+    fn unregister_tab(&mut self, tab: TabId) {
+        self.win.video_tabs.remove(&tab);
+        self.win.compact.remove_tab(tab);
+        self.win.reader_docs.remove(&tab);
+        self.win.reader_scrolls.remove(&tab);
+        self.win.ui.split_selected_tabs.retain(|&id| id != tab);
+        self.shared.owner.remove(&tab);
+    }
+
+    fn finish_split_change(&mut self, transition: Option<SplitTransition>) {
+        self.win.split_transition = transition;
+        self.win.ui.close_omnibox();
+        self.win.ui.close_all_menus();
+        self.win.ui.split_selected_tabs.clear();
+        self.win.last_divider_click = None;
+        self.finish_split_divider_drag();
+        self.reset_active_tab_ui();
+        self.win.dirty = true;
+        self.command = Some(WindowCommand::SaveSession);
+    }
+
+    fn set_split_layout(&mut self, layout: SplitLayout, now: u64) {
+        let current = self.win.browser.active_split_group().map_or(SplitLayout::Single, |group| group.layout);
+        self.win.ui.split_popover_open = false;
+        if self.win.browser.active_tab.is_none() || current == layout {
+            return;
+        }
+        self.leave_fullscreen(true);
+        let transition = self.win.split_transition(None);
+        let before: HashSet<_> = self.win.browser.visible_tabs().into_iter().collect();
+        self.win.browser.set_active_split_layout(layout, now);
+        for tab in before {
+            if self.win.browser.tab(tab).is_none() {
+                self.unregister_tab(tab);
+            }
+        }
+        for tab in self.win.browser.visible_tabs() {
+            self.register_tab(tab);
+        }
+        self.finish_split_change(Some(transition));
+    }
+
+    fn split_tab_on_edge(&mut self, tab: TabId, partner: TabId, edge: SplitEdge, from_drop: bool, now: u64) -> bool {
+        let frame = self.win.last_frame.as_ref();
+        let preview = from_drop.then(|| imagine_ui::layout::split_drop_layout(
+            self.win.tab_drop_content, edge, frame.is_some_and(|frame| frame.compact_active),
+        ));
+        let mut transition = self.win.split_transition(preview.map(|(_, target)| target));
+        if let Some((remaining, _)) = preview.filter(|_| frame.is_some_and(|frame| !frame.split_active)) {
+            // Au dépôt, seuls les panneaux bougent. Le partenaire part du côté laissé libre
+            // et l'onglet glissé part de la cible, même s'il était jusque-là la page active.
+            transition.from = vec![(partner, remaining)];
+        }
+        if self.win.browser.split_tab_with_active(tab, partner, edge, now).is_none() {
+            return false;
+        }
+        self.leave_fullscreen(true);
+        self.finish_split_change(Some(transition));
+        self.win.window.request_redraw();
+        true
+    }
+
+    fn activate_split_pane(&mut self, tab: TabId, now: u64) -> bool {
+        if self.win.browser.active_tab == Some(tab) {
+            return self.win.browser.active_split_group().is_some();
+        }
+        let old_group = self.win.browser.active_split_group().map(|group| group.id);
+        if self.win.browser.split_group_for_tab(tab).is_none() {
+            return false;
+        }
+        self.leave_fullscreen(true);
+        if self.win.ui.find_open {
+            self.dispatch(UiAction::CloseFindInPage);
+        }
+        if self.win.browser.activate_split_pane(tab, now) {
+            if self.win.browser.active_split_group().is_some_and(|group| Some(group.id) != old_group) {
+                self.win.split_anim.cancel(&mut self.win.ui);
+                self.win.split_transition = None;
+            }
+            self.reset_active_tab_ui();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_split_divider_drag(&mut self, index: usize) {
+        let Some((group, content)) = self.win.browser.active_split_group().zip(
+            self.win.last_frame.as_ref().filter(|frame| frame.split_active).map(|frame| frame.content_rect),
+        ) else { return };
+        let geometry = compute_split_geometry(split_inner(content), group.layout, group.primary_ratio, group.secondary_ratio);
+        let Some(divider) = geometry.dividers.iter().find(|divider| divider.index == index) else { return };
+        let now = Instant::now();
+        if self.win.last_divider_click.take().is_some_and(|(previous, time)| previous == index && now.duration_since(time) < Duration::from_millis(400)) {
+            let transition = self.win.split_transition(None);
+            self.win.browser.equalize_split_group(group.id);
+            self.finish_split_change(Some(transition));
+            return;
+        }
+        self.win.split_anim.cancel(&mut self.win.ui);
+        self.win.split_transition = None;
+        self.win.last_divider_click = Some((index, now));
+        self.win.dragging_split_divider = Some(index);
+        self.win.divider_drag_origin = self.win.cursor;
+        self.win.ui.split_dragging_divider = Some(SplitDividerDragVisual {
+            divider_index: index,
+            kind: divider.kind,
+            ratio_pair: divider.ratios,
+            snapped: false,
+            anchor: self.win.cursor,
+        });
+    }
+
+    fn update_split_divider_drag(&mut self) -> bool {
+        let Some(mut drag) = self.win.ui.split_dragging_divider else { return false };
+        let Some(index) = self.win.dragging_split_divider else { return false };
+        let Some((group, content)) = self.win.browser.active_split_group().zip(
+            self.win.last_frame.as_ref().filter(|frame| frame.split_active).map(|frame| frame.content_rect),
+        ) else {
+            self.finish_split_divider_drag();
+            return false;
+        };
+        let (x, y) = self.win.cursor;
+        let (p, s, ratio_pair, snapped) = apply_divider_drag(
+            group.layout, index, split_inner(content), x, y, group.primary_ratio, group.secondary_ratio,
+        );
+        if (x - self.win.divider_drag_origin.0).hypot(y - self.win.divider_drag_origin.1) >= 4.0 {
+            self.win.last_divider_click = None;
+        }
+        self.win.browser.set_split_ratios(group.id, p, s);
+        drag.anchor = (x, y);
+        drag.ratio_pair = ratio_pair;
+        drag.snapped = snapped;
+        self.win.ui.split_dragging_divider = Some(drag);
+        self.win.dirty = true;
+        self.win.window.request_redraw();
+        true
+    }
+
+    fn finish_split_divider_drag(&mut self) -> bool {
+        if self.win.dragging_split_divider.take().is_none() {
+            return false;
+        }
+        self.win.ui.split_dragging_divider = None;
+        self.win.dirty = true;
+        self.command = Some(WindowCommand::SaveSession);
+        true
+    }
+
+    fn scroll_split_reader(&mut self, dy: f32) {
+        let Some(frame) = &self.win.last_frame else { return };
+        let Some(tab) = split_reader_at(&self.win.browser, &frame.pane_rects, self.win.cursor) else { return };
+        let Some(meta) = self.win.browser.tabs.iter_mut().find(|meta| meta.id == tab) else { return };
+        let scroll = self.win.reader_scrolls.entry(tab).or_insert(meta.scroll_y as f32);
+        *scroll = (*scroll - dy).max(0.0);
+        meta.scroll_y = f64::from(*scroll);
+        self.win.dirty = true;
     }
 
     fn sync_compact_active_tab(&mut self) {
@@ -991,24 +1205,9 @@ impl<'a> WindowContext<'a> {
     fn tick(&mut self) -> Duration {
         let now = Instant::now();
         let animating = self.win.tick_bookmark_animation();
-        let compact_active = self.win.is_compact_mode();
-        let pinned = self.win.browser.settings.compact_tabs_pinned;
-        let overlay_open = self.win.wants_overlay();
-        let compact_keep = self
-            .win
-            .last_frame
-            .as_ref()
-            .map_or(&[][..], |frame| frame.compact_hover_keep_rects.as_slice());
-        let compact_tick = self.win.compact.tick(
-            &mut self.win.ui,
-            compact_active,
-            pinned,
-            overlay_open,
-            compact_keep,
-            now,
-            prefers_reduced_motion(),
-        );
-        self.win.dirty |= compact_tick.dirty;
+        let (split_dirty, split_animating) = self.win.split_anim.step(&mut self.win.ui, now, prefers_reduced_motion());
+        self.win.dirty |= split_dirty;
+        let compact_tick = self.win.tick_compact(now);
         if self.win.toast_until.is_some_and(|t| now >= t) {
             self.win.toast_until = None;
             self.win.ui.toast = None;
@@ -1042,7 +1241,7 @@ impl<'a> WindowContext<'a> {
             self.win.window.request_redraw();
         }
         let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        let mut delay = if animating || compact_tick.animating || self.win.pip_drag.is_some() {
+        let mut delay = if animating || split_animating || compact_tick.animating || self.win.pip_drag.is_some() {
             self.win.frame_interval()
         } else if loading {
             TICK_LOADING
@@ -1058,11 +1257,12 @@ impl<'a> WindowContext<'a> {
     }
 
     fn hibernate_background(&mut self) -> usize {
+        let visible = self.win.browser.visible_tabs();
         let ids: Vec<_> = self.win.browser
             .tabs
             .iter()
             .filter(|t| {
-                Some(t.id) != self.win.browser.active_tab
+                !visible.contains(&t.id)
                     && t.engine == EngineKind::WebView
                     && !t.protection.is_protected()
                     && matches!(t.lifecycle, Lifecycle::Live | Lifecycle::Throttled)
@@ -1136,6 +1336,7 @@ impl<'a> WindowContext<'a> {
         match event {
             WindowEvent::CloseRequested => self.command = Some(WindowCommand::Close),
             WindowEvent::Resized(size) => {
+                self.win.split_anim.cancel(&mut self.win.ui);
                 self.shared.gpu.resize_surface(&mut self.win.surface, size.width, size.height);
                 let scale = self.win.window.scale_factor();
                 self.win.resize_floating(size, scale, &self.shared.gpu);
@@ -1149,6 +1350,7 @@ impl<'a> WindowContext<'a> {
                 self.win.dirty = true;
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.win.split_anim.cancel(&mut self.win.ui);
                 let size = self.win.window.inner_size();
                 self.win.resize_floating(size, scale_factor, &self.shared.gpu);
                 self.win.dirty = true;
@@ -1157,9 +1359,15 @@ impl<'a> WindowContext<'a> {
                 self.win.title_bar_click = None;
                 self.win.dirty |= self.win.overlay.is_some();
             }
+            WindowEvent::Focused(true) => self.win.dirty = true,
             WindowEvent::Focused(false) => {
+                self.finish_split_divider_drag();
+                self.win.last_divider_click = None;
                 self.win.title_bar_click = None;
                 self.win.pip_drag = None;
+                if self.win.dragging_opacity_slider.take().is_some() {
+                    self.save_settings();
+                }
                 if self.win.ui.bookmark_drag.is_some() {
                     self.shared.pointer_drag = None;
                     self.win.cancel_bookmark_drag();
@@ -1169,6 +1377,20 @@ impl<'a> WindowContext<'a> {
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
                 self.win.cursor = self.logical(position, &self.win.window);
+                if self.update_split_divider_drag() {
+                    return;
+                }
+                if let Some(track) = self.win.dragging_opacity_slider {
+                    let next = imagine_ui::opacity_from_slider_x(track, self.win.cursor.0);
+                    if self.win.browser.settings.chrome_opacity != next {
+                        self.win.browser.settings.chrome_opacity = next;
+                        self.win.dirty = true;
+                    }
+                    if self.win.dirty {
+                        self.win.window.request_redraw();
+                    }
+                    return;
+                }
                 if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
                     return;
                 }
@@ -1183,6 +1405,13 @@ impl<'a> WindowContext<'a> {
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.on_left_press();
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.finish_split_divider_drag();
+                if self.win.dragging_opacity_slider.take().is_some() {
+                    self.save_settings();
+                    self.win.dirty = true;
+                }
             }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 self.win.title_bar_click = None;
@@ -1203,6 +1432,8 @@ impl<'a> WindowContext<'a> {
                     let limit = imagine_ui::customize::customize_scroll_limit(panel);
                     self.win.ui.customize_scroll_y = (self.win.ui.customize_scroll_y - dy).clamp(0.0, limit);
                     self.win.dirty = true;
+                } else if self.win.last_frame.as_ref().is_some_and(|frame| frame.split_active) {
+                    self.scroll_split_reader(dy);
                 } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Reader) {
                     self.win.ui.reader_scroll_y = (self.win.ui.reader_scroll_y - dy).max(0.0);
                     let y = f64::from(self.win.ui.reader_scroll_y);
@@ -1210,6 +1441,7 @@ impl<'a> WindowContext<'a> {
                         if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
                             t.scroll_y = y;
                         }
+                        self.win.reader_scrolls.insert(id, y as f32);
                         if self.win.compact.update_reader_scroll(id, self.win.ui.reader_scroll_y) {
                             self.sync_compact_active_tab();
                         }
@@ -1258,6 +1490,17 @@ impl<'a> WindowContext<'a> {
                     .map_or_else(|| self.win.window.scale_factor(), |f| f.scale);
                 let l = position.to_logical::<f64>(scale);
                 self.win.cursor = (l.x as f32, l.y as f32);
+                if let Some(track) = self.win.dragging_opacity_slider {
+                    let next = imagine_ui::opacity_from_slider_x(track, self.win.cursor.0);
+                    if self.win.browser.settings.chrome_opacity != next {
+                        self.win.browser.settings.chrome_opacity = next;
+                        self.win.dirty = true;
+                    }
+                    if self.win.dirty {
+                        self.win.window.request_redraw();
+                    }
+                    return;
+                }
                 if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
                     return;
                 }
@@ -1276,6 +1519,12 @@ impl<'a> WindowContext<'a> {
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.on_left_press();
             }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                if self.win.dragging_opacity_slider.take().is_some() {
+                    self.save_settings();
+                    self.win.dirty = true;
+                }
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
                 self.win.title_bar_click = None;
                 self.on_right_click(other_windows);
@@ -1293,7 +1542,7 @@ impl<'a> WindowContext<'a> {
         if self.shared.native_url_drag.is_some() {
             return;
         }
-        if self.win.overlay.is_some() {
+        if self.win.overlay.is_some() && self.win.wants_overlay() {
             let hit = self.hit_main();
             let switch_folder = matches!(hit, Some(UiAction::OpenBookmarkBarFolder { folder_id, .. })
                 if self.win.ui.open_bookmark_folder.is_some_and(|(open, _)| open != folder_id));
@@ -1303,7 +1552,15 @@ impl<'a> WindowContext<'a> {
                 return;
             }
         }
-        let kind = match self.left_press_action() {
+        let action = self.left_press_action();
+        let on_tab_bar = self.win.last_frame.as_ref().is_some_and(|frame| contains(frame.tab_bar_rect, self.win.cursor));
+        let multiselect = self.win.modifiers == primary_modifier();
+        if !multiselect && action != Some(UiAction::ToggleSplitPopover) {
+            self.win.dirty |= !self.win.ui.split_selected_tabs.is_empty();
+            self.win.ui.split_selected_tabs.clear();
+        }
+        let mut partner = None;
+        let kind = match action {
             Some(UiAction::StartWindowDrag) => {
                 let click = TitleBarClick { time: Instant::now(), position: self.win.cursor };
                 if previous_title_click.is_some_and(|previous| click.follows(previous)) {
@@ -1314,8 +1571,15 @@ impl<'a> WindowContext<'a> {
                 }
                 return;
             }
-            Some(action @ UiAction::ActivateTab(tab)) if self.win.browser.tab(tab).is_some() => {
-                self.dispatch(action);
+            Some(UiAction::ActivateTab(tab) | UiAction::ActivateSplitPane(tab))
+                if on_tab_bar && self.win.browser.tab(tab).is_some() =>
+            {
+                if multiselect {
+                    toggle_split_selection(&mut self.win.ui.split_selected_tabs, self.win.browser.active_tab, tab);
+                    self.win.dirty = true;
+                    return;
+                }
+                partner = split_partner(&self.win.browser, tab);
                 DragKind::Tab(tab)
             }
             Some(UiAction::DragCurrentUrl) => {
@@ -1332,6 +1596,22 @@ impl<'a> WindowContext<'a> {
                 imagine_platform::focus_chrome(&self.win.window);
                 DragKind::Bookmark { preview, tab: self.win.browser.active_tab }
             }
+            Some(UiAction::DragChromeOpacitySlider) => {
+                if let Some(track) = self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| find_opacity_slider_track(&f.opacity_slider_rects, self.win.cursor))
+                {
+                    self.win.dragging_opacity_slider = Some(track);
+                    let next = imagine_ui::opacity_from_slider_x(track, self.win.cursor.0);
+                    if self.win.browser.settings.chrome_opacity != next {
+                        self.win.browser.settings.chrome_opacity = next;
+                    }
+                    self.win.dirty = true;
+                }
+                return;
+            }
             Some(action) => {
                 self.dispatch(action);
                 return;
@@ -1345,7 +1625,10 @@ impl<'a> WindowContext<'a> {
                 return;
             }
         };
-        self.shared.pointer_drag = Some(PointerDrag::new(self.win.key, self.win.cursor, kind));
+        let mut drag = PointerDrag::new(self.win.key, self.win.cursor, kind);
+        drag.split_partner = partner;
+        drag.source_active_tab = self.win.browser.active_tab;
+        self.shared.pointer_drag = Some(drag);
     }
 
     fn bookmark_drag_preview(&self, id: i64) -> Option<imagine_ui::BookmarkDragPreview> {
@@ -1457,6 +1740,9 @@ impl<'a> WindowContext<'a> {
             Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => {
                 ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
             }
+            Some(UiAction::ActivateSplitPane(id)) if self.win.last_frame.as_ref().is_some_and(|frame| contains(frame.tab_bar_rect, point)) => {
+                ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
+            }
             Some(UiAction::OpenOmnibox | UiAction::OpenNewTabSearch | UiAction::DragCurrentUrl | UiAction::ExpandCompactPill) => {
                 ctxmenu::omnibox_menu(&self.win.browser)
             }
@@ -1548,6 +1834,13 @@ impl<'a> WindowContext<'a> {
                     self.dismiss_popups();
                 }
             }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                self.finish_split_divider_drag();
+                if self.win.dragging_opacity_slider.take().is_some() {
+                    self.save_settings();
+                    self.win.dirty = true;
+                }
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let (Some(o), Some(rect)) = (&self.win.overlay, self.win.last_frame.as_ref().and_then(|f| f.overlay_rect)) {
                     let (x, y) = self.win.overlay_cursor;
@@ -1568,7 +1861,14 @@ impl<'a> WindowContext<'a> {
     }
 
     fn set_hover(&mut self, hover: Option<UiAction>, overlay: bool) {
-        let cursor = if hover == Some(UiAction::OpenNewTabSearch) { CursorIcon::Text } else { CursorIcon::Default };
+        let cursor = match hover {
+            Some(UiAction::OpenNewTabSearch) => CursorIcon::Text,
+            Some(UiAction::DragChromeOpacitySlider) => CursorIcon::Pointer,
+            Some(UiAction::StartSplitDividerDrag(index)) => self.win.last_frame.as_ref()
+                .and_then(|frame| frame.splitter_rects.iter().find(|&&(i, _, rect)| i == index && contains(rect, self.win.cursor)))
+                .map_or(CursorIcon::Default, |&(_, kind, _)| split_divider_cursor(kind)),
+            _ => CursorIcon::Default,
+        };
         if overlay {
             if let Some(window) = &self.win.overlay {
                 window.window.set_cursor(cursor);
@@ -1752,6 +2052,7 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::NewTab => UiAction::NewTab,
             ShortcutCmd::NewWindow => UiAction::NewWindow,
             ShortcutCmd::CloseTab => match self.win.browser.active_tab {
+                Some(id) if self.win.browser.active_split_group().is_some() => UiAction::CloseSplitPane(id),
                 Some(id) => UiAction::CloseTab(id),
                 None => return,
             },
@@ -1759,6 +2060,23 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::Back => UiAction::GoBack,
             ShortcutCmd::Forward => UiAction::GoForward,
             ShortcutCmd::ToggleLayout => UiAction::ToggleLayout,
+            ShortcutCmd::ToggleSplitPopover => UiAction::ToggleSplitPopover,
+            ShortcutCmd::CycleSplitPane(delta) => {
+                if self.win.browser.active_split_group().is_some() && !self.win.ui.content_fullscreen {
+                    let previous = self.win.browser.active_tab;
+                    if self.win.ui.find_open {
+                        self.dispatch(UiAction::CloseFindInPage);
+                    }
+                    if self.win.browser.cycle_active_split_pane(delta, now_ms()) != previous {
+                        self.win.close_popups();
+                        self.reset_active_tab_ui();
+                        self.win.dirty = true;
+                    }
+                } else if cfg!(target_os = "macos") {
+                    self.run_shortcut(if delta > 0 { ShortcutCmd::NextTab } else { ShortcutCmd::PrevTab });
+                }
+                return;
+            }
             ShortcutCmd::ToggleCompactTabsPinned => {
                 if self.win.is_compact_mode() {
                     UiAction::ToggleCompactTabsPinned
@@ -1835,8 +2153,11 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::Escape => {
                 if self.win.ui.content_fullscreen {
                     self.leave_fullscreen(true);
+                } else if self.finish_split_divider_drag() {
+                    self.win.last_divider_click = None;
                 } else if let Some(drag) = self.shared.pointer_drag.as_mut().filter(|drag| drag.window_key == self.win.key) {
                     drag.cancelled = true;
+                    self.win.clear_split_drop();
                 } else if self.win.ui.context_menu.is_some() {
                     self.win.ui.close_context_menu();
                 } else if self.win.ui.bookmark_popover.is_some() {
@@ -2141,6 +2462,8 @@ impl<'a> WindowContext<'a> {
         self.leave_fullscreen(true);
         if self.win.browser.navigate_active(raw, now_ms()).is_some() {
             if let Some(tab) = self.win.browser.active_tab {
+                self.win.reader_docs.remove(&tab);
+                self.win.reader_scrolls.remove(&tab);
                 if self.win.ui.pip_tab == Some(tab) {
                     self.win.pip_drag = None;
                 }
@@ -2166,6 +2489,8 @@ impl<'a> WindowContext<'a> {
         }
         if self.win.browser.active_tab != Some(id) {
             self.leave_fullscreen(true);
+            self.win.split_anim.cancel(&mut self.win.ui);
+            self.win.split_transition = None;
         }
         let now = now_ms();
         if let Some(prev) = self.win.browser.active_tab {
@@ -2190,6 +2515,8 @@ impl<'a> WindowContext<'a> {
             action,
             UiAction::OpenOmnibox
                 | UiAction::OpenNewTabSearch
+                | UiAction::PaneOpenOmnibox(_)
+                | UiAction::SplitPickerFocusInput(_)
                 | UiAction::ExpandCompactPill
                 | UiAction::OpenFindInPage
                 | UiAction::FindNext
@@ -2260,6 +2587,91 @@ impl<'a> WindowContext<'a> {
         let now = now_ms();
         match action {
             UiAction::ActivateTab(id) => self.activate(id),
+            UiAction::ActivateSplitPane(id) => { self.activate_split_pane(id, now); }
+            UiAction::ToggleSplitPopover => {
+                if !self.win.ui.content_fullscreen {
+                    if self.win.ui.split_selected_tabs.len() >= 2 {
+                        let transition = self.win.split_transition(None);
+                        let selected = std::mem::take(&mut self.win.ui.split_selected_tabs);
+                        if self.win.browser.split_tabs_together(&selected, None, now).is_some() {
+                            self.finish_split_change(Some(transition));
+                        }
+                    } else {
+                        let open = !self.win.ui.split_popover_open;
+                        self.win.close_popups();
+                        self.win.ui.split_popover_open = open;
+                    }
+                }
+            }
+            UiAction::SetSplitLayout(layout) => self.set_split_layout(layout, now),
+            UiAction::ExitSplitView => self.set_split_layout(SplitLayout::Single, now),
+            UiAction::CloseSplitGroup(id) => {
+                if let Some(group) = self.win.browser.split_groups.iter().find(|group| group.id == id) {
+                    for tab in group.panes.clone() {
+                        self.close_tab(tab, now);
+                    }
+                }
+            }
+            UiAction::StartSplitDividerDrag(index) => self.start_split_divider_drag(index),
+            UiAction::PaneGoBack(tab) => { self.shared.tabs.with_tab(tab, |renderer| renderer.go_back()); }
+            UiAction::PaneReload(tab) => {
+                if !self.shared.tabs.with_tab(tab, |renderer| renderer.reload()) {
+                    self.win.browser.mark_tab_live(tab);
+                }
+            }
+            UiAction::PaneStopLoading(tab) => {
+                self.shared.tabs.with_tab(tab, |renderer| renderer.stop());
+                if let Some(meta) = self.win.browser.tabs.iter_mut().find(|meta| meta.id == tab) {
+                    meta.is_loading = false;
+                }
+            }
+            UiAction::PaneOpenOmnibox(tab) | UiAction::SplitPickerFocusInput(tab) => {
+                if self.activate_split_pane(tab, now) {
+                    self.dispatch(UiAction::OpenOmnibox);
+                    self.win.focus_chrome_pending = true;
+                }
+            }
+            UiAction::TogglePaneMenu(tab) => {
+                let was_open = self.win.ui.split_pane_menu.is_some_and(|(id, _)| id == tab);
+                self.win.close_popups();
+                if !was_open {
+                    self.win.ui.split_pane_menu = self.win.last_frame.as_ref().and_then(|frame| {
+                        frame.pane_dots_rects.iter().find(|&&(id, _)| id == tab).copied()
+                    });
+                }
+            }
+            UiAction::OpenSplitPopoverFromPane => {
+                self.win.close_popups();
+                self.win.ui.split_popover_open = true;
+            }
+            UiAction::SwapSplitPaneNext(tab) | UiAction::DetachSplitPane(tab) => {
+                let transition = self.win.split_transition(None);
+                let changed = if matches!(action, UiAction::SwapSplitPaneNext(_)) {
+                    self.win.browser.swap_split_pane_next(tab)
+                } else {
+                    self.win.browser.detach_split_pane(tab, now)
+                };
+                if changed {
+                    self.finish_split_change(Some(transition));
+                }
+            }
+            UiAction::CloseSplitPane(tab) => {
+                if self.win.browser.split_group_for_tab(tab).is_some() {
+                    self.close_tab(tab, now);
+                }
+            }
+            UiAction::SplitTabWithActive { tab, edge } => {
+                if let Some(partner) = split_partner(&self.win.browser, tab) {
+                    self.split_tab_on_edge(tab, partner, edge, false, now);
+                }
+            }
+            UiAction::SplitPickerChooseTab { picker, chosen } => {
+                let transition = self.win.split_transition(None);
+                if self.win.browser.replace_split_pane_with_tab(picker, chosen, now) {
+                    self.unregister_tab(picker);
+                    self.finish_split_change(Some(transition));
+                }
+            }
             UiAction::CloseTab(id) => {
                 if self.win.browser.tabs.len() == 1 && self.win.browser.active_tab == Some(id) {
                     self.command = Some(WindowCommand::CloseLastTab(id));
@@ -2330,7 +2742,7 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenOmnibox | UiAction::DragCurrentUrl => {
                 self.leave_fullscreen(true);
                 let initial = match self.win.browser.active_tab_meta() {
-                    Some(t) if InternalPage::from_url(&t.url) != Some(InternalPage::NewTab) => t.url.clone(),
+                    Some(t) if !matches!(InternalPage::from_url(&t.url), Some(InternalPage::NewTab | InternalPage::SplitPicker)) => t.url.clone(),
                     _ => String::new(),
                 };
                 self.win.ui.open_omnibox(&initial);
@@ -2405,6 +2817,8 @@ impl<'a> WindowContext<'a> {
                 if self.win.browser.switch_active_engine(target) {
                     self.clear_tab_media(id);
                     self.shared.tabs.drop_tab(id);
+                    self.win.reader_docs.remove(&id);
+                    self.win.reader_scrolls.remove(&id);
                     self.win.ui.reader_scroll_y = 0.0;
                     self.win.compact.reset_tab_reading(id);
                     self.sync_compact_active_tab();
@@ -2642,10 +3056,8 @@ impl<'a> WindowContext<'a> {
                 }
                 let closed = self.win.browser.close_other_tabs(id, now);
                 for c in closed {
-                    self.win.video_tabs.remove(&c);
-                    self.win.compact.remove_tab(c);
                     self.shared.tabs.drop_tab(c);
-                    self.shared.owner.remove(&c);
+                    self.unregister_tab(c);
                 }
                 self.win.ui.reader_scroll_y = 0.0;
                 self.win.ui.page_scroll_y = 0.0;
@@ -2803,6 +3215,7 @@ impl<'a> WindowContext<'a> {
             | UiAction::CycleFontSize | UiAction::CycleDefaultZoom | UiAction::ToggleThirdPartyCookies
             | UiAction::CycleSafeBrowsing | UiAction::ToggleAlwaysHttps | UiAction::ToggleDoNotTrack
             | UiAction::CycleStartupBehavior | UiAction::ToggleRestoreTabs => self.update_preferences(action),
+            UiAction::DragChromeOpacitySlider => {}
             UiAction::GoHome => self.navigate_active(InternalPage::NewTab.url()),
             UiAction::ClearBrowsingData => self.clear_browsing_data(),
             UiAction::FocusSettingsSearch => self.win.ui.settings_search_focused = true,
@@ -3107,17 +3520,18 @@ impl<'a> WindowContext<'a> {
         floating_separate_layer: bool,
         native_glass_active: bool,
     ) -> FrameOutput {
-        build_frame(&self.render_input(inline, w, h, floating_separate_layer, native_glass_active))
+        let readers = self.win.pane_readers();
+        build_frame(&self.render_input(inline, (w, h), floating_separate_layer, native_glass_active, &readers))
     }
 
-    fn render_input(
-        &self,
+    fn render_input<'frame>(
+        &'frame self,
         inline: bool,
-        w: f32,
-        h: f32,
+        (w, h): (f32, f32),
         floating_separate_layer: bool,
         native_glass_active: bool,
-    ) -> RenderInput<'_> {
+        readers: &'frame PaneReaders<'_>,
+    ) -> RenderInput<'frame> {
         RenderInput {
             browser: &self.win.browser,
             ui: &self.win.ui,
@@ -3128,11 +3542,14 @@ impl<'a> WindowContext<'a> {
             platform: PlatformChrome::current(),
             memory: self.shared.memory,
             reader_doc: self.shared.tabs.reader_doc(self.win.browser.active_tab),
+            pane_reader_docs: &readers.docs,
+            pane_reader_scrolls: &readers.scrolls,
             width: w,
             height: h,
             resize_inset: self.win.resize_inset(),
             inline_overlay: inline,
-            overlay_opaque: self.win.overlay_opaque,
+            overlay_opaque: self.win.overlay_opaque
+                || (self.win.overlay_failed && self.win.ui.split_drop_edge.is_some() && !self.win.wants_overlay()),
             floating_separate_layer,
             native_glass_active,
             data: imagine_ui::PageData {
@@ -3184,8 +3601,17 @@ impl<'a> WindowContext<'a> {
         let onboarding = self.win.ui.onboarding.is_some();
         let wants_overlay = !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
         let active_is_webview = !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
-        let drag_overlay = !onboarding && !self.win.ui.content_fullscreen
-            && self.win.ui.bookmark_drag.is_some() && !wants_overlay;
+        let split = !onboarding && !self.win.ui.content_fullscreen && self.win.browser.active_split_group().is_some();
+        let has_webview = if split {
+            self.win.browser.visible_tabs().iter().any(|&id| self.win.browser.tab(id)
+                .is_some_and(|tab| tab.engine == EngineKind::WebView))
+        } else {
+            active_is_webview
+        };
+        let drag_overlays_allowed = !onboarding && !self.win.ui.content_fullscreen && !wants_overlay;
+        let split_drop_preview = drag_overlays_allowed && self.win.ui.split_drop_edge.is_some();
+        let drag_overlay = drag_overlays_allowed && (split_drop_preview
+            || self.win.ui.bookmark_drag.is_some() || self.win.ui.split_dragging_divider.is_some());
         let overlay_requested = wants_overlay || drag_overlay;
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
@@ -3236,7 +3662,23 @@ impl<'a> WindowContext<'a> {
 
         let mut native_glass_active = cfg!(target_os = "macos") && floating_separate_layer;
 
-        let mut input = self.render_input(false, w, h, floating_separate_layer, native_glass_active);
+        for id in self.win.browser.visible_tabs() {
+            if let Some(tab) = self.win.browser.tab(id).filter(|tab| tab.engine == EngineKind::Reader) {
+                self.win.reader_scrolls.entry(id).or_insert(tab.scroll_y as f32);
+                if let Some(doc) = self.shared.tabs.reader_doc(Some(id)) {
+                    self.win.reader_docs.entry(id).or_insert_with(|| doc.clone());
+                }
+            }
+        }
+        let reduce_motion = prefers_reduced_motion();
+        let now = Instant::now();
+        if self.win.split_transition.is_some() {
+            self.win.split_anim.cancel(&mut self.win.ui);
+        } else {
+            self.win.split_anim.step(&mut self.win.ui, now, reduce_motion);
+        }
+        let readers = self.win.pane_readers();
+        let mut input = self.render_input(false, (w, h), floating_separate_layer, native_glass_active, &readers);
         let pip_can_cover_overlay = overlay_requested && !active_is_webview && !self.win.overlay_failed
             && self.win.ui.pip_tab.is_some()
             && pip_target(&self.win.browser, &self.win.ui, imagine_ui::layout::content_bounds(&input)).is_some();
@@ -3244,13 +3686,14 @@ impl<'a> WindowContext<'a> {
             && overlay_requested
             && floating_separate_layer
             && !self.win.overlay_failed;
+        let split_drop_window = split_drop_preview && !self.win.overlay_opaque;
         let use_window = use_overlay_window(
-            overlay_requested,
-            active_is_webview,
-            pip_can_cover_overlay || mac_floating_covers_overlay,
+            overlay_requested && (!split_drop_preview || split_drop_window),
+            has_webview,
+            pip_can_cover_overlay || mac_floating_covers_overlay || split_drop_window,
             self.win.overlay_failed,
         );
-        let mut inline = overlay_requested && !use_window;
+        let mut inline = overlay_requested && !use_window && !split_drop_preview;
         if cfg!(target_os = "macos") && inline && floating_separate_layer {
             floating_separate_layer = false;
             native_glass_active = false;
@@ -3259,38 +3702,37 @@ impl<'a> WindowContext<'a> {
         }
         input.inline_overlay = inline;
         let mut out = build_frame(&input);
-        if self.win.ui.pip_custom_rect.is_some()
-            && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
-        {
-            let rect = imagine_ui::resolve_pip_rect(
-                out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect, self.win.ui.pip_aspect,
-            );
-            if rect.width > 0.0 {
-                self.win.ui.pip_custom_rect = Some(rect);
+        if let Some(transition) = self.win.split_transition.take() {
+            let to = split_frame_rects(&out, self.win.browser.active_tab, None);
+            self.win.split_anim.start(&transition.from, &to, transition.spawn, now, reduce_motion);
+            if self.win.split_anim.step(&mut self.win.ui, now, reduce_motion).0 {
+                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
             }
         }
-        let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
-        let pip_visible = pip_target.is_some();
-
         if use_window {
             let was_opaque = self.win.overlay_opaque;
             let mut ok = out.overlay_rect.is_some_and(|rect| {
-                self.ensure_overlay(el, rect, &out.overlay_panels, scale, drag_overlay)
+                self.ensure_overlay(el, rect, &out.overlay_panels, scale, out.overlay_pointer_passthrough)
             });
             if ok && self.win.overlay_opaque != was_opaque {
-                // Surface non transparente détectée : recadre la fenêtre exactement sur le panneau.
                 out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
-                ok = out.overlay_rect.is_some_and(|rect| {
-                    self.ensure_overlay(el, rect, &out.overlay_panels, scale, drag_overlay)
-                });
+                if split_drop_preview && self.win.overlay_opaque {
+                    // L'aperçu opaque est dessiné dans la fenêtre principale.
+                    self.destroy_overlay();
+                    self.win.overlay_opaque = true;
+                } else {
+                    ok = out.overlay_rect.is_some_and(|rect| {
+                        self.ensure_overlay(el, rect, &out.overlay_panels, scale, out.overlay_pointer_passthrough)
+                    });
+                }
             }
             if !ok && (!drag_overlay || out.overlay_rect.is_some()) {
                 // Repli garanti : rendu inline, WebView masquée le temps de l'overlay.
                 tracing::warn!("overlay transparent indisponible, repli en rendu inline");
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
-                inline = true;
-                if cfg!(target_os = "macos") && floating_separate_layer {
+                inline = !split_drop_preview;
+                if cfg!(target_os = "macos") && inline && floating_separate_layer {
                     floating_separate_layer = false;
                     native_glass_active = false;
                 }
@@ -3302,8 +3744,19 @@ impl<'a> WindowContext<'a> {
             self.destroy_overlay();
         }
 
-        // Repli inline (échec de création de la fenêtre overlay) : la WebView native couvrirait l'overlay.
-        let hide = overlay_requested && (active_is_webview || pip_visible) && inline;
+        if self.win.ui.pip_custom_rect.is_some()
+            && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
+        {
+            let rect = imagine_ui::resolve_pip_rect(
+                out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect, self.win.ui.pip_aspect,
+            );
+            if rect.width > 0.0 {
+                self.win.ui.pip_custom_rect = Some(rect);
+            }
+        }
+        let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
+        // En repli inline, la WebView native couvrirait les menus.
+        let hide = overlay_requested && (has_webview || pip_target.is_some()) && inline;
         if hide {
             pip_target = None;
         }
@@ -3311,14 +3764,17 @@ impl<'a> WindowContext<'a> {
             self.win.pip_drag = None;
         }
         if !onboarding {
-            self.created_webview = self.shared.tabs.sync_active(
-                &mut self.win.browser, &self.win.window, out.content_rect, pip_target, hide, self.win.is_private,
+            let active = self.win.browser.active_tab;
+            let single = active.map(|id| (id, self.win.ui.split_animated_panes.get(&id).copied().unwrap_or(out.content_rect)));
+            let panes = if out.split_active { &out.pane_webview_rects[..] } else { single.as_slice() };
+            self.created_webview = self.shared.tabs.sync_visible(
+                &mut self.win.browser, &self.win.window, panes, active, pip_target, hide, self.win.is_private,
             );
         }
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
         if self.win.focus_chrome_pending {
             self.win.focus_chrome_pending = false;
-            if self.win.ui.find_open || self.win.ui.bookmark_popover.is_some() || !active_is_webview {
+            if self.win.ui.find_open || self.win.ui.omnibox_open || self.win.ui.bookmark_popover.is_some() || !active_is_webview {
                 imagine_platform::focus_chrome(&self.win.window);
             }
         }
@@ -3327,6 +3783,7 @@ impl<'a> WindowContext<'a> {
         if out.compact_active && floating_separate_layer {
             let dark = self.win.resolved_theme() == imagine_core::ResolvedTheme::Dark;
             let backdrop_kind = if self.win.browser.settings.chrome_translucent
+                && self.win.browser.settings.chrome_opacity < imagine_core::MAX_CHROME_OPACITY
                 && !self.win.ui.reduce_transparency
             {
                 imagine_platform::FloatingBackdrop::Glass
@@ -3390,7 +3847,7 @@ impl<'a> WindowContext<'a> {
             self.win.hide_floating_layer();
         }
 
-        self.win.sync_window_buttons(out.compact_active, out.compact_tabs_visible);
+        self.win.sync_window_buttons(out.compact_active, out.split_active || out.compact_tabs_visible);
 
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
@@ -3432,8 +3889,10 @@ impl<'a> WindowContext<'a> {
         out.main_list = Default::default();
         out.overlay_list = None;
         out.floating_list = None;
+        self.win.frame_tab = self.win.browser.active_tab;
+        self.win.tab_drop_content = out.tab_drop_content;
         self.win.last_frame = Some(out);
-        if self.win.bookmark_animation_active() || self.win.compact.is_animating() {
+        if self.win.bookmark_animation_active() || self.win.compact.is_animating() || self.win.split_anim.is_animating() {
             // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
             self.win.window.request_redraw();
         }
@@ -3660,8 +4119,8 @@ impl<'a> WindowContext<'a> {
             }
         };
         attach_overlay_window(&self.win.window, &win);
-        // Sur Win32, winit capture déjà la souris pendant le glisser-déposer.
-        // set_cursor_hittest y réécrirait le style étendu de la fenêtre.
+        // Win32 conserve la capture de souris du parent pendant ces gestes. Changer
+        // le hit-test via winit modifierait le style de la surface de composition.
         #[cfg(not(target_os = "windows"))]
         if pointer_passthrough {
             let _ = win.set_cursor_hittest(false);
@@ -3703,6 +4162,63 @@ impl<'a> WindowContext<'a> {
     }
 }
 
+fn split_inner(content: Rect) -> SplitRect {
+    let dx = SPLIT_PANE_PAD.min(content.width / 2.0);
+    let dy = SPLIT_PANE_PAD.min(content.height / 2.0);
+    SplitRect {
+        x: content.x + dx,
+        y: content.y + dy,
+        width: content.width - 2.0 * dx,
+        height: content.height - 2.0 * dy,
+    }
+}
+
+fn split_divider_cursor(kind: SplitDividerKind) -> CursorIcon {
+    match kind {
+        SplitDividerKind::Vertical => CursorIcon::EwResize,
+        SplitDividerKind::Horizontal => CursorIcon::NsResize,
+        SplitDividerKind::Cross => CursorIcon::Move,
+    }
+}
+
+fn split_frame_rects(frame: &FrameOutput, active: Option<TabId>, single: Option<Rect>) -> Vec<(TabId, Rect)> {
+    if frame.split_active {
+        frame.pane_rects.clone()
+    } else {
+        active.into_iter().map(|tab| (tab, single.unwrap_or(frame.content_rect))).collect()
+    }
+}
+
+fn split_reader_at(browser: &BrowserState, panes: &[(TabId, Rect)], point: (f32, f32)) -> Option<TabId> {
+    let &(id, _) = panes.iter().rev().find(|&&(_, rect)| contains(rect, point))?;
+    browser.tab(id).is_some_and(|tab| tab.engine == EngineKind::Reader).then_some(id)
+}
+
+fn toggle_split_selection(selection: &mut Vec<TabId>, active: Option<TabId>, tab: TabId) {
+    if selection.is_empty() {
+        selection.extend(active);
+    }
+    if let Some(index) = selection.iter().position(|&id| id == tab) {
+        selection.remove(index);
+    } else if selection.len() < 4 {
+        selection.push(tab);
+    }
+}
+
+fn find_opacity_slider_track(tracks: &[Rect], point: (f32, f32)) -> Option<Rect> {
+    let (x, y) = point;
+    tracks
+        .iter()
+        .copied()
+        .filter(|t| x >= t.x - 24.0 && x <= t.x + t.width + 24.0)
+        .min_by(|a, b| {
+            let da = ((a.y + a.height * 0.5) - y).abs();
+            let db = ((b.y + b.height * 0.5) - y).abs();
+            da.total_cmp(&db)
+        })
+        .or_else(|| tracks.first().copied())
+}
+
 fn update_pip_aspect(ui: &mut UiState, tab: TabId, width: u32, height: u32, content: Option<Rect>) -> bool {
     if ui.pip_tab != Some(tab) {
         return false;
@@ -3723,7 +4239,7 @@ fn update_pip_aspect(ui: &mut UiState, tab: TabId, width: u32, height: u32, cont
 
 fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(TabId, Rect)> {
     let tab = ui.pip_tab?;
-    if browser.active_tab == Some(tab) || !browser.tab(tab).is_some_and(|t| t.engine == EngineKind::WebView)
+    if browser.visible_tabs().contains(&tab) || !browser.tab(tab).is_some_and(|t| t.engine == EngineKind::WebView)
         || ui.content_fullscreen || ui.onboarding.is_some()
     {
         return None;
@@ -3739,11 +4255,25 @@ fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: boo
 }
 
 impl WinState {
+    fn tick_compact(&mut self, now: Instant) -> CompactTickOutput {
+        let active = self.is_compact_mode();
+        let pinned = self.browser.settings.compact_tabs_pinned;
+        let overlay_open = self.wants_overlay();
+        let keep = self.last_frame.as_ref()
+            .map_or(&[][..], |frame| frame.compact_hover_keep_rects.as_slice());
+        let tick = self.compact.tick(
+            &mut self.ui, active, pinned, overlay_open, keep, now, prefers_reduced_motion(),
+        );
+        self.dirty |= tick.dirty;
+        tick
+    }
+
     fn is_compact_mode(&self) -> bool {
         self.browser.settings.layout == LayoutMode::Compact
             && !self.ui.compact_force_classic
             && self.ui.onboarding.is_none()
             && !self.ui.content_fullscreen
+            && self.browser.active_split_group().is_none()
     }
 
     fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
@@ -3940,7 +4470,38 @@ impl WinState {
     fn wants_overlay(&self) -> bool {
         self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
             || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
-            || self.ui.password_picker_open
+            || self.ui.password_picker_open || self.ui.split_popover_open || self.ui.split_pane_menu.is_some()
+    }
+
+    fn split_transition(&self, spawn: Option<Rect>) -> SplitTransition {
+        SplitTransition {
+            from: self.last_frame.as_ref().map_or_else(Vec::new, |frame| {
+                let single = self.frame_tab.and_then(|id| self.ui.split_animated_panes.get(&id).copied());
+                split_frame_rects(frame, self.frame_tab, single)
+            }),
+            spawn,
+        }
+    }
+
+    fn pane_readers(&self) -> PaneReaders<'_> {
+        let mut readers = PaneReaders { docs: Vec::new(), scrolls: Vec::new() };
+        if let Some(group) = self.browser.active_split_group() {
+            for id in &group.panes {
+                if let Some(doc) = self.reader_docs.get(id) {
+                    readers.docs.push((*id, doc));
+                }
+                if let Some(&scroll) = self.reader_scrolls.get(id) {
+                    readers.scrolls.push((*id, scroll));
+                }
+            }
+        }
+        readers
+    }
+
+    fn clear_split_drop(&mut self) {
+        self.dirty |= self.ui.split_drop_edge.take().is_some();
+        self.ui.split_drop_label = None;
+        self.ui.split_drop_cursor = None;
     }
 
     fn sync_update_status(&mut self, status: &UpdateStatus) {
@@ -3974,6 +4535,33 @@ impl WinState {
 mod tests {
     use super::*;
     use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+
+    #[test]
+    fn split_selection_includes_the_active_tab_and_caps_at_four() {
+        let mut selected = Vec::new();
+        for id in 2..=5 {
+            toggle_split_selection(&mut selected, Some(TabId(1)), TabId(id));
+        }
+        assert_eq!(selected, [TabId(1), TabId(2), TabId(3), TabId(4)]);
+        toggle_split_selection(&mut selected, Some(TabId(1)), TabId(3));
+        toggle_split_selection(&mut selected, Some(TabId(1)), TabId(5));
+        assert_eq!(selected, [TabId(1), TabId(2), TabId(4), TabId(5)]);
+    }
+
+    #[test]
+    fn wheel_targets_the_reader_under_the_pointer_even_when_inactive() {
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        let reader = browser.open_url_in_new_tab("https://reader.example", 0);
+        browser.switch_active_engine(EngineKind::Reader);
+        let web = browser.open_url_in_new_tab("https://web.example", 0);
+        browser.split_tabs_together(&[reader, web], None, 1);
+        let bounds = Rect { x: 0.0, y: 0.0, width: 400.0, height: 600.0 };
+        let panes = [(reader, bounds), (web, Rect { x: 410.0, ..bounds })];
+        assert_eq!(browser.active_tab, Some(web));
+        assert_eq!(split_reader_at(&browser, &panes, (180.0, 60.0)), Some(reader));
+        assert_eq!(split_reader_at(&browser, &panes, (405.0, 60.0)), None);
+        assert_eq!(split_reader_at(&browser, &panes, (420.0, 60.0)), None);
+    }
 
     #[test]
     fn title_bar_double_click_requires_two_quick_nearby_presses() {
@@ -4047,6 +4635,10 @@ mod tests {
         assert!(use_overlay_window(true, false, target.is_some(), false));
         assert!(!use_overlay_window(true, false, target.is_some(), true));
         assert!(!use_overlay_window(false, false, target.is_some(), false));
+        let active = browser.active_tab.unwrap();
+        browser.split_tabs_together(&[active, source], None, 2);
+        assert!(pip_target(&browser, &ui, content).is_none());
+        browser.set_active_split_layout(SplitLayout::Single, 2);
         let moved = Rect { x: 8.0, y: 120.0, width: 160.0, height: 90.0 };
         ui.pip_custom_rect = Some(moved);
         assert_eq!(pip_target(&browser, &ui, content), Some((source, moved)));
@@ -4123,7 +4715,7 @@ mod tests {
         assert_eq!(settings.bookmarks_bar_mode, BookmarksBarMode::Never);
         assert!(change_preferences(&mut settings, UiAction::ToggleChromeTranslucency));
         assert!(!settings.chrome_translucent);
-        for (requested, retained) in [(0, 60), (92, 92), (255, 100)] {
+        for (requested, retained) in [(0, 20), (20, 20), (68, 68), (92, 92), (255, 100)] {
             assert!(change_preferences(&mut settings, UiAction::SetChromeOpacity(requested)));
             assert_eq!(settings.chrome_opacity, retained);
         }

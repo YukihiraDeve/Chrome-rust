@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use imagine_core::{AccentColor, BookmarksBarMode, InternalPage, LayoutMode, PipCorner, SearchEngineId, TabId, ThemeMode, UpdateStatus};
+use imagine_core::{
+    AccentColor, BookmarksBarMode, InternalPage, LayoutMode, PipCorner, SearchEngineId,
+    SplitDividerKind, SplitEdge, SplitGroupId, SplitLayout, TabId, ThemeMode, UpdateStatus,
+};
 use imagine_engine::Rect;
 use imagine_search::Suggestion;
 
@@ -237,6 +240,7 @@ pub enum UiAction {
     SetBookmarksBarMode(BookmarksBarMode),
     ToggleChromeTranslucency,
     SetChromeOpacity(u8),
+    DragChromeOpacitySlider,
     ToggleNewTabShortcuts,
     ToggleNewTabTintedBg,
     ResetAppearanceDefaults,
@@ -286,6 +290,24 @@ pub enum UiAction {
     ToggleCompactTabsPinned,
     ExpandCompactPill,
     DismissCompactHint,
+    ToggleSplitPopover,
+    SetSplitLayout(SplitLayout),
+    ExitSplitView,
+    ActivateSplitPane(TabId),
+    CloseSplitGroup(SplitGroupId),
+    StartSplitDividerDrag(usize),
+    PaneGoBack(TabId),
+    PaneReload(TabId),
+    PaneStopLoading(TabId),
+    PaneOpenOmnibox(TabId),
+    TogglePaneMenu(TabId),
+    SwapSplitPaneNext(TabId),
+    OpenSplitPopoverFromPane,
+    DetachSplitPane(TabId),
+    CloseSplitPane(TabId),
+    SplitTabWithActive { tab: TabId, edge: SplitEdge },
+    SplitPickerChooseTab { picker: TabId, chosen: TabId },
+    SplitPickerFocusInput(TabId),
 }
 
 /// Ligne d'un menu contextuel.
@@ -322,6 +344,15 @@ pub struct HitBox {
 
 pub const DEFAULT_PIP_ASPECT: f32 = 16.0 / 9.0;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitDividerDragVisual {
+    pub divider_index: usize,
+    pub kind: SplitDividerKind,
+    pub ratio_pair: (u8, u8),
+    pub snapped: bool,
+    pub anchor: (f32, f32),
+}
+
 #[derive(Debug, Clone)]
 pub struct UiState {
     pub onboarding: Option<OnboardingState>,
@@ -334,6 +365,14 @@ pub struct UiState {
     pub dragging_tab: Option<TabId>,
     /// Position d'insertion dans la liste complète des onglets.
     pub tab_drop_index: Option<usize>,
+    pub split_popover_open: bool,
+    pub split_pane_menu: Option<(TabId, Rect)>,
+    pub split_selected_tabs: Vec<TabId>,
+    pub split_drop_edge: Option<SplitEdge>,
+    pub split_drop_label: Option<String>,
+    pub split_drop_cursor: Option<(f32, f32)>,
+    pub split_dragging_divider: Option<SplitDividerDragVisual>,
+    pub split_animated_panes: HashMap<TabId, Rect>,
     pub omnibox_open: bool,
     pub omnibox_from_newtab: bool,
     pub omnibox_input: String,
@@ -427,6 +466,14 @@ impl Default for UiState {
             active_tab_has_video: false,
             dragging_tab: None,
             tab_drop_index: None,
+            split_popover_open: false,
+            split_pane_menu: None,
+            split_selected_tabs: Vec::new(),
+            split_drop_edge: None,
+            split_drop_label: None,
+            split_drop_cursor: None,
+            split_dragging_divider: None,
+            split_animated_panes: HashMap::new(),
             omnibox_open: false,
             omnibox_from_newtab: false,
             omnibox_input: String::new(),
@@ -528,6 +575,8 @@ fn clean(s: &str) -> String {
 impl UiState {
     pub fn close_all_menus(&mut self) {
         self.omnibox_from_newtab = false;
+        self.split_popover_open = false;
+        self.split_pane_menu = None;
         self.menu_open = false;
         self.password_picker_open = false;
         self.password_picker_scroll_y = 0.0;

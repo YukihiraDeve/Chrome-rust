@@ -260,7 +260,7 @@ impl CompactController {
             self.tabs_hide_deadline = None;
         }
 
-        if input.pinned {
+        if input.pinned || ui.dragging_tab.is_some() {
             self.tabs_hide_deadline = None;
         } else if ui.compact_tabs_revealed {
             if in_keep || input.overlay_open {
@@ -382,7 +382,7 @@ impl CompactController {
                     || hover_keep_rects.iter().any(|&rc| rect_contains(rc, x, y)))
         });
 
-        if pinned {
+        if pinned || ui.dragging_tab.is_some() {
             self.tabs_hide_deadline = None;
         } else if ui.compact_tabs_revealed {
             if overlay_open || cursor_in_keep {
@@ -449,6 +449,13 @@ impl CompactController {
         if !compact_active {
             return false;
         }
+        let dragging = ui.dragging_tab.is_some();
+        if dragging {
+            self.tabs_hide_deadline = None;
+        }
+        let revealed = dragging || (!pinned && ui.compact_tabs_revealed);
+        let changed = ui.compact_tabs_revealed != revealed;
+        ui.compact_tabs_revealed = revealed;
         let tabs_target = if pinned || ui.compact_tabs_revealed {
             1.0
         } else {
@@ -470,7 +477,7 @@ impl CompactController {
         let b = self
             .pill_anim
             .set_target(&mut ui.compact_pill_anim, pill_target, now, reduce_motion);
-        a || b
+        changed || a || b
     }
 }
 
@@ -691,6 +698,45 @@ mod tests {
         assert!(!ui.compact_tabs_revealed);
         assert!(out.dirty);
         assert_eq!(out.next_deadline, None);
+    }
+
+    #[test]
+    fn tab_drag_holds_compact_tabs_open_and_restarts_the_hide_delay_on_release() {
+        let t0 = Instant::now();
+        let mut ctrl = CompactController::new(t0);
+        let mut ui = UiState::default();
+        let keeps = sample_keep_rects();
+        let pointer = |y, now| CompactPointerInput {
+            x: 400.0,
+            y,
+            in_bounds: true,
+            compact_active: true,
+            pinned: false,
+            overlay_open: false,
+            hover_keep_rects: &keeps,
+            pill_rect: sample_pill(),
+            now,
+            reduce_motion: false,
+        };
+        ctrl.on_pointer(&mut ui, pointer(3.0, t0));
+        let t_leave = t0 + ANIM_DURATION;
+        ctrl.on_pointer(&mut ui, pointer(220.0, t_leave));
+        assert_eq!(ctrl.tabs_hide_deadline(), Some(t_leave + TABS_HIDE_DELAY));
+
+        ui.dragging_tab = Some(TabId(1));
+        ctrl.on_pointer(&mut ui, pointer(240.0, t_leave));
+        let released = t_leave + Duration::from_secs(1);
+        let held = ctrl.tick(&mut ui, true, false, false, &keeps, released, false);
+        assert!(ui.compact_tabs_revealed);
+        assert_eq!(ui.compact_tabs_anim, 1.0);
+        assert_eq!(held.next_deadline, None);
+
+        ui.dragging_tab = None;
+        let ended = ctrl.tick(&mut ui, true, false, false, &keeps, released, false);
+        assert!(ui.compact_tabs_revealed);
+        assert_eq!(ended.next_deadline, Some(released + TABS_HIDE_DELAY));
+        ctrl.tick(&mut ui, true, false, false, &keeps, released + TABS_HIDE_DELAY, false);
+        assert!(!ui.compact_tabs_revealed);
     }
 
     #[test]

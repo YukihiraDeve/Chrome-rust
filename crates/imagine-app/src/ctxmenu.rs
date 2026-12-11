@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use imagine_core::{BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, TabId};
+use imagine_core::{BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, SplitEdge, TabId};
 use imagine_ui::{ContextMenuItem, UiAction};
 
 fn key(letter: &str) -> String {
@@ -89,6 +89,12 @@ pub fn tab_menu(b: &BrowserState, id: TabId, other_windows: &[(u32, String)], vi
     v.extend(other_windows.iter().map(|(key, title)| {
         item(format!("Déplacer vers : {}", excerpt(title, 26)), None, UiAction::MoveTabToWindow { tab: id, window_key: *key })
     }));
+    if b.tabs.len() >= 2 {
+        for (index, (label, edge)) in [("À droite", SplitEdge::Right), ("À gauche", SplitEdge::Left), ("En dessous", SplitEdge::Bottom)].into_iter().enumerate() {
+            let entry = item(label, None, UiAction::SplitTabWithActive { tab: id, edge });
+            v.push(if index == 0 { sep(entry) } else { entry });
+        }
+    }
     v.push(sep(item("Fermer l'onglet", Some(key("W")), UiAction::CloseTab(id))));
     v.push(item("Fermer les autres onglets", None, UiAction::CloseOtherTabs(id)));
     v
@@ -288,6 +294,25 @@ mod tests {
         assert!(!actions(&m).contains(&UiAction::HibernateTab(c)));
         assert!(!m.iter().find(|i| i.action == UiAction::ToggleReaderMode).unwrap().disabled);
         assert!(tab_menu(&b, TabId(999), &[], &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn split_menu_offers_the_three_edges_only_with_multiple_tabs() {
+        let mut browser = BrowserState::with_id_base(1, 0);
+        let active = browser.active_tab.unwrap();
+        let edges = |browser: &BrowserState| tab_menu(browser, active, &[], &HashSet::new()).into_iter()
+            .filter(|item| matches!(item.action, UiAction::SplitTabWithActive { .. })).collect::<Vec<_>>();
+        assert!(edges(&browser).is_empty());
+        browser.open_new_tab(1);
+        let entries = edges(&browser);
+        assert_eq!(entries.len(), 3);
+        for (index, (item, (label, edge))) in entries.iter().zip([
+            ("À droite", SplitEdge::Right), ("À gauche", SplitEdge::Left), ("En dessous", SplitEdge::Bottom),
+        ]).enumerate() {
+            assert_eq!(item.label, label);
+            assert_eq!(item.action, UiAction::SplitTabWithActive { tab: active, edge });
+            assert_eq!(item.separator_before, index == 0);
+        }
     }
 
     #[test]

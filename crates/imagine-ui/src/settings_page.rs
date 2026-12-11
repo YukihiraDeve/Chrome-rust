@@ -6,9 +6,9 @@ use imagine_core::{InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, Them
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, Quad, TextAlign};
 
-use crate::customize::draw_switch;
+use crate::customize::{draw_opacity_slider, draw_switch};
 use crate::draw::{approx_text_width, r, Painter};
-use crate::layout::RenderInput;
+use crate::layout::{FrameOutput, RenderInput};
 use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::pages::{
     append_page_view, bookmark_outline, fit_label, inset_x, page_painter, search_field, search_key,
@@ -38,6 +38,7 @@ const SECTIONS: [(SettingsSection, &str, &str, &str); 8] = [
 ];
 const ROW_H: f32 = 60.0;
 const STACKED_ROW_H: f32 = 84.0;
+const SLIDER_ROW_H: f32 = 96.0;
 const GROUP_GAP: f32 = 22.0;
 
 /// Borne pour les appelants qui ne possèdent que le rectangle. Le rendu borne
@@ -46,7 +47,7 @@ pub fn settings_scroll_limit(rc: Rect) -> f32 {
     (3_600.0 - rc.height).max(0.0)
 }
 
-pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     if rc.width < 24.0 || rc.height < 20.0 {
         return;
     }
@@ -69,6 +70,7 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let mut col = inset_x(view, if compact { 16.0 } else { 46.0 });
     col.width = col.width.min(584.0);
     let mut y = col.y + 30.0_f32.min(view.height * 0.16);
+    let mut slider_tracks = Vec::new();
     let normalized = search_key(&input.ui.settings_search);
     let terms: Vec<_> = normalized.split_whitespace().collect();
     if terms.is_empty() {
@@ -78,12 +80,28 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             .find(|entry| entry.0 == section)
             .map_or("", |entry| entry.1);
         heading(&mut content, col, &mut y, name, subtitle(section));
-        draw_section(&mut content, input, col, &mut y, section, name, &terms);
+        slider_tracks.extend(draw_section(
+            &mut content,
+            input,
+            col,
+            &mut y,
+            section,
+            name,
+            &terms,
+        ));
     } else {
         heading(&mut content, col, &mut y, "Résultats de recherche", "");
         let start = y;
         for (section, name, _, _) in SECTIONS {
-            draw_section(&mut content, input, col, &mut y, section, name, &terms);
+            slider_tracks.extend(draw_section(
+                &mut content,
+                input,
+                col,
+                &mut y,
+                section,
+                name,
+                &terms,
+            ));
         }
         if y == start {
             content.label(
@@ -96,7 +114,16 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         }
     }
     let limit = (y + 6.0 - view.y - view.height).max(0.0);
-    content.translate(0.0, -input.ui.page_scroll_y.clamp(0.0, limit));
+    let scroll = input.ui.page_scroll_y.clamp(0.0, limit);
+    content.translate(0.0, -scroll);
+    for mut track in slider_tracks {
+        track.y -= scroll;
+        let band_top = track.y - 11.0;
+        let band_bottom = track.y + track.height + 11.0;
+        if band_bottom > view.y && band_top < view.y + view.height {
+            out.opacity_slider_rects.push(track);
+        }
+    }
     append_settings_view(p, content, view);
 }
 
@@ -285,6 +312,7 @@ fn heading(p: &mut Painter, col: Rect, y: &mut f32, title: &str, detail: &str) {
 enum Control<'a> {
     Switch(bool, UiAction),
     SwitchEnabled(bool, bool, UiAction),
+    OpacitySlider(u8),
     Choice(Cow<'a, str>, UiAction),
     Button(&'static str, UiAction),
     Buttons([(&'static str, UiAction); 2]),
@@ -437,10 +465,8 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 Group::Engines,
             ]
         }
-        Appearance => vec![
-            Group::Themes,
-            Group::Layouts,
-            Group::Rows(vec![
+        Appearance => {
+            let mut rows = vec![
                 Setting::new(
                     "Toujours afficher les onglets",
                     if s.layout == LayoutMode::Compact {
@@ -456,6 +482,15 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 ),
                 bookmarks_bar(),
                 chrome_translucency(),
+            ];
+            if s.chrome_translucent {
+                rows.push(row(
+                    "Intensité de transparence",
+                    "Transparence Opacité Verre Liquid Glass",
+                    Control::OpacitySlider(s.chrome_opacity),
+                ));
+            }
+            rows.extend([
                 row(
                     "Taille de la police",
                     "S'applique aux pages qui ne la fixent pas",
@@ -474,8 +509,9 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                     format!("Accent actuel : {}", s.accent.label()),
                     Button("Personnaliser", UiAction::OpenCustomize),
                 ),
-            ]),
-        ],
+            ]);
+            vec![Group::Themes, Group::Layouts, Group::Rows(rows)]
+        }
         Bookmarks => vec![Group::Rows(vec![
             bookmarks_bar(),
             chrome_translucency(),
@@ -589,7 +625,8 @@ fn draw_section(
     section: SettingsSection,
     name: &str,
     terms: &[&str],
-) {
+) -> Vec<Rect> {
+    let mut slider_tracks = Vec::new();
     let mut section_heading = !terms.is_empty();
     for mut group in groups(input, section) {
         let visible = match &mut group {
@@ -622,7 +659,7 @@ fn draw_section(
             section_heading = false;
         }
         match group {
-            Group::Rows(rows) => draw_rows(p, col, y, &rows),
+            Group::Rows(rows) => draw_rows(p, col, y, &rows, &mut slider_tracks),
             Group::Themes => draw_previews(p, input, col, y, true),
             Group::Layouts => draw_previews(p, input, col, y, false),
             Group::Engines => draw_engines(p, input, col, y, name, terms),
@@ -630,6 +667,7 @@ fn draw_section(
         }
         *y += GROUP_GAP;
     }
+    slider_tracks
 }
 
 fn group_title(p: &mut Painter, col: Rect, y: &mut f32, title: &str, size: f32) {
@@ -644,24 +682,42 @@ fn group_title(p: &mut Painter, col: Rect, y: &mut f32, title: &str, size: f32) 
     *y += 28.0;
 }
 
-fn draw_rows(p: &mut Painter, col: Rect, y: &mut f32, rows: &[Setting<'_>]) {
-    let pal = p.pal;
-    let row_h = if col.width < 365.0 {
+fn row_height_for(setting: &Setting<'_>, col_width: f32) -> f32 {
+    if matches!(setting.control, Control::OpacitySlider(_)) {
+        SLIDER_ROW_H
+    } else if col_width < 365.0 {
         STACKED_ROW_H
     } else {
         ROW_H
-    };
+    }
+}
+
+fn draw_rows(
+    p: &mut Painter,
+    col: Rect,
+    y: &mut f32,
+    rows: &[Setting<'_>],
+    slider_tracks: &mut Vec<Rect>,
+) {
+    let pal = p.pal;
+    let total_h: f32 = rows.iter().map(|s| row_height_for(s, col.width)).sum();
     p.bordered(
-        r(col.x, *y, col.width, row_h * rows.len() as f32),
+        r(col.x, *y, col.width, total_h),
         pal.content_bg,
         11.0,
         pal.border,
     );
     for (i, setting) in rows.iter().enumerate() {
+        let row_h = row_height_for(setting, col.width);
         if i > 0 {
             p.separator_h(col.x + 1.0, *y, col.width - 2.0);
         }
-        draw_row(p, r(col.x, *y, col.width, row_h), setting);
+        if let Control::OpacitySlider(opacity) = setting.control {
+            let card = inset_x(r(col.x, *y + 7.0, col.width, SLIDER_ROW_H - 14.0), 16.0);
+            slider_tracks.push(draw_opacity_slider(p, card, opacity, true));
+        } else {
+            draw_row(p, r(col.x, *y, col.width, row_h), setting);
+        }
         *y += row_h;
     }
 }
@@ -671,7 +727,7 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
     let row = inset_x(rc, 19.0);
     let compact = rc.height == STACKED_ROW_H;
     let wanted = match &setting.control {
-        Control::Switch(..) | Control::SwitchEnabled(..) => 38.0,
+        Control::Switch(..) | Control::SwitchEnabled(..) | Control::OpacitySlider(_) => 38.0,
         Control::Choice(value, _) => (approx_text_width(value, 12.0) + 35.0).max(184.0),
         Control::Button("›", _) => 30.0,
         Control::Button(label, _) => approx_text_width(label, 12.0) + 29.0,
@@ -735,6 +791,7 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
                 p.hit(control, action.clone());
             }
         }
+        Control::OpacitySlider(_) => {}
         Control::Choice(value, action) => {
             let fill = if p.is_hovered(action) {
                 pal.surface_hover

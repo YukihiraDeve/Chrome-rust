@@ -1,18 +1,18 @@
 //! Onglets vivants (WebView / Reader), synchronisation, événements, gouverneur mémoire, session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crossbeam_channel::{Receiver, Sender};
 use imagine_core::{
-    evaluate_memory_policy, extract_monogram, AppSettings, BrowserState, EngineKind, InternalPage, Lifecycle,
+    evaluate_memory_policy_with_visible, extract_monogram, AppSettings, BrowserState, EngineKind, InternalPage, Lifecycle,
     MemoryAction, MemoryPolicy, MemoryPressure, PipCorner, Shortcut, TabId, TabMeta, TabProtection,
 };
 use imagine_engine::{EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument, Rect, TabRenderer};
 use imagine_engine_reader::ReaderTabRenderer;
 use imagine_engine_webview::{WebViewHub, WebViewOptions, WebViewTabRenderer};
-use imagine_storage::{SavedSession, SavedTab, Storage};
+use imagine_storage::{SavedSession, SavedSplitGroup, SavedTab, Storage};
 use imagine_ui::{UiState, DEFAULT_PIP_ASPECT};
-use winit::window::Window;
+use winit::window::{Window, WindowId};
 
 use crate::shortcuts::WEBVIEW_PIP_SHORTCUT;
 
@@ -42,6 +42,7 @@ pub enum TabSideEffect {
     DownloadCompleted { tab: TabId, url: String, path: String, success: bool },
     /// L'URL de l'onglet actif a changé (favori / identifiants à rafraîchir).
     ActiveUrlChanged,
+    PaneActivated(TabId),
     TabCreated(TabId),
     FullscreenChanged { tab: TabId, active: bool },
     Pip { tab: TabId, action: PipAction },
@@ -50,8 +51,9 @@ pub enum TabSideEffect {
     FindResults { current: usize, total: usize },
     /// Raccourci clavier capté dans une WebView.
     Shortcut { key: String, meta: bool, ctrl: bool, shift: bool, alt: bool },
-    /// Clic droit dans la WebView active (coordonnées relatives à la WebView).
+    /// Clic droit dans un panneau web visible (coordonnées relatives à la WebView).
     ContextMenu {
+        tab: TabId,
         x: f32,
         y: f32,
         link_url: Option<String>,
@@ -73,11 +75,14 @@ pub struct TabManager {
     event_tx: Sender<EngineEvent>,
     event_rx: Receiver<EngineEvent>,
     webview_events: HashMap<TabId, Receiver<EngineEvent>>,
+    focused_tabs: HashMap<WindowId, TabId>,
+    failed_webviews: HashSet<TabId>,
 }
 
 fn event_tab_id(event: &EngineEvent) -> Option<TabId> {
     match event {
         EngineEvent::UrlChanged { tab, .. }
+        | EngineEvent::PaneActivated { tab }
         | EngineEvent::TitleChanged { tab, .. }
         | EngineEvent::LoadStateChanged { tab, .. }
         | EngineEvent::NavigationState { tab, .. }
@@ -101,7 +106,7 @@ fn event_tab_id(event: &EngineEvent) -> Option<TabId> {
 
 impl TabManager {
     pub fn new(hub: WebViewHub, event_tx: Sender<EngineEvent>, event_rx: Receiver<EngineEvent>) -> Self {
-        Self { pending_effects: Vec::new(), live: HashMap::new(), hub, event_tx, event_rx, webview_events: HashMap::new() }
+        Self { pending_effects: Vec::new(), live: HashMap::new(), hub, event_tx, event_rx, webview_events: HashMap::new(), focused_tabs: HashMap::new(), failed_webviews: HashSet::new() }
     }
 
     pub fn try_event(&self) -> Option<(TabId, EngineEvent)> {
@@ -117,11 +122,15 @@ impl TabManager {
 
     /// Libère immédiatement le renderer (WebView incluse) d'un onglet.
     pub fn drop_tab(&mut self, id: TabId) {
+        self.focused_tabs.retain(|_, tab| *tab != id);
+        self.failed_webviews.remove(&id);
         self.webview_events.remove(&id);
         self.live.remove(&id);
     }
 
     pub fn clear(&mut self) {
+        self.focused_tabs.clear();
+        self.failed_webviews.clear();
         self.webview_events.clear();
         self.live.clear();
     }
@@ -325,7 +334,7 @@ impl TabManager {
 
     /// Hiberne un onglet (jamais l'actif) : la WebView est détruite.
     pub fn hibernate(&mut self, b: &mut BrowserState, id: TabId) -> bool {
-        if b.active_tab == Some(id) || b.tab(id).is_some_and(|t| t.protection.pip) || !b.mark_tab_hibernated(id) {
+        if b.visible_tabs().contains(&id) || b.tab(id).is_some_and(|t| t.protection.pip) || !b.mark_tab_hibernated(id) {
             return false;
         }
         self.drop_tab(id);
@@ -334,7 +343,12 @@ impl TabManager {
 
     pub fn close(&mut self, b: &mut BrowserState, ui: &mut UiState, id: TabId, now: u64) -> bool {
         self.stop_pip(b, ui, id, true);
-        if !b.close_tab(id, now) {
+        let closed = if b.split_group_for_tab(id).is_some() {
+            b.close_split_pane(id, now).is_some()
+        } else {
+            b.close_tab(id, now)
+        };
+        if !closed {
             return false;
         }
         self.drop_tab(id);
@@ -355,30 +369,81 @@ impl TabManager {
         }
     }
 
-    /// Synchronise les vues et indique si une WebView vient d'être créée.
-    pub fn sync_active(
+    /// Synchronise toutes les vues visibles et indique si une WebView vient d'être créée.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_visible(
         &mut self,
         b: &mut BrowserState,
         window: &Window,
-        content: Rect,
+        panes: &[(TabId, Rect)],
+        active: Option<TabId>,
         pip: Option<(TabId, Rect)>,
         hide: bool,
         private: bool,
     ) -> bool {
-        let active = b.active_tab;
-        let pip = pip.filter(|(id, _)| !hide && Some(*id) != active);
-        let floating = pip.map(|(id, _)| id);
+        let pip = pip.filter(|(id, _)| !hide && !panes.iter().any(|&(pane, _)| pane == *id));
         for tab in &b.tabs {
-            if Some(tab.id) != active && Some(tab.id) != floating {
-                if let Some(LiveTab::WebView(w)) = self.live.get_mut(&tab.id) {
-                    let _ = w.set_visible(false);
-                    w.set_pip_overlay(false);
+            if !panes.iter().any(|&(pane, _)| pane == tab.id)
+                && !pip.is_some_and(|(id, _)| id == tab.id)
+            {
+                if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab.id) {
+                    let _ = view.set_visible(false);
+                    view.set_pip_overlay(false);
                 }
             }
         }
-        let Some(meta) = b.active_tab_meta().cloned() else { return false };
-        let id = meta.id;
-        let hibernated = meta.lifecycle == Lifecycle::Hibernated;
+        let mut created_webview = false;
+        for &(id, content) in panes {
+            created_webview |= self.sync_pane(b, window, id, content, hide, private);
+        }
+        // Les Readers visibles ont leur propre renderer, sans sous-vue native à positionner.
+        for id in b.visible_tabs() {
+            if b.tab(id).is_some_and(|tab| tab.engine == EngineKind::Reader)
+                && !panes.iter().any(|&(pane, _)| pane == id)
+            {
+                self.sync_pane(b, window, id, Rect::default(), hide, private);
+            }
+        }
+        if let Some((id, rect)) = pip {
+            if let Some(LiveTab::WebView(view)) = self.live.get_mut(&id) {
+                if resume_pip_view(view) {
+                    b.mark_tab_live(id);
+                    let _ = view.set_bounds(rect);
+                    view.set_pip_overlay(true);
+                    let _ = view.set_visible(true);
+                    view.raise_to_top();
+                }
+            }
+        }
+        if let Some(id) = active.filter(|_| !hide) {
+            if window.has_focus() && self.focused_tabs.get(&window.id()) != Some(&id) {
+                match self.live.get(&id) {
+                    Some(LiveTab::WebView(view)) if panes.iter().any(|&(pane, _)| pane == id) => {
+                        if let Err(e) = view.native_view().focus() {
+                            tracing::warn!("focus WebView : {e}");
+                        } else {
+                            self.focused_tabs.insert(window.id(), id);
+                        }
+                    }
+                    _ if b.tab(id).is_some_and(|tab| tab.engine != EngineKind::WebView) => {
+                        imagine_platform::focus_chrome(window);
+                        self.focused_tabs.insert(window.id(), id);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            self.focused_tabs.remove(&window.id());
+        }
+        created_webview
+    }
+
+    fn sync_pane(
+        &mut self, b: &mut BrowserState, window: &Window, id: TabId, content: Rect, hide: bool, private: bool,
+    ) -> bool {
+        let Some(meta) = b.tab(id).cloned() else { return false };
+        // Une WebView indisponible après un plantage peut être relancée par une activation.
+        let hibernated = meta.lifecycle == Lifecycle::Hibernated && self.failed_webviews.contains(&id);
         let mut created_webview = false;
         match meta.engine {
             EngineKind::Native => {}
@@ -401,6 +466,8 @@ impl TabManager {
                             if (meta.zoom_factor - 1.0).abs() > 0.01 {
                                 let _ = w.set_zoom(meta.zoom_factor);
                             }
+                            self.failed_webviews.remove(&id);
+                            self.focused_tabs.retain(|_, focused| *focused != id);
                             self.live.insert(id, LiveTab::WebView(w));
                             self.webview_events.insert(id, rx);
                             b.mark_tab_live(id);
@@ -408,17 +475,18 @@ impl TabManager {
                         }
                         Err(e) => {
                             tracing::error!("création WebView impossible : {e}");
+                            self.failed_webviews.insert(id);
                             mark_hibernated_forced(b, id);
                         }
                     }
                 }
                 if let Some(LiveTab::WebView(w)) = self.live.get_mut(&id) {
                     w.set_pip_overlay(false);
-                    if w.is_throttled() {
-                        let _ = w.resume();
+                    if w.is_throttled() && w.resume().is_ok() {
                         if (meta.zoom_factor - 1.0).abs() > 0.01 {
                             let _ = w.set_zoom(meta.zoom_factor);
                         }
+                        b.mark_tab_live(id);
                     }
                     let _ = w.set_bounds(content);
                     let _ = w.set_visible(!hide);
@@ -433,19 +501,6 @@ impl TabManager {
                     self.live.insert(id, LiveTab::Reader(r));
                     b.mark_tab_live(id);
                 }
-            }
-        }
-        // Une création ou une reprise de la vue active peut la placer au premier plan.
-        if let Some((pip_id, rect)) = pip {
-            if let Some(LiveTab::WebView(w)) = self.live.get_mut(&pip_id) {
-                if !resume_pip_view(w) {
-                    return created_webview;
-                }
-                b.mark_tab_live(pip_id);
-                let _ = w.set_bounds(rect);
-                w.set_pip_overlay(true);
-                let _ = w.set_visible(true);
-                w.raise_to_top();
             }
         }
         created_webview
@@ -469,12 +524,18 @@ impl TabManager {
             tracing::error!("onglet {tab_id:?} planté : {reason}");
             self.pending_effects.push(TabSideEffect::TabMediaReset(tab_id));
             self.drop_tab(tab_id);
+            self.failed_webviews.insert(tab_id);
             mark_hibernated_forced(b, tab_id);
             return true;
         }
         let is_active = b.active_tab == Some(tab_id);
+        let visible = b.visible_tabs().contains(&tab_id);
         let Some(t) = b.tabs.iter_mut().find(|t| t.id == tab_id) else { return false };
         match ev {
+            EngineEvent::PaneActivated { .. } => {
+                self.pending_effects.push(TabSideEffect::PaneActivated(tab_id));
+                return false;
+            }
             EngineEvent::UrlChanged { url, .. } => {
                 if t.url == url {
                     return false;
@@ -570,10 +631,10 @@ impl TabManager {
                 self.pending_effects.push(TabSideEffect::Shortcut { key, meta, ctrl, shift, alt });
             }
             EngineEvent::ContextMenuRequested { x, y, link_url, selection_text, image_url, is_editable, spell_word, .. } => {
-                if !is_active {
+                if !visible {
                     return false;
                 }
-                self.pending_effects.push(TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable, spell_word });
+                self.pending_effects.push(TabSideEffect::ContextMenu { tab: tab_id, x, y, link_url, selection_text, image_url, is_editable, spell_word });
             }
             EngineEvent::SecureNavigationRequested { url, .. } => {
                 if t.url != url {
@@ -602,25 +663,24 @@ impl TabManager {
     ) -> Vec<MemoryAction> {
         let webviews = self.live_webview_count().max(1) as u64;
         let mut tabs = Vec::new();
+        let mut visible_tabs = Vec::new();
         for b in browsers {
+            let visible = b.visible_tabs();
             for t in &mut b.tabs {
                 t.approx_ram_bytes = if matches!(self.live.get(&t.id), Some(LiveTab::WebView(_))) { web_bytes / webviews } else { 0 };
-                let active = Some(t.id) == b.active_tab;
-                if active {
+                if visible.contains(&t.id) {
                     t.last_active_ms = now;
                 }
-                let mut candidate = t.clone();
-                // Ce marqueur protège l'onglet de la veille et du throttling, même sous pression critique.
-                candidate.protection.media_capture |= active;
-                tabs.push(candidate);
+                tabs.push(t.clone());
             }
+            visible_tabs.extend(visible);
         }
-        evaluate_memory_policy(&tabs, None, now, pressure, policy)
+        evaluate_memory_policy_with_visible(&tabs, &visible_tabs, now, pressure, policy)
     }
 
     pub fn apply_memory_action(&mut self, b: &mut BrowserState, action: MemoryAction) -> bool {
         match action {
-            MemoryAction::Throttle(id) if b.active_tab != Some(id) && !b.tab(id).is_some_and(|t| t.protection.pip) => {
+            MemoryAction::Throttle(id) if !b.visible_tabs().contains(&id) && !b.tab(id).is_some_and(|t| t.protection.pip) => {
                 if let Some(LiveTab::WebView(w)) = self.live.get_mut(&id) {
                     let _ = w.throttle();
                 }
@@ -678,20 +738,29 @@ pub fn open_tab(browser: &mut BrowserState, url: &str, now: u64) -> TabId {
 
 pub fn session_from_browser(b: &BrowserState) -> SavedSession {
     let saved = b.tabs.iter().filter(|tab| !tab.url.starts_with("data:text/plain,"));
-    let active_index = saved.clone().position(|tab| Some(tab.id) == b.active_tab).unwrap_or(0);
-    let tabs: Vec<SavedTab> = saved
-        .map(|t| SavedTab {
-            url: t.url.clone(),
-            title: t.title.clone(),
-            engine: t.engine,
-            pinned: t.protection.pinned,
-            scroll_y: t.scroll_y,
+    let indices: HashMap<_, _> = saved.clone().enumerate().map(|(index, tab)| (tab.id, index)).collect();
+    let active_index = b.active_tab.and_then(|id| indices.get(&id).copied()).unwrap_or(0);
+    let tabs = saved.map(|t| SavedTab {
+        url: t.url.clone(),
+        title: t.title.clone(),
+        engine: t.engine,
+        pinned: t.protection.pinned,
+        scroll_y: t.scroll_y,
+    }).collect();
+    let split_groups = b.split_groups.iter().filter_map(|group| {
+        let pane_indices = group.panes.iter().map(|tab| indices.get(tab).copied()).collect::<Option<_>>()?;
+        Some(SavedSplitGroup {
+            layout: group.layout,
+            pane_indices,
+            primary_ratio: group.primary_ratio,
+            secondary_ratio: group.secondary_ratio,
+            active_pane: group.active_pane,
         })
-        .collect();
-    SavedSession { tabs, active_index }
+    }).collect();
+    SavedSession { tabs, active_index, split_groups }
 }
 
-/// Reconstruit l'état : seul l'onglet actif est `Live`, les autres onglets web sont `Lazy` (0 WebView).
+/// Reconstruit l'état de la fenêtre. Les onglets de fond sont chargés à la demande.
 pub fn restore_browser_with_id_base(
     session: Option<SavedSession>,
     settings: AppSettings,
@@ -740,6 +809,31 @@ pub fn restore_browser_with_id_base(
         });
         if is_active {
             b.active_tab = Some(id);
+        }
+    }
+    let active = b.active_tab.unwrap();
+    let restored_ids: Vec<_> = b.tabs.iter().map(|tab| tab.id).collect();
+    let mut grouped = HashSet::new();
+    for saved in s.split_groups {
+        let Some(panes) = saved.pane_indices.iter()
+            .map(|&index| restored_ids.get(index).copied()).collect::<Option<Vec<_>>>()
+        else { continue };
+        let Some(&focus) = panes.get(saved.active_pane) else { continue };
+        if panes.iter().any(|tab| grouped.contains(tab)) {
+            continue;
+        }
+        if let Some(id) = b.split_tabs_together(&panes, Some(saved.layout), now) {
+            grouped.extend(panes);
+            b.set_split_ratios(id, saved.primary_ratio, saved.secondary_ratio);
+            b.activate_split_pane(focus, now);
+        }
+    }
+    b.activate_tab(active, now);
+    let visible = b.visible_tabs();
+    // La reconstruction des groupes active temporairement chaque groupe en mémoire.
+    for tab in &mut b.tabs {
+        if tab.engine != EngineKind::Native {
+            tab.lifecycle = if visible.contains(&tab.id) { Lifecycle::Live } else { Lifecycle::Lazy };
         }
     }
     b
@@ -1079,14 +1173,69 @@ mod tests {
         let m = manager_with_reader(active);
         for pressure in [MemoryPressure::Normal, MemoryPressure::Critical] {
             let actions = m.memory_actions([&mut first, &mut second], 11_000, pressure, 0, &policy);
-            assert_eq!(actions, vec![MemoryAction::Hibernate(background)]);
+            let expected = if pressure == MemoryPressure::Critical {
+                MemoryAction::Hibernate(background)
+            } else {
+                MemoryAction::Throttle(background)
+            };
+            assert_eq!(actions, vec![expected]);
             assert!(!second.tab(active).unwrap().protection.media_capture);
         }
     }
 
     #[test]
+    fn visible_split_panes_are_protected_by_the_governor_and_when_applying_actions() {
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        let ids: Vec<_> = (0..5).map(|i| browser.open_url_in_new_tab(&format!("https://{i}.example"), 0)).collect();
+        browser.split_tabs_together(&ids[..4], None, 0);
+        let mut manager = manager_with_reader(ids[0]);
+        let actions = manager.memory_actions([&mut browser], 200_000, MemoryPressure::Critical, 0, &MemoryPolicy::default());
+        assert_eq!(actions, [MemoryAction::Hibernate(ids[4])]);
+        for &tab in &ids[..4] {
+            assert_eq!(browser.tab(tab).unwrap().last_active_ms, 200_000);
+            assert!(!manager.apply_memory_action(&mut browser, MemoryAction::Throttle(tab)));
+            assert!(!manager.apply_memory_action(&mut browser, MemoryAction::Hibernate(tab)));
+        }
+    }
+
+    #[test]
+    fn pane_activation_is_routed_with_the_source_tab() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut browser = BrowserState::with_id_base(1, 0);
+        let tab = browser.open_url_in_new_tab("https://pane.example", 0);
+        let mut manager = manager_with_reader(tab);
+        let event = EngineEvent::PaneActivated { tab };
+        assert_eq!(event_tab_id(&event), Some(tab));
+        assert!(!manager.handle_event(&mut browser, &storage, (tab, event), 1, false));
+        assert_eq!(manager.pending_effects, [TabSideEffect::PaneActivated(tab)]);
+    }
+
+    #[test]
+    fn split_session_keeps_independent_groups_and_rejects_invalid_indices() {
+        use imagine_core::SplitLayout;
+
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        let ids: Vec<_> = (0..5).map(|i| browser.open_url_in_new_tab(&format!("https://{i}.example"), 0)).collect();
+        let first = browser.split_tabs_together(&ids[..2], Some(SplitLayout::TwoRows), 1).unwrap();
+        browser.set_split_ratios(first, 0.62, 0.5);
+        browser.activate_split_pane(ids[1], 1);
+        browser.split_tabs_together(&ids[2..], Some(SplitLayout::OnePlusTwo), 1).unwrap();
+        browser.activate_split_pane(ids[3], 1);
+        let saved = session_from_browser(&browser);
+        let mut damaged = saved.clone();
+        let mut invalid = damaged.split_groups[0].clone();
+        invalid.pane_indices[0] = 100;
+        damaged.split_groups.insert(0, invalid);
+        damaged.split_groups.push(damaged.split_groups[1].clone());
+        let restored = restore_browser_with_id_base(Some(damaged), AppSettings::default(), Vec::new(), 100, 2);
+        assert_eq!(session_from_browser(&restored), saved);
+        assert_eq!(restored.visible_tabs(), [TabId(102), TabId(103), TabId(104)]);
+        assert_eq!(restored.tab(TabId(101)).unwrap().lifecycle, Lifecycle::Lazy);
+    }
+
+    #[test]
     fn restoring_windows_keeps_tab_ids_in_their_own_ranges() {
-        let session = SavedSession { tabs: vec![saved("https://a.com", EngineKind::WebView, false)], active_index: 0 };
+        let session = SavedSession { tabs: vec![saved("https://a.com", EngineKind::WebView, false)], active_index: 0, split_groups: Vec::new() };
         let a = (1_u64 << 32) | 1;
         let b = (2_u64 << 32) | 1;
         let mut first = restore_browser_with_id_base(Some(session.clone()), AppSettings::default(), Vec::new(), a, 0);
@@ -1109,6 +1258,7 @@ mod tests {
                 saved("https://b.com", EngineKind::Reader, false),
             ],
             active_index: 2,
+            split_groups: Vec::new(),
         };
         let b = restore_browser_with_id_base(Some(s), AppSettings::default(), Vec::new(), 1, 5);
         assert_eq!(b.tabs.len(), 3);
@@ -1139,13 +1289,13 @@ mod tests {
     fn empty_or_missing_session_gives_defaults() {
         let b = restore_browser_with_id_base(None, AppSettings::default(), Vec::new(), 1, 0);
         assert_eq!(b.tabs.len(), 1);
-        let b = restore_browser_with_id_base(Some(SavedSession { tabs: vec![], active_index: 3 }), AppSettings::default(), Vec::new(), 1, 0);
+        let b = restore_browser_with_id_base(Some(SavedSession { tabs: vec![], active_index: 3, split_groups: Vec::new() }), AppSettings::default(), Vec::new(), 1, 0);
         assert_eq!(b.tabs.len(), 1);
     }
 
     #[test]
     fn active_index_is_clamped() {
-        let s = SavedSession { tabs: vec![saved("https://a.com", EngineKind::WebView, false)], active_index: 42 };
+        let s = SavedSession { tabs: vec![saved("https://a.com", EngineKind::WebView, false)], active_index: 42, split_groups: Vec::new() };
         let b = restore_browser_with_id_base(Some(s), AppSettings::default(), Vec::new(), 1, 0);
         assert_eq!(b.active_tab, Some(TabId(1)));
     }

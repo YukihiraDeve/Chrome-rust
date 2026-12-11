@@ -9,7 +9,7 @@ use imagine_core::password_site::PasswordSite;
 use imagine_core::{
     classify_input, default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder,
     DetectedBrowser, EngineKind, ImportReport, ImportedCookie, InputIntent, PasswordMeta,
-    RecentSearch, Shortcut, BOOKMARKS_BAR_FOLDER_ID,
+    RecentSearch, Shortcut, SplitLayout, BOOKMARKS_BAR_FOLDER_ID,
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -72,10 +72,34 @@ impl PartialEq for SavedTab {
 
 impl Eq for SavedTab {}
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedSplitGroup {
+    pub layout: SplitLayout,
+    pub pane_indices: Vec<usize>,
+    pub primary_ratio: f32,
+    pub secondary_ratio: f32,
+    pub active_pane: usize,
+}
+
+impl PartialEq for SavedSplitGroup {
+    fn eq(&self, other: &Self) -> bool {
+        let same_ratio = |a: f32, b: f32| a == b || (a.is_nan() && b.is_nan());
+        self.layout == other.layout
+            && self.pane_indices == other.pane_indices
+            && same_ratio(self.primary_ratio, other.primary_ratio)
+            && same_ratio(self.secondary_ratio, other.secondary_ratio)
+            && self.active_pane == other.active_pane
+    }
+}
+
+impl Eq for SavedSplitGroup {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTab>,
     pub active_index: usize,
+    #[serde(default)]
+    pub split_groups: Vec<SavedSplitGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1706,6 +1730,7 @@ mod tests {
                 scroll_y: 12.5,
             }],
             active_index: 0,
+            split_groups: Vec::new(),
         };
         s.save_session(&sess).unwrap();
         s.record_visit("https://a.com", "A", 1).unwrap();
@@ -1830,7 +1855,15 @@ mod tests {
             serde_json::from_value::<AppSettings>(json.clone()).unwrap(),
             settings
         );
-        for (input, expected) in [(0, 60), (60, 60), (100, 100), (255, 100), (-10, 60)] {
+        for (input, expected) in [
+            (0, 20),
+            (19, 20),
+            (20, 20),
+            (68, 68),
+            (100, 100),
+            (255, 100),
+            (-10, 20),
+        ] {
             json["chrome_opacity"] = serde_json::json!(input);
             let loaded: AppSettings = serde_json::from_value(json.clone()).unwrap();
             assert_eq!(loaded.chrome_opacity, expected);
@@ -1841,18 +1874,39 @@ mod tests {
     fn windows_session_roundtrip_takes_priority_over_legacy_session() {
         let dir = tmpdir("windows-session");
         let storage = Storage::open_at(&dir).unwrap();
+        let page = SavedTab {
+            url: "https://example.com".into(),
+            title: "Example".into(),
+            engine: EngineKind::WebView,
+            pinned: true,
+            scroll_y: 12.5,
+        };
         let first = SavedSession {
-            tabs: vec![SavedTab {
-                url: "https://example.com".into(),
-                title: "Example".into(),
-                engine: EngineKind::WebView,
-                pinned: true,
-                scroll_y: 12.5,
-            }],
-            active_index: 0,
+            tabs: (0..5).map(|i| SavedTab {
+                url: format!("https://example.com/{i}"),
+                ..page.clone()
+            }).collect(),
+            active_index: 3,
+            split_groups: vec![
+                SavedSplitGroup {
+                    layout: SplitLayout::TwoRows,
+                    pane_indices: vec![0, 1],
+                    primary_ratio: 0.62,
+                    secondary_ratio: 0.5,
+                    active_pane: 1,
+                },
+                SavedSplitGroup {
+                    layout: SplitLayout::OnePlusTwo,
+                    pane_indices: vec![2, 3, 4],
+                    primary_ratio: 0.35,
+                    secondary_ratio: 0.47,
+                    active_pane: 1,
+                },
+            ],
         };
         let mut second = first.clone();
         second.tabs[0].url = "https://doc.rust-lang.org".into();
+        second.split_groups.clear();
         let session = SavedWindows {
             version: 1,
             windows: vec![first.clone(), second],
@@ -1887,9 +1941,13 @@ mod tests {
                 scroll_y: 120.0,
             }],
             active_index: 0,
+            split_groups: Vec::new(),
         };
         assert_eq!(storage.load_windows_session(), None);
-        storage.save_session(&legacy).unwrap();
+        let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("split_groups");
+        fs::write(dir.join("session.json"), legacy_json.to_string()).unwrap();
+        assert_eq!(storage.load_session(), Some(legacy.clone()));
         let expected = SavedWindows {
             version: 1,
             windows: vec![legacy],
@@ -1900,6 +1958,16 @@ mod tests {
             fs::write(dir.join("sessions.json"), contents).unwrap();
             assert_eq!(storage.load_windows_session().as_ref(), Some(&expected));
         }
+        let legacy_windows = serde_json::json!({
+            "version": 1,
+            "windows": [legacy_json.clone(), legacy_json],
+            "focused": 1,
+        });
+        fs::write(dir.join("sessions.json"), legacy_windows.to_string()).unwrap();
+        let restored = storage.load_windows_session().unwrap();
+        assert_eq!(restored.focused, 1);
+        assert_eq!(restored.windows, [expected.windows[0].clone(), expected.windows[0].clone()]);
+
         let memory = Storage::open_in_memory().unwrap();
         memory.save_windows_session(&expected).unwrap();
         assert_eq!(memory.load_windows_session(), None);

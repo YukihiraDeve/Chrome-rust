@@ -1,11 +1,14 @@
+use std::ops::Range;
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::input::{classify_input, classify_input_with_engine, extract_monogram, InputIntent};
 use crate::memory::MemoryPolicy;
+use crate::split::equalize_ratios;
 use crate::types::{
-    default_shortcuts, AccentColor, BookmarksBarMode, EngineKind, FontSizeSetting, InternalPage,
-    LayoutMode, Lifecycle, SafeBrowsingMode, SearchEngineId, Shortcut, StartupBehavior, TabId,
-    TabMeta, TabProtection, ThemeMode,
+    default_shortcuts, AccentColor, BookmarksBarMode, ClosedTab, EngineKind, FontSizeSetting,
+    InternalPage, LayoutMode, Lifecycle, SafeBrowsingMode, SearchEngineId, Shortcut, SplitEdge,
+    SplitGroup, SplitGroupId, SplitLayout, StartupBehavior, TabId, TabMeta, TabProtection, ThemeMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,13 +82,17 @@ fn default_zoom() -> u16 {
     100
 }
 
+pub const MIN_CHROME_OPACITY: u8 = 20;
+pub const MAX_CHROME_OPACITY: u8 = 100;
+pub const DEFAULT_CHROME_OPACITY: u8 = 68;
+
 fn default_chrome_opacity() -> u8 {
-    84
+    DEFAULT_CHROME_OPACITY
 }
 
 fn deserialize_chrome_opacity<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     let opacity = i64::deserialize(deserializer)?;
-    Ok(opacity.clamp(60, 100) as u8)
+    Ok(opacity.clamp(i64::from(MIN_CHROME_OPACITY), i64::from(MAX_CHROME_OPACITY)) as u8)
 }
 
 fn default_language() -> String {
@@ -155,7 +162,9 @@ pub struct BrowserState {
     pub settings: AppSettings,
     pub next_tab_id: u64,
     /// Onglets fermés récemment `(url, title)`, le plus récent en dernier (max 20).
-    pub closed_tabs: Vec<(String, String)>,
+    pub closed_tabs: Vec<ClosedTab>,
+    pub split_groups: Vec<SplitGroup>,
+    next_split_group_id: u64,
 }
 
 impl BrowserState {
@@ -180,6 +189,8 @@ impl BrowserState {
             settings: AppSettings::default(),
             next_tab_id: base.max(1),
             closed_tabs: Vec::new(),
+            split_groups: Vec::new(),
+            next_split_group_id: 1,
         }
     }
 
@@ -244,11 +255,14 @@ impl BrowserState {
 
     /// Ferme un onglet. L'actif est remplacé par son voisin ; fermer le dernier ouvre un nouvel onglet.
     pub fn close_tab(&mut self, id: TabId, now_ms: u64) -> bool {
-        let Some(closed) = self.detach_tab(id, now_ms) else {
-            return false;
-        };
-        if InternalPage::from_url(&closed.url) != Some(InternalPage::NewTab) && !closed.url.is_empty() {
-            self.closed_tabs.push((closed.url, closed.title));
+        self.close_tab_with_details(id, now_ms).is_some()
+    }
+
+    fn close_tab_with_details(&mut self, id: TabId, now_ms: u64) -> Option<ClosedTab> {
+        let closed = self.detach_tab(id, now_ms)?;
+        let closed = (closed.url, closed.title);
+        if is_reopenable(&closed.0) {
+            self.closed_tabs.push(closed.clone());
             if self.closed_tabs.len() > 20 {
                 self.closed_tabs.remove(0);
             }
@@ -256,18 +270,30 @@ impl BrowserState {
         if self.tabs.is_empty() {
             self.open_new_tab(now_ms);
         }
-        true
+        Some(closed)
     }
 
     /// Retire un onglet pour le transférer vers une autre fenêtre.
     pub fn detach_tab(&mut self, id: TabId, now_ms: u64) -> Option<TabMeta> {
         let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let neighbor_in_group = self.split_membership(id).and_then(|(group, pane)| {
+            let panes = &self.split_groups[group].panes;
+            panes
+                .get(pane + 1)
+                .or_else(|| panes[..pane].last())
+                .copied()
+        });
+        self.remove_split_memberships(&[id]);
         let tab = self.tabs.remove(pos);
         if self.active_tab == Some(id) {
-            if let Some(neighbor) = self.tabs.get(pos.min(self.tabs.len().saturating_sub(1))) {
-                self.activate_tab(neighbor.id, now_ms);
-            } else {
-                self.active_tab = None;
+            let neighbor = neighbor_in_group.or_else(|| {
+                self.tabs
+                    .get(pos.min(self.tabs.len().saturating_sub(1)))
+                    .map(|t| self.tab_or_group_focus(t.id))
+            });
+            self.active_tab = None;
+            if let Some(neighbor) = neighbor {
+                self.activate_tab(neighbor, now_ms);
             }
         }
         Some(tab)
@@ -279,24 +305,33 @@ impl BrowserState {
         if self.tab(id).is_some() {
             return;
         }
-        let index = index.map_or(self.tabs.len(), |i| i.min(self.tabs.len()));
+        let index = index.map_or(self.tabs.len(), |i| {
+            self.split_tab_range(i.min(self.tabs.len())).start
+        });
         self.tabs.insert(index, meta);
         if activate || self.active_tab.is_none() {
             self.activate_tab(id, now_ms);
         }
     }
 
-    /// Change la position d'un onglet dans la fenêtre.
+    /// Change la position d'un onglet ou du groupe qui le contient dans la fenêtre.
     pub fn move_tab(&mut self, id: TabId, to_index: usize) -> bool {
         let Some(from_index) = self.tabs.iter().position(|t| t.id == id) else {
             return false;
         };
         let to_index = to_index.min(self.tabs.len().saturating_sub(1));
-        if from_index == to_index {
+        let source = self.split_tab_range(from_index);
+        if source.contains(&to_index) {
             return false;
         }
-        let tab = self.tabs.remove(from_index);
-        self.tabs.insert(to_index, tab);
+        let target = self.split_tab_range(to_index);
+        let destination = if to_index < source.start {
+            target.start
+        } else {
+            target.end - source.len()
+        };
+        let tabs: Vec<_> = self.tabs.drain(source).collect();
+        self.tabs.splice(destination..destination, tabs);
         true
     }
 
@@ -317,7 +352,7 @@ impl BrowserState {
         copy.created_at_ms = now_ms;
         copy.approx_ram_bytes = 0;
         copy.snapshot_path = None;
-        self.tabs.insert(pos + 1, copy);
+        self.tabs.insert(self.split_tab_range(pos).end, copy);
         self.active_tab = Some(new_id);
         Some(new_id)
     }
@@ -334,12 +369,13 @@ impl BrowserState {
                 kept.push(t);
             } else {
                 closed_ids.push(t.id);
-                if InternalPage::from_url(&t.url) != Some(InternalPage::NewTab) && !t.url.is_empty() {
+                if is_reopenable(&t.url) {
                     self.closed_tabs.push((t.url, t.title));
                 }
             }
         }
         self.tabs = kept;
+        self.remove_split_memberships(&closed_ids);
         let excess = self.closed_tabs.len().saturating_sub(20);
         self.closed_tabs.drain(..excess);
         self.activate_tab(keep_id, now_ms);
@@ -358,26 +394,41 @@ impl BrowserState {
         Some(id)
     }
 
-    fn activate_offset(&mut self, delta: isize, now_ms: u64) -> Option<TabId> {
-        let n = self.tabs.len() as isize;
-        let cur = self.active_tab.and_then(|a| self.tabs.iter().position(|t| t.id == a)).unwrap_or(0) as isize;
-        let id = self.tabs.get((cur + delta).rem_euclid(n.max(1)) as usize)?.id;
+    fn activate_offset(&mut self, forward: bool, now_ms: u64) -> Option<TabId> {
+        let current = self
+            .active_tab
+            .and_then(|a| self.tabs.iter().position(|t| t.id == a))
+            .unwrap_or(0);
+        let range = self.split_tab_range(current);
+        let next = if forward {
+            if range.end < self.tabs.len() {
+                range.end
+            } else {
+                0
+            }
+        } else {
+            range
+                .start
+                .checked_sub(1)
+                .unwrap_or_else(|| self.tabs.len().saturating_sub(1))
+        };
+        let id = self.tab_or_group_focus(self.tabs.get(next)?.id);
         self.activate_tab(id, now_ms).then_some(id)
     }
 
     /// Active l'onglet suivant (boucle au début).
     pub fn activate_next_tab(&mut self, now_ms: u64) -> Option<TabId> {
-        self.activate_offset(1, now_ms)
+        self.activate_offset(true, now_ms)
     }
 
     /// Active l'onglet précédent (boucle à la fin).
     pub fn activate_prev_tab(&mut self, now_ms: u64) -> Option<TabId> {
-        self.activate_offset(-1, now_ms)
+        self.activate_offset(false, now_ms)
     }
 
     /// Active le dernier onglet.
     pub fn activate_last_tab(&mut self, now_ms: u64) -> Option<TabId> {
-        let id = self.tabs.last()?.id;
+        let id = self.tab_or_group_focus(self.tabs.last()?.id);
         self.activate_tab(id, now_ms).then_some(id)
     }
 
@@ -387,11 +438,391 @@ impl BrowserState {
             return false;
         };
         t.last_active_ms = now_ms;
-        if matches!(t.lifecycle, Lifecycle::Throttled | Lifecycle::Hibernated | Lifecycle::Lazy) {
+        if matches!(
+            t.lifecycle,
+            Lifecycle::Throttled | Lifecycle::Hibernated | Lifecycle::Lazy
+        ) {
             t.lifecycle = Lifecycle::Live;
         }
         self.active_tab = Some(id);
+        if let Some((group, pane)) = self.split_membership(id) {
+            self.split_groups[group].active_pane = pane;
+        }
         true
+    }
+
+    pub fn split_group_for_tab(&self, tab: TabId) -> Option<&SplitGroup> {
+        self.split_membership(tab)
+            .map(|(group, _)| &self.split_groups[group])
+    }
+
+    pub fn active_split_group(&self) -> Option<&SplitGroup> {
+        self.split_group_for_tab(self.active_tab?)
+    }
+
+    pub fn visible_tabs(&self) -> Vec<TabId> {
+        self.active_split_group().map_or_else(
+            || self.active_tab.into_iter().collect(),
+            |group| group.panes.clone(),
+        )
+    }
+
+    pub fn activate_split_pane(&mut self, tab: TabId, now: u64) -> bool {
+        self.split_group_for_tab(tab).is_some() && self.activate_tab(tab, now)
+    }
+
+    pub fn set_active_split_layout(&mut self, layout: SplitLayout, now: u64) {
+        let Some(active) = self.active_tab else {
+            return;
+        };
+        let group = self.split_membership(active).map(|(index, _)| index);
+        let mut panes = group.map_or_else(
+            || vec![active],
+            |index| self.split_groups[index].panes.clone(),
+        );
+        let anchor = panes[0];
+        if layout == SplitLayout::Single {
+            if let Some(index) = group {
+                self.split_groups.remove(index);
+                self.remove_split_pickers(&panes);
+                let focus = self
+                    .tab(active)
+                    .map(|tab| tab.id)
+                    .or_else(|| panes.into_iter().find(|&pane| self.tab(pane).is_some()))
+                    .or_else(|| self.tabs.first().map(|tab| self.tab_or_group_focus(tab.id)));
+                if let Some(focus) = focus {
+                    self.activate_tab(focus, now);
+                } else {
+                    self.open_new_tab(now);
+                }
+            }
+            return;
+        }
+
+        let count = layout.pane_count();
+        let mut focus = active;
+        if count > panes.len() {
+            let first_new = panes.len();
+            panes.resize_with(count, || {
+                self.insert_tab(InputIntent::Internal(InternalPage::SplitPicker), now)
+            });
+            focus = panes[first_new];
+        } else if count < panes.len() {
+            if !panes[..count].contains(&active) {
+                let active_index = panes.iter().position(|&pane| pane == active).unwrap();
+                panes.swap(count - 1, active_index);
+            }
+            let discarded = panes.split_off(count);
+            self.remove_split_pickers(&discarded);
+        }
+        self.place_split_group(group, layout, panes, anchor, focus, now);
+    }
+
+    pub fn split_tabs_together(
+        &mut self,
+        tabs: &[TabId],
+        layout: Option<SplitLayout>,
+        now: u64,
+    ) -> Option<SplitGroupId> {
+        let layout = match (layout, tabs.len()) {
+            (None, 2) => SplitLayout::TwoColumns,
+            (None, 3) => SplitLayout::ThreeColumns,
+            (None, 4) => SplitLayout::GridFour,
+            (Some(layout), count) if layout.is_split() && layout.pane_count() == count => layout,
+            _ => return None,
+        };
+        for (index, &tab) in tabs.iter().enumerate() {
+            if tabs[..index].contains(&tab) || self.tab(tab).is_none() {
+                return None;
+            }
+        }
+        let first = self.tabs.iter().position(|tab| tabs.contains(&tab.id))?;
+        let anchor = self.tabs[self.split_tab_range(first).start].id;
+        let focus = self
+            .active_tab
+            .filter(|tab| tabs.contains(tab))
+            .unwrap_or(tabs[0]);
+        self.remove_split_memberships(tabs);
+        Some(self.place_split_group(None, layout, tabs.to_vec(), anchor, focus, now))
+    }
+
+    pub fn split_tab_with_active(
+        &mut self,
+        dragged_or_other: TabId,
+        partner: TabId,
+        edge: SplitEdge,
+        now: u64,
+    ) -> Option<SplitGroupId> {
+        if dragged_or_other == partner
+            || self.tab(dragged_or_other).is_none()
+            || self.tab(partner).is_none()
+        {
+            return None;
+        }
+        let mut panes = self
+            .split_group_for_tab(partner)
+            .map_or_else(|| vec![partner], |group| group.panes.clone());
+        let layout = match (panes.len(), edge) {
+            (1, SplitEdge::Bottom) => SplitLayout::TwoRows,
+            (1, _) => SplitLayout::TwoColumns,
+            (2, SplitEdge::Bottom) => SplitLayout::OnePlusTwo,
+            (2, _) => SplitLayout::ThreeColumns,
+            (3, _) => SplitLayout::GridFour,
+            _ => return None,
+        };
+        if panes.contains(&dragged_or_other) {
+            return None;
+        }
+        let anchor = panes[0];
+        if edge == SplitEdge::Left {
+            panes.insert(0, dragged_or_other);
+        } else {
+            panes.push(dragged_or_other);
+        }
+        let focus = self
+            .active_tab
+            .filter(|tab| panes.contains(tab))
+            .unwrap_or(partner);
+        self.remove_split_memberships(&[dragged_or_other]);
+        let group = self.split_membership(partner).map(|(index, _)| index);
+        Some(self.place_split_group(group, layout, panes, anchor, focus, now))
+    }
+
+    pub fn replace_split_pane_with_tab(
+        &mut self,
+        picker_tab: TabId,
+        chosen_tab: TabId,
+        now: u64,
+    ) -> bool {
+        if picker_tab == chosen_tab
+            || self.tab(chosen_tab).is_none()
+            || self.split_group_for_tab(picker_tab).is_none()
+            || !self.is_split_picker(picker_tab)
+        {
+            return false;
+        }
+        self.remove_split_memberships(&[chosen_tab]);
+        if let Some((group, pane)) = self.split_membership(picker_tab) {
+            self.split_groups[group].panes[pane] = chosen_tab;
+        }
+        self.place_split_panes(&[chosen_tab], picker_tab);
+        self.tabs.retain(|tab| tab.id != picker_tab);
+        self.activate_tab(chosen_tab, now)
+    }
+
+    pub fn swap_split_pane_next(&mut self, tab: TabId) -> bool {
+        let Some((group, pane)) = self.split_membership(tab) else {
+            return false;
+        };
+        let group = &mut self.split_groups[group];
+        let next = (pane + 1) % group.panes.len();
+        let start = self
+            .tabs
+            .iter()
+            .position(|tab| tab.id == group.panes[0])
+            .unwrap();
+        group.panes.swap(pane, next);
+        group.active_pane = match group.active_pane {
+            index if index == pane => next,
+            index if index == next => pane,
+            index => index,
+        };
+        self.tabs.swap(start + pane, start + next);
+        true
+    }
+
+    pub fn cycle_active_split_pane(&mut self, delta: isize, now: u64) -> Option<TabId> {
+        let group = self.active_split_group()?;
+        let count = group.panes.len() as isize;
+        let pane = (group.active_pane as isize + delta.rem_euclid(count)) % count;
+        let tab = group.panes[pane as usize];
+        self.activate_split_pane(tab, now).then_some(tab)
+    }
+
+    pub fn detach_split_pane(&mut self, tab: TabId, now: u64) -> bool {
+        let Some(group) = self.split_group_for_tab(tab) else {
+            return false;
+        };
+        let last = *group.panes.last().unwrap();
+        self.remove_split_memberships(&[tab]);
+        if tab != last {
+            let from = self.tabs.iter().position(|meta| meta.id == tab).unwrap();
+            let to = self.tabs.iter().position(|meta| meta.id == last).unwrap();
+            let detached = self.tabs.remove(from);
+            self.tabs.insert(to, detached);
+        }
+        if self.active_tab == Some(tab) {
+            self.activate_tab(tab, now);
+        }
+        true
+    }
+
+    pub fn close_split_pane(&mut self, tab: TabId, now: u64) -> Option<ClosedTab> {
+        self.split_group_for_tab(tab)?;
+        self.close_tab_with_details(tab, now)
+    }
+
+    pub fn set_split_ratios(&mut self, group_id: SplitGroupId, primary: f32, secondary: f32) {
+        if let Some(group) = self
+            .split_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+        {
+            let (default_p, default_s) = equalize_ratios(group.layout);
+            let clamp = |ratio: f32, fallback| {
+                if ratio.is_nan() {
+                    fallback
+                } else {
+                    ratio.clamp(0.0, 1.0)
+                }
+            };
+            group.primary_ratio = clamp(primary, default_p);
+            group.secondary_ratio = clamp(secondary, default_s);
+            if group.layout == SplitLayout::ThreeColumns {
+                group.secondary_ratio = group.secondary_ratio.max(group.primary_ratio);
+            }
+        }
+    }
+
+    pub fn equalize_split_group(&mut self, group_id: SplitGroupId) {
+        if let Some(group) = self
+            .split_groups
+            .iter_mut()
+            .find(|group| group.id == group_id)
+        {
+            (group.primary_ratio, group.secondary_ratio) = equalize_ratios(group.layout);
+        }
+    }
+
+    fn split_membership(&self, tab: TabId) -> Option<(usize, usize)> {
+        self.split_groups
+            .iter()
+            .enumerate()
+            .find_map(|(group, split)| {
+                split
+                    .panes
+                    .iter()
+                    .position(|&pane| pane == tab)
+                    .map(|pane| (group, pane))
+            })
+    }
+
+    fn split_tab_range(&self, index: usize) -> Range<usize> {
+        if let Some((group, pane)) = self
+            .tabs
+            .get(index)
+            .and_then(|tab| self.split_membership(tab.id))
+        {
+            let start = index - pane;
+            start..start + self.split_groups[group].panes.len()
+        } else {
+            index..index + 1
+        }
+    }
+
+    fn tab_or_group_focus(&self, tab: TabId) -> TabId {
+        self.split_group_for_tab(tab)
+            .map_or(tab, |group| group.panes[group.active_pane])
+    }
+
+    fn is_tab_visible(&self, tab: TabId) -> bool {
+        self.active_tab == Some(tab)
+            || self
+                .active_split_group()
+                .is_some_and(|group| group.panes.contains(&tab))
+    }
+
+    fn is_split_picker(&self, tab: TabId) -> bool {
+        self.tab(tab).is_some_and(|meta| {
+            InternalPage::from_url(&meta.url) == Some(InternalPage::SplitPicker)
+        })
+    }
+
+    fn remove_split_pickers(&mut self, panes: &[TabId]) {
+        self.tabs.retain(|tab| {
+            !panes.contains(&tab.id)
+                || InternalPage::from_url(&tab.url) != Some(InternalPage::SplitPicker)
+        });
+    }
+
+    fn remove_split_memberships(&mut self, tabs: &[TabId]) {
+        self.split_groups.retain_mut(|group| {
+            let count = group.panes.len();
+            let active_index = group.panes[..group.active_pane]
+                .iter()
+                .filter(|tab| !tabs.contains(tab))
+                .count();
+            group.panes.retain(|tab| !tabs.contains(tab));
+            if group.panes.len() < 2 {
+                return false;
+            }
+            if group.panes.len() != count {
+                group.layout = if group.panes.len() == 3 {
+                    SplitLayout::OnePlusTwo
+                } else {
+                    SplitLayout::TwoColumns
+                };
+                (group.primary_ratio, group.secondary_ratio) = equalize_ratios(group.layout);
+                group.active_pane = active_index.min(group.panes.len() - 1);
+            }
+            true
+        });
+    }
+
+    fn place_split_panes(&mut self, panes: &[TabId], anchor: TabId) {
+        let mut start = self.tabs.iter().position(|tab| tab.id == anchor).unwrap();
+        let mut ordered = Vec::with_capacity(panes.len());
+        for pane in panes {
+            let position = self.tabs.iter().position(|tab| tab.id == *pane).unwrap();
+            if position < start {
+                start -= 1;
+            }
+            ordered.push(self.tabs.remove(position));
+        }
+        self.tabs.splice(start..start, ordered);
+    }
+
+    fn place_split_group(
+        &mut self,
+        index: Option<usize>,
+        layout: SplitLayout,
+        panes: Vec<TabId>,
+        anchor: TabId,
+        focus: TabId,
+        now: u64,
+    ) -> SplitGroupId {
+        self.place_split_panes(&panes, anchor);
+        let active_pane = panes.iter().position(|&tab| tab == focus).unwrap();
+        let id = if let Some(index) = index {
+            let group = &mut self.split_groups[index];
+            if group.layout != layout {
+                group.layout = layout;
+                (group.primary_ratio, group.secondary_ratio) = equalize_ratios(layout);
+            }
+            group.panes = panes;
+            group.active_pane = active_pane;
+            group.id
+        } else {
+            let id = loop {
+                let id = SplitGroupId(self.next_split_group_id);
+                self.next_split_group_id = self.next_split_group_id.wrapping_add(1).max(1);
+                if !self.split_groups.iter().any(|group| group.id == id) {
+                    break id;
+                }
+            };
+            let (primary_ratio, secondary_ratio) = equalize_ratios(layout);
+            self.split_groups.push(SplitGroup {
+                id,
+                layout,
+                panes,
+                primary_ratio,
+                secondary_ratio,
+                active_pane,
+            });
+            id
+        };
+        self.activate_tab(focus, now);
+        id
     }
 
     /// Navigue l'onglet actif selon la saisie ; renvoie l'intention résolue.
@@ -508,12 +939,11 @@ impl BrowserState {
     }
 
     pub fn mark_tab_throttled(&mut self, id: TabId) -> bool {
-        self.set_lifecycle(id, Lifecycle::Throttled)
+        !self.is_tab_visible(id) && self.set_lifecycle(id, Lifecycle::Throttled)
     }
 
     pub fn mark_tab_hibernated(&mut self, id: TabId) -> bool {
-        // L'onglet actif et les onglets Native ne s'hibernent jamais.
-        if self.active_tab == Some(id) {
+        if self.is_tab_visible(id) {
             return false;
         }
         match self.tab_mut(id) {
@@ -552,8 +982,20 @@ fn internal_title(p: InternalPage) -> &'static str {
         InternalPage::Downloads => "Téléchargements",
         InternalPage::Import => "Importer",
         InternalPage::Welcome => "Bienvenue",
+        InternalPage::SplitPicker => "Nouveau panneau",
     }
 }
+
+fn is_reopenable(url: &str) -> bool {
+    !url.is_empty()
+        && !matches!(
+            InternalPage::from_url(url),
+            Some(InternalPage::NewTab | InternalPage::SplitPicker)
+        )
+}
+
+#[cfg(test)]
+mod split_tests;
 
 #[cfg(test)]
 mod tests {
@@ -626,7 +1068,7 @@ mod tests {
         assert!(!s.settings.compact_hint_dismissed);
         assert_eq!(s.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
         assert!(s.settings.chrome_translucent);
-        assert_eq!(s.settings.chrome_opacity, 84);
+        assert_eq!(s.settings.chrome_opacity, DEFAULT_CHROME_OPACITY);
     }
 
     #[test]
@@ -664,7 +1106,7 @@ mod tests {
             show_bookmarks_bar: false,
             bookmarks_bar_mode: BookmarksBarMode::Never,
             chrome_translucent: false,
-            chrome_opacity: 60,
+            chrome_opacity: MIN_CHROME_OPACITY,
             show_newtab_shortcuts: false,
             newtab_tinted_bg: true,
             ..expected.clone()
@@ -903,6 +1345,8 @@ mod tests {
     fn lifecycle_marks() {
         let mut s = BrowserState::new_with_defaults(0);
         let a = s.open_url_in_new_tab("a.com", 1);
+        assert!(!s.mark_tab_throttled(a));
+        s.open_new_tab(2);
         assert!(s.mark_tab_throttled(a));
         assert_eq!(s.tab(a).unwrap().lifecycle, Lifecycle::Throttled);
         assert!(s.mark_tab_live(a));

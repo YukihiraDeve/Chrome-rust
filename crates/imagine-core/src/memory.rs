@@ -44,9 +44,20 @@ pub fn evaluate_memory_policy(
     pressure: MemoryPressure,
     policy: &MemoryPolicy,
 ) -> Vec<MemoryAction> {
+    evaluate_memory_policy_with_visible(tabs, active_tab.as_slice(), now_ms, pressure, policy)
+}
+
+pub fn evaluate_memory_policy_with_visible(
+    tabs: &[TabMeta],
+    visible_tabs: &[TabId],
+    now_ms: u64,
+    pressure: MemoryPressure,
+    policy: &MemoryPolicy,
+) -> Vec<MemoryAction> {
     let critical = pressure == MemoryPressure::Critical;
+    let max_live = policy.max_live_webviews.max(visible_tabs.len() + 1);
     let eligible_for_hibernate = |t: &TabMeta| -> bool {
-        if Some(t.id) == active_tab || t.engine == EngineKind::Native || t.protection.pip {
+        if visible_tabs.contains(&t.id) || t.engine == EngineKind::Native || t.protection.pip {
             return false;
         }
         let p = &t.protection;
@@ -58,7 +69,7 @@ pub fn evaluate_memory_policy(
         }
     };
     let eligible_for_throttle = |t: &TabMeta| -> bool {
-        Some(t.id) != active_tab
+        !visible_tabs.contains(&t.id)
             && t.engine == EngineKind::WebView
             && t.lifecycle == Lifecycle::Live
             && !t.protection.audio_playing
@@ -84,13 +95,13 @@ pub fn evaluate_memory_policy(
     let live_total = tabs.iter().filter(|t| t.engine == EngineKind::WebView && is_live(t)).count();
     let already = hibernate.len();
     let remaining = live_total.saturating_sub(already);
-    if remaining > policy.max_live_webviews {
+    if remaining > max_live {
         let mut cands: Vec<&TabMeta> = tabs
             .iter()
             .filter(|t| t.engine == EngineKind::WebView && is_live(t) && eligible_for_hibernate(t) && !hibernate.contains(&t.id))
             .collect();
         cands.sort_by_key(|t| (t.last_active_ms, t.id));
-        let excess = remaining - policy.max_live_webviews;
+        let excess = remaining - max_live;
         hibernate.extend(cands.into_iter().take(excess).map(|t| t.id));
     }
 
@@ -212,6 +223,37 @@ mod tests {
         native.engine = EngineKind::Native;
         let tabs = [tab(1, Lifecycle::Live, 0), native];
         assert!(run(&tabs, Some(1), MemoryPressure::Critical).is_empty());
+    }
+
+    #[test]
+    fn visible_panes_are_never_hibernated_or_throttled() {
+        let tabs = [tab(1, Lifecycle::Live, NOW), tab(2, Lifecycle::Live, 0), tab(3, Lifecycle::Live, 0)];
+        assert_eq!(
+            evaluate_memory_policy_with_visible(
+                &tabs, &[TabId(1), TabId(2)], NOW, MemoryPressure::Critical, &MemoryPolicy::default(),
+            ),
+            vec![MemoryAction::Hibernate(TabId(3))],
+        );
+        let policy = MemoryPolicy {
+            hibernate_on_os_pressure: false,
+            hibernate_after_ms: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_memory_policy_with_visible(&tabs, &[TabId(1), TabId(2)], NOW, MemoryPressure::Critical, &policy),
+            vec![MemoryAction::Throttle(TabId(3))],
+        );
+    }
+
+    #[test]
+    fn live_cap_reserves_a_slot_beyond_the_visible_panes() {
+        let tabs: Vec<_> = (1..=6).map(|id| tab(id, Lifecycle::Live, NOW - 10_000 - id)).collect();
+        assert_eq!(
+            evaluate_memory_policy_with_visible(
+                &tabs, &[TabId(1), TabId(2), TabId(3), TabId(4)], NOW, MemoryPressure::Normal, &MemoryPolicy::default(),
+            ),
+            vec![MemoryAction::Throttle(TabId(5)), MemoryAction::Hibernate(TabId(6))],
+        );
     }
 
     #[test]

@@ -18,7 +18,16 @@ impl FloatingRegion {
     /// Teste si `(px, py)` (coordonnées logiques top-down) se trouve à l'intérieur
     /// du rectangle arrondi.
     pub fn contains_point(&self, px: f32, py: f32) -> bool {
-        if self.width <= 0.0 || self.height <= 0.0 {
+        if !px.is_finite()
+            || !py.is_finite()
+            || !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || !self.radius.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
             return false;
         }
         let x1 = self.x + self.width;
@@ -26,12 +35,18 @@ impl FloatingRegion {
         if px < self.x || px > x1 || py < self.y || py > y1 {
             return false;
         }
-        let r = self.radius.clamp(0.0, (self.width * 0.5).min(self.height * 0.5));
+        let max_r = (self.width * 0.5).min(self.height * 0.5).max(0.0);
+        let r = self.radius.max(0.0).min(max_r);
         if r <= 0.0 {
             return true;
         }
-        let cx = px.clamp(self.x + r, x1 - r);
-        let cy = py.clamp(self.y + r, y1 - r);
+        // À rayon maximal, l'arrondi peut inverser les bornes d'un ULP.
+        let ix0 = self.x + r;
+        let ix1 = (x1 - r).max(ix0);
+        let iy0 = self.y + r;
+        let iy1 = (y1 - r).max(iy0);
+        let cx = px.clamp(ix0, ix1);
+        let cy = py.clamp(iy0, iy1);
         let dx = px - cx;
         let dy = py - cy;
         dx * dx + dy * dy <= r * r
@@ -897,6 +912,45 @@ mod tests {
         assert!(!pill.contains_point(119.0, 39.0));
         // Juste à l'intérieur du quart de cercle supérieur gauche (6, 6) : dist² = 14² + 14² = 392 <= 400
         assert!(pill.contains_point(6.0, 6.0));
+    }
+
+    #[test]
+    fn contains_point_no_panic_on_ulp_rounding() {
+        let pill = FloatingRegion {
+            x: 0.0,
+            y: 11.471621,
+            width: 300.0,
+            height: 36.0,
+            radius: 18.0,
+        };
+        assert!(pill.contains_point(150.0, 29.47));
+        assert!(pill.contains_point(5.0, 20.0));
+
+        for step in 0..=10_000 {
+            let tabs_anim = step as f32 * 1e-4;
+            let y = 10.0 + 36.0 * tabs_anim;
+            let pill = FloatingRegion { y, ..pill };
+            assert!(pill.contains_point(150.0, y + 18.0));
+            assert!(!pill.contains_point(0.0, y));
+        }
+
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(!pill.contains_point(invalid, 29.47));
+            assert!(!pill.contains_point(150.0, invalid));
+            for region in [
+                FloatingRegion { x: invalid, ..pill },
+                FloatingRegion { y: invalid, ..pill },
+                FloatingRegion { width: invalid, ..pill },
+                FloatingRegion { height: invalid, ..pill },
+                FloatingRegion { radius: invalid, ..pill },
+            ] {
+                assert!(!region.contains_point(150.0, 29.47));
+            }
+        }
+        for size in [0.0, -1.0] {
+            assert!(!FloatingRegion { width: size, ..pill }.contains_point(0.0, 29.47));
+            assert!(!FloatingRegion { height: size, ..pill }.contains_point(150.0, pill.y));
+        }
     }
 
     #[test]

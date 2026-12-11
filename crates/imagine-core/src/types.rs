@@ -47,6 +47,75 @@ impl UpdateStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
+/// URL et titre d'un onglet fermé.
+pub type ClosedTab = (String, String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SplitGroupId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SplitLayout {
+    #[default]
+    Single,
+    TwoColumns,
+    TwoRows,
+    ThreeColumns,
+    OnePlusTwo,
+    GridFour,
+}
+
+impl SplitLayout {
+    pub const ALL: [Self; 6] = [
+        Self::Single,
+        Self::TwoColumns,
+        Self::TwoRows,
+        Self::ThreeColumns,
+        Self::OnePlusTwo,
+        Self::GridFour,
+    ];
+
+    pub fn pane_count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::TwoColumns | Self::TwoRows => 2,
+            Self::ThreeColumns | Self::OnePlusTwo => 3,
+            Self::GridFour => 4,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Une page",
+            Self::TwoColumns => "2 colonnes",
+            Self::TwoRows => "2 lignes",
+            Self::ThreeColumns => "3 colonnes",
+            Self::OnePlusTwo => "1 + 2",
+            Self::GridFour => "Grille de 4",
+        }
+    }
+
+    pub fn is_split(self) -> bool {
+        self != Self::Single
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitEdge {
+    Left,
+    Right,
+    Bottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitGroup {
+    pub id: SplitGroupId,
+    pub layout: SplitLayout,
+    pub panes: Vec<TabId>,
+    pub primary_ratio: f32,
+    pub secondary_ratio: f32,
+    pub active_pane: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EngineKind {
     Native,
@@ -329,6 +398,7 @@ pub enum InternalPage {
     Downloads,
     Import,
     Welcome,
+    SplitPicker,
 }
 
 impl InternalPage {
@@ -343,6 +413,7 @@ impl InternalPage {
             InternalPage::Downloads => "imagine://downloads",
             InternalPage::Import => "imagine://import",
             InternalPage::Welcome => "imagine://welcome",
+            InternalPage::SplitPicker => "imagine://split-picker",
         }
     }
 
@@ -358,6 +429,7 @@ impl InternalPage {
             "imagine://downloads" => Some(InternalPage::Downloads),
             "imagine://import" => Some(InternalPage::Import),
             "imagine://welcome" => Some(InternalPage::Welcome),
+            "imagine://split-picker" => Some(InternalPage::SplitPicker),
             _ => None,
         }
     }
@@ -595,6 +667,7 @@ mod tests {
             InternalPage::Downloads,
             InternalPage::Import,
             InternalPage::Welcome,
+            InternalPage::SplitPicker,
         ] {
             assert_eq!(InternalPage::from_url(p.url()), Some(p));
         }
@@ -631,6 +704,16 @@ mod tests {
             LayoutMode::ALL.map(LayoutMode::is_horizontal),
             [true, true, false],
         );
+    }
+
+    #[test]
+    fn split_layouts_match_the_available_choices() {
+        assert_eq!(
+            SplitLayout::ALL.map(SplitLayout::label),
+            ["Une page", "2 colonnes", "2 lignes", "3 colonnes", "1 + 2", "Grille de 4"],
+        );
+        assert_eq!(SplitLayout::ALL.map(SplitLayout::pane_count), [1, 2, 2, 3, 3, 4]);
+        assert_eq!(SplitLayout::ALL.map(SplitLayout::is_split), [false, true, true, true, true, true]);
     }
 
     #[test]

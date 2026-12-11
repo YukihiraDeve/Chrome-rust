@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 
-use imagine_core::{Bookmark, BrowserState, TabId, BOOKMARKS_BAR_FOLDER_ID};
+use imagine_core::{Bookmark, BrowserState, SplitEdge, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
 use imagine_ui::layout::BOOKMARK_BAR_GAP;
 use imagine_ui::{BookmarkDragPreview, BookmarkDragSurface, FrameOutput, BOOKMARK_MANAGER_ROW_H};
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::window::Window;
+
+pub const DETACH_MARGIN: f32 = 28.0;
 
 pub(super) enum DragKind {
     Tab(TabId),
@@ -21,7 +23,10 @@ pub(super) struct PointerDrag {
     start: (f32, f32),
     pub moved: bool,
     pub cancelled: bool,
+    pub split_partner: Option<TabId>,
+    pub source_active_tab: Option<TabId>,
     pub live_detached: Option<LiveDetachedWindow>,
+    last_tab_cursor: Option<ScreenPoint>,
 }
 
 impl PointerDrag {
@@ -32,7 +37,10 @@ impl PointerDrag {
             start,
             moved: false,
             cancelled: false,
+            split_partner: None,
+            source_active_tab: None,
             live_detached: None,
+            last_tab_cursor: None,
         }
     }
 
@@ -47,6 +55,20 @@ impl PointerDrag {
             DragKind::UrlBadge { .. } => distance >= 6.0,
             DragKind::Bookmark { .. } => distance > 6.0,
         };
+    }
+
+    pub fn record_cursor(&mut self, screen: ScreenPoint) -> bool {
+        if !matches!(self.kind, DragKind::Tab(_)) {
+            return true;
+        }
+        // AppKit et winit peuvent arrondir différemment le même point global.
+        if self.last_tab_cursor.is_some_and(|last| {
+            (last.x - screen.x).abs() < 1.0 / 64.0 && (last.y - screen.y).abs() < 1.0 / 64.0
+        }) {
+            return false;
+        }
+        self.last_tab_cursor = Some(screen);
+        true
     }
 }
 
@@ -112,8 +134,61 @@ pub(super) fn contains(rect: Rect, (x, y): (f32, f32)) -> bool {
     x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
 }
 
-pub(super) fn vertically_outside(bar: Rect, y: f32) -> bool {
-    (bar.y - y).max(y - (bar.y + bar.height)) > 28.0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabDrop {
+    Reorder(usize),
+    Transfer { window_key: u32, index: usize },
+    Split(SplitEdge),
+    Detach,
+    External,
+}
+
+pub(super) fn classify_tab_drop(
+    (width, height): (f32, f32),
+    content: Option<Rect>,
+    tab_row_bottom: f32,
+    reorder: Option<usize>,
+    (x, y): (f32, f32),
+) -> Option<TabDrop> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    if let Some(index) = reorder {
+        return Some(TabDrop::Reorder(index));
+    }
+    if x < -DETACH_MARGIN || x > width + DETACH_MARGIN
+        || y < -DETACH_MARGIN || y > height + DETACH_MARGIN
+    {
+        return Some(TabDrop::Detach);
+    }
+    if y < tab_row_bottom {
+        return None;
+    }
+    let content = content.filter(|rect| rect.width > 0.0 && rect.height > 0.0)?;
+    let x = (x - content.x).max(0.0).min(content.width);
+    let y = (y - content.y).max(0.0).min(content.height);
+    let edge = if x <= content.width * 0.24 {
+        SplitEdge::Left
+    } else if x >= content.width * 0.76 {
+        SplitEdge::Right
+    } else if y >= content.height * 0.75 {
+        SplitEdge::Bottom
+    } else {
+        return None;
+    };
+    Some(TabDrop::Split(edge))
+}
+
+pub(super) fn split_partner(browser: &BrowserState, tab: TabId) -> Option<TabId> {
+    let eligible = |id| id != tab && browser.split_group_for_tab(id).is_none_or(|group| {
+        group.panes.len() < 4 && !group.panes.contains(&tab)
+    });
+    if let Some(active) = browser.active_tab.filter(|&active| active != tab) {
+        return Some(active);
+    }
+    let index = browser.tabs.iter().position(|meta| meta.id == tab)?;
+    browser.tabs.iter().enumerate().filter(|(_, meta)| eligible(meta.id))
+        .min_by_key(|(i, _)| i.abs_diff(index)).map(|(_, meta)| meta.id)
 }
 
 /// Renvoie l'index dans la liste complète, en excluant l'onglet déplacé lors d'un réordonnancement.
@@ -333,9 +408,13 @@ impl WindowBounds {
     }
 
     pub fn grab_offset(self, outer: PhysicalPosition<i32>, (x, y): (f32, f32)) -> (f64, f64) {
-        let global = self.screen(PhysicalPosition::new(f64::from(x) * self.scale, f64::from(y) * self.scale));
+        let global = self.screen_from_logical((x, y));
         let outer = ScreenPoint::from_physical_position_at_scale(outer, self.desktop_scale);
         (global.x - outer.x, global.y - outer.y)
+    }
+
+    pub fn screen_from_logical(self, (x, y): (f32, f32)) -> ScreenPoint {
+        self.screen(LogicalPosition::new(f64::from(x), f64::from(y)).to_physical(self.scale))
     }
 
     pub fn screen(self, local: PhysicalPosition<f64>) -> ScreenPoint {
@@ -357,7 +436,12 @@ impl WindowBounds {
         (p.x, p.y)
     }
 
-    fn hit(self, screen: ScreenPoint) -> bool {
+    pub fn logical_size(self) -> (f32, f32) {
+        let size = self.size.to_logical::<f32>(self.scale);
+        (size.width, size.height)
+    }
+
+    pub fn hit(self, screen: ScreenPoint) -> bool {
         let p = self.local_physical(screen);
         p.x >= 0.0
             && p.x < f64::from(self.size.width)
@@ -700,10 +784,72 @@ mod tests {
         tab.update_distance((8.0, 0.0));
         tab.update_distance((0.0, 0.0));
         assert!(tab.moved);
-        let bar = rect(10.0, 40.0, 200.0, 40.0);
-        assert!(!vertically_outside(bar, 12.0));
-        assert!(!vertically_outside(bar, 108.0));
-        assert!(vertically_outside(bar, 11.0));
-        assert!(vertically_outside(bar, 109.0));
+
+        let drop = |y| classify_tab_drop((200.0, 140.0), None, 38.0, None, (100.0, y));
+        assert_eq!(drop(-DETACH_MARGIN), None);
+        assert_eq!(drop(140.0 + DETACH_MARGIN), None);
+        assert_eq!(drop(-DETACH_MARGIN - 1.0), Some(TabDrop::Detach));
+        assert_eq!(drop(140.0 + DETACH_MARGIN + 1.0), Some(TabDrop::Detach));
+    }
+
+    #[test]
+    fn classify_tab_drop_splits_within_the_margin_and_detaches_beyond_it() {
+        let drop = |point| {
+            let content = rect(0.0, 0.0, 200.0, 140.0);
+            classify_tab_drop((200.0, 140.0), Some(content), 38.0, None, point)
+        };
+        for offset in [1.0, 10.0, 20.0, DETACH_MARGIN] {
+            for (point, edge) in [
+                ((-offset, 60.0), SplitEdge::Left),
+                ((200.0 + offset, 60.0), SplitEdge::Right),
+                ((100.0, 140.0 + offset), SplitEdge::Bottom),
+            ] {
+                assert_eq!(drop(point), Some(TabDrop::Split(edge)), "{point:?}");
+            }
+        }
+        for point in [(-35.0, 60.0), (235.0, 60.0), (100.0, 175.0), (100.0, -35.0)] {
+            assert_eq!(drop(point), Some(TabDrop::Detach), "{point:?}");
+        }
+    }
+
+    #[test]
+    fn classify_tab_drop_leaves_the_center_and_tab_row_margins_unclaimed() {
+        let content = rect(0.0, 0.0, 200.0, 140.0);
+        let tab_row_bottom = imagine_ui::layout::TAB_BAR_H;
+        let at = |point, reorder| {
+            classify_tab_drop((200.0, 140.0), Some(content), tab_row_bottom, reorder, point)
+        };
+        assert_eq!(at((185.0, 20.0), None), None);
+        assert_eq!(at((215.0, 20.0), None), None);
+        assert_eq!(at((100.0, 70.0), None), None);
+        assert_eq!(at((185.0, 20.0), Some(2)), Some(TabDrop::Reorder(2)));
+        assert_eq!(at((152.0, tab_row_bottom), None), Some(TabDrop::Split(SplitEdge::Right)));
+        assert_eq!(at((48.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Left)));
+        assert_eq!(at((100.0, 105.0), None), Some(TabDrop::Split(SplitEdge::Bottom)));
+        assert_eq!(at((100.0, 104.0), None), None);
+    }
+
+    #[test]
+    fn tab_drag_processes_each_cursor_position_once() {
+        let mut drag = PointerDrag::new(1, (0.0, 0.0), DragKind::Tab(TabId(1)));
+        let cursor = ScreenPoint::from_global((320.0, 80.0));
+        assert!(drag.record_cursor(cursor));
+        assert!(!drag.record_cursor(cursor));
+        assert!(!drag.record_cursor(ScreenPoint::from_global((320.001, 80.0))));
+        assert!(drag.record_cursor(ScreenPoint::from_global((319.5, 80.0))));
+        assert!(drag.record_cursor(cursor));
+    }
+
+    #[test]
+    fn split_partner_prefers_the_previous_active_tab_then_a_neighbor() {
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        let first = browser.open_new_tab(0);
+        let second = browser.open_new_tab(0);
+        let third = browser.open_new_tab(0);
+        assert_eq!(split_partner(&browser, first), Some(third));
+        assert_eq!(split_partner(&browser, third), Some(second));
+        browser.split_tabs_together(&[second, third], None, 1);
+        assert_eq!(split_partner(&browser, second), Some(third));
+        assert_eq!(split_partner(&browser, third), Some(first));
     }
 }

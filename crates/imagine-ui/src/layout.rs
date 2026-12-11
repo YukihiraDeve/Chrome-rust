@@ -1,11 +1,12 @@
 //! Composition d'une frame : chrome (onglets, barre d'outils / sidebar), page, overlay.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use imagine_core::{
     extract_monogram, split_display_url, Bookmark, BookmarkFolder, BrowserState, DownloadItem, EngineKind, InternalPage,
     LayoutMode, Lifecycle, PasswordMeta, PipCorner, PipDragMode, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
-    OTHER_BOOKMARKS_FOLDER_ID,
+    MAX_CHROME_OPACITY, MIN_CHROME_OPACITY, OTHER_BOOKMARKS_FOLDER_ID, SplitDividerKind, SplitEdge, SplitGroup,
 };
 use imagine_engine::{Rect, ReaderDocument};
 use imagine_gpu::{Color, DrawList, FontWeight, Quad, QuadIcon, TextAlign, TextSpan};
@@ -15,7 +16,7 @@ use imagine_search::HistoryEntry;
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
 use crate::state::{BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction, UiState, DEFAULT_PIP_ASPECT};
 use crate::theme::ThemePalette;
-use crate::{customize, menu, omnibox, pages};
+use crate::{customize, menu, omnibox, pages, split_ui};
 
 pub const TAB_BAR_H: f32 = 38.0;
 pub const TOOLBAR_H: f32 = 44.0;
@@ -24,6 +25,8 @@ pub const SIDEBAR_W: f32 = 240.0;
 pub const MAC_TRAFFIC_LIGHTS_W: f32 = 88.0;
 pub const COMPACT_TOP_SAFE_H: f32 = 56.0;
 pub const COMPACT_TOP_EDGE_TRIGGER_H: f32 = 6.0;
+pub const SPLIT_PANE_HEADER_H: f32 = 48.0;
+pub const SPLIT_PANE_PAD: f32 = 6.0;
 const WIN_BTN_H: f32 = 38.0;
 const WIN_BTN_V: f32 = 38.0;
 const PROGRESS_H: f32 = 2.5;
@@ -62,6 +65,8 @@ pub struct RenderInput<'a> {
     pub platform: PlatformChrome,
     pub memory: MemorySnapshot,
     pub reader_doc: Option<&'a ReaderDocument>,
+    pub pane_reader_docs: &'a [(TabId, &'a ReaderDocument)],
+    pub pane_reader_scrolls: &'a [(TabId, f32)],
     pub width: f32,
     pub height: f32,
     /// Gouttière de redimensionnement à laisser autour du contenu.
@@ -88,6 +93,8 @@ pub struct FrameOutput {
     pub main_list: DrawList,
     pub overlay_list: Option<DrawList>,
     pub overlay_rect: Option<Rect>,
+    /// La fenêtre d'overlay d'un glissement laisse passer les événements du pointeur.
+    pub overlay_pointer_passthrough: bool,
     /// Rectangle englobant les panneaux d'overlay, sans marge d'ombre, en coordonnées fenêtre.
     pub overlay_panel_rect: Option<Rect>,
     /// Panneau principal du menu ⋯, en coordonnées fenêtre.
@@ -105,8 +112,21 @@ pub struct FrameOutput {
     pub bookmark_bar_drop_rect: Rect,
     pub manager_bookmark_drop_rect: Rect,
     pub content_rect: Rect,
+    /// Zone de contenu avant toute réduction pour un aperçu de dépôt opaque.
+    pub tab_drop_content: Rect,
+    /// Bas de la rangée horizontale, indépendamment de l'animation compacte.
+    pub tab_row_bottom: f32,
+    pub split_active: bool,
+    pub pane_rects: Vec<(TabId, Rect)>,
+    pub pane_webview_rects: Vec<(TabId, Rect)>,
+    pub splitter_rects: Vec<(usize, SplitDividerKind, Rect)>,
+    pub split_button_rect: Option<Rect>,
+    pub pane_dots_rects: Vec<(TabId, Rect)>,
+    pub pane_url_rects: Vec<(TabId, Rect)>,
     /// Zone dockée qui reçoit le défilement du panneau Personnaliser.
     pub customize_panel_rect: Option<Rect>,
+    /// Pistes visibles des sliders d'intensité de transparence (Personnaliser et Paramètres).
+    pub opacity_slider_rects: Vec<Rect>,
     /// Zone de dépôt des onglets, hors des contrôles de fenêtre.
     pub tab_bar_rect: Rect,
     /// Rectangles des onglets visibles, dans l'ordre de la liste.
@@ -208,8 +228,8 @@ fn pip_max_width(content: Rect, aspect: f32) -> f32 {
 
 fn clamp_pip_position(rect: Rect, area: Rect) -> Rect {
     r(
-        rect.x.clamp(area.x, area.x + (area.width - rect.width).max(0.0)),
-        rect.y.clamp(area.y, area.y + (area.height - rect.height).max(0.0)),
+        clamp_safe(rect.x, area.x, area.x + (area.width - rect.width).max(0.0)),
+        clamp_safe(rect.y, area.y, area.y + (area.height - rect.height).max(0.0)),
         rect.width,
         rect.height,
     )
@@ -227,7 +247,7 @@ pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>, 
     };
     let max_width = pip_max_width(content, aspect);
     let min_width = 140.0_f32.max(PIP_MIN_SIDE * aspect).min(max_width);
-    let width = ideal_w.clamp(min_width, max_width);
+    let width = clamp_safe(ideal_w, min_width, max_width);
     clamp_pip_position(r(rect.x, rect.y, width, width / aspect), area)
 }
 
@@ -263,7 +283,7 @@ pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content:
     let (anchor_y, height_limit) = pip_resize_anchor(start.y, start.height, area.y, area.height, vertical);
     let max_width = pip_max_width(content, aspect).min(width_limit).min(height_limit * aspect);
     let min_width = 160.0_f32.max(PIP_MIN_SIDE * aspect).min(max_width);
-    let width = (start.width + width_delta).clamp(min_width, max_width);
+    let width = clamp_safe(start.width + width_delta, min_width, max_width);
     let height = width / aspect;
     let x = anchor_x - width * f32::from(1 - horizontal) * 0.5;
     let y = anchor_y - height * f32::from(1 - vertical) * 0.5;
@@ -314,7 +334,8 @@ fn shows_reader(tab: Option<&TabMeta>) -> bool {
 }
 
 pub(crate) fn uses_compact_layout(input: &RenderInput<'_>) -> bool {
-    input.browser.settings.layout == LayoutMode::Compact && !input.ui.compact_force_classic
+    input.browser.settings.layout == LayoutMode::Compact
+        && (!input.ui.compact_force_classic || input.browser.active_split_group().is_some())
 }
 
 pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
@@ -325,7 +346,9 @@ pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
 pub fn omnibox_input_font_size(browser: &BrowserState, ui: &UiState) -> f32 {
     if ui.omnibox_from_newtab && active_tab_is_newtab(browser.active_tab_meta()) {
         omnibox::NEWTAB_SEARCH_FONT
-    } else if browser.settings.layout == LayoutMode::Compact && !ui.compact_force_classic {
+    } else if browser.active_split_group().is_some()
+        || (browser.settings.layout == LayoutMode::Compact && !ui.compact_force_classic)
+    {
         omnibox::COMPACT_INPUT_FONT
     } else {
         omnibox::PANEL_INPUT_FONT
@@ -353,7 +376,9 @@ fn chrome_layout(input: &RenderInput<'_>, w: f32, h: f32, inset: f32, compact: b
     let active_is_newtab = active_tab_is_newtab(active_tab);
     let mut content = if compact {
         let pinned_h = if input.browser.settings.compact_tabs_pinned { TAB_BAR_H } else { 0.0 };
-        let top = if active_is_newtab || active_tab.is_some_and(|t| t.engine != EngineKind::Native) {
+        let top = if input.browser.active_split_group().is_some() {
+            TAB_BAR_H
+        } else if active_is_newtab || active_tab.is_some_and(|t| t.engine != EngineKind::Native) {
             pinned_h
         } else {
             pinned_h + COMPACT_TOP_SAFE_H
@@ -391,6 +416,25 @@ fn chrome_layout(input: &RenderInput<'_>, w: f32, h: f32, inset: f32, compact: b
     ChromeLayout { content, bookmarks, find, password, toast_dock, customize }
 }
 
+pub(crate) fn clamp_safe(value: f32, lo: f32, hi: f32) -> f32 {
+    value.max(lo).min(hi.max(lo))
+}
+
+/// Renvoie la moitié du partenaire et la cible du dépôt dans le repère de la fenêtre.
+pub fn split_drop_layout(content: Rect, edge: SplitEdge, compact: bool) -> (Rect, Rect) {
+    let (remaining, mut target) = split_ui::drop_halves(content, edge);
+    if compact {
+        let top = target.y.max(TAB_BAR_H);
+        target.height = (target.y + target.height - top).max(0.0);
+        target.y = top;
+    }
+    (remaining, target)
+}
+
+fn opaque_split_drop(input: &RenderInput<'_>) -> Option<SplitEdge> {
+    input.ui.split_drop_edge.filter(|_| input.overlay_opaque)
+}
+
 /// Calcule la place disponible pour le contenu et le PiP sans construire la scène.
 pub fn content_bounds(input: &RenderInput<'_>) -> Rect {
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
@@ -399,7 +443,7 @@ pub fn content_bounds(input: &RenderInput<'_>) -> Rect {
     } else if input.ui.content_fullscreen {
         r(0.0, 0.0, w, h)
     } else {
-        chrome_layout(
+        let content = chrome_layout(
             input,
             w,
             h,
@@ -407,7 +451,12 @@ pub fn content_bounds(input: &RenderInput<'_>) -> Rect {
             uses_compact_layout(input),
             uses_vertical_layout(input),
         )
-        .content
+        .content;
+        if let Some(edge) = opaque_split_drop(input) {
+            split_ui::drop_halves(content, edge).0
+        } else {
+            content
+        }
     }
 }
 
@@ -425,6 +474,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         main_list: DrawList::new(pal.content_bg),
         overlay_list: None,
         overlay_rect: None,
+        overlay_pointer_passthrough: false,
         overlay_panel_rect: None,
         main_menu_rect: None,
         overlay_panels: Vec::new(),
@@ -437,7 +487,17 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         bookmark_bar_drop_rect: Rect::default(),
         manager_bookmark_drop_rect: Rect::default(),
         content_rect,
+        tab_drop_content: Rect::default(),
+        tab_row_bottom: 0.0,
+        split_active: false,
+        pane_rects: Vec::new(),
+        pane_webview_rects: Vec::new(),
+        splitter_rects: Vec::new(),
+        split_button_rect: None,
+        pane_dots_rects: Vec::new(),
+        pane_url_rects: Vec::new(),
         customize_panel_rect: None,
+        opacity_slider_rects: Vec::new(),
         tab_bar_rect: Rect::default(),
         tab_rects: Vec::new(),
         hit_boxes: Vec::new(),
@@ -466,10 +526,13 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let inset = input.resize_inset.max(0.0);
     let compact = uses_compact_layout(input);
     let vertical = !compact && uses_vertical_layout(input);
+    out.tab_row_bottom = if vertical { 0.0 } else { TAB_BAR_H };
+    let split_group = input.browser.active_split_group();
+    out.split_active = split_group.is_some();
 
     // Chaque zone de chrome est peinte une fois pour conserver son alpha.
     let clear = if compact {
-        if input.chrome_translucent_effective && settings.compact_tabs_pinned && !input.floating_separate_layer {
+        if input.chrome_translucent_effective && (out.split_active || (settings.compact_tabs_pinned && !input.floating_separate_layer)) {
             imagine_gpu::Color::TRANSPARENT
         } else {
             pal.content_bg
@@ -484,12 +547,16 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let compact_metrics = compact.then(|| CompactMetrics::compute(input, w));
     let anchor = if let Some(metrics) = &compact_metrics {
         out.compact_active = true;
-        out.compact_tabs_visible = settings.compact_tabs_pinned
+        out.compact_tabs_visible = out.split_active || input.ui.split_popover_open || settings.compact_tabs_pinned
             || input.ui.compact_tabs_revealed
             || input.ui.compact_tabs_anim > 0.02;
-        out.compact_pill_rect = metrics.pill_rect;
+        if out.split_active {
+            draw_compact_tab_bar(&mut p, input, w, 1.0, &mut out);
+        } else if input.ui.split_drop_edge.is_none() {
+            out.compact_pill_rect = metrics.pill_rect;
+        }
         if clear == imagine_gpu::Color::TRANSPARENT {
-            let pinned_h = if settings.compact_tabs_pinned { TAB_BAR_H } else { 0.0 };
+            let pinned_h = if out.split_active || settings.compact_tabs_pinned { TAB_BAR_H } else { 0.0 };
             p.quad(r(0.0, pinned_h, w, (h - pinned_h).max(0.0)), pal.content_bg, 0.0);
         }
         Anchor::Compact {
@@ -498,10 +565,10 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         }
     } else if vertical {
         p.quad(r(SIDEBAR_W, 0.0, w - SIDEBAR_W, h), pal.chrome_bg, 0.0);
-        out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out.tab_rects);
+        out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out);
         Anchor::Vertical
     } else {
-        out.tab_bar_rect = draw_tab_bar(&mut p, input, w, h, &mut out.tab_rects);
+        out.tab_bar_rect = draw_tab_bar(&mut p, input, w, h, &mut out);
         let bar = draw_toolbar(&mut p, input, w);
         let y = TAB_BAR_H + TOOLBAR_H;
         p.quad(r(0.0, y, inset, h - y), pal.chrome_bg, 0.0);
@@ -526,38 +593,71 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     } else {
         r(0.0, h - 64.0, w, 32.0)
     };
+    out.tab_drop_content = chrome.content;
     out.content_rect = chrome.content;
     out.customize_panel_rect = chrome.customize;
     if chrome.content.width > 0.0 && chrome.content.height > 0.0 {
-        draw_content(&mut p, input, chrome.content, vertical, &mut out);
+        if let Some(edge) = opaque_split_drop(input) {
+            let (remaining, target) = split_drop_layout(chrome.content, edge, compact);
+            if target.width > 0.0 && target.height > 0.0 {
+                let zone = split_ui::draw_drop_preview(&mut p, target, edge);
+                split_ui::draw_drop_chip(&mut p, input, zone);
+            }
+            out.content_rect = remaining;
+        }
+        if let Some(group) = split_group {
+            split_ui::draw_split_view(&mut p, input, out.content_rect, group, &mut out);
+        } else {
+            let page_rect = input.browser.active_tab.and_then(|tab| input.ui.split_animated_panes.get(&tab).copied())
+                .unwrap_or(out.content_rect);
+            draw_content(&mut p, input, page_rect, vertical, &mut out);
+        }
     }
 
     if let Some(panel) = out.customize_panel_rect {
-        customize::draw_customize(&mut p, input, panel);
+        customize::draw_customize(&mut p, input, panel, &mut out);
     }
 
     let newtab_search_bar = if input.ui.omnibox_open && input.ui.omnibox_from_newtab
         && active_tab_is_newtab(input.browser.active_tab_meta())
     {
-        pages::newtab_search_bar_rect(input, chrome.content)
+        let body = out.pane_rects.iter().find(|&&(id, _)| Some(id) == input.browser.active_tab)
+            .map_or(out.content_rect, |&(_, pane)| split_ui::pane_body_rect(pane));
+        pages::newtab_search_bar_rect(input, body)
     } else {
         None
     };
-    let anchor = match newtab_search_bar {
-        Some(bar) => Anchor::NewTabSearch(bar),
-        None => anchor,
+    let pane_url = out.pane_url_rects.iter().find(|&&(id, _)| Some(id) == input.browser.active_tab);
+    let anchor = if let Some(bar) = newtab_search_bar {
+        Anchor::NewTabSearch(bar)
+    } else if input.ui.omnibox_open && !input.ui.omnibox_from_newtab {
+        pane_url.map_or(anchor, |&(_, bar)| Anchor::SplitPane(bar))
+    } else {
+        anchor
     };
-    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out);
-    if let Some(metrics) = &compact_metrics {
+    let floating = compact_metrics.as_ref().filter(|_| !out.split_active).map(|metrics| {
         let mut fp = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
-        draw_compact_chrome(&mut fp, input, w, h, metrics, overlay.is_some(), &mut out);
-        if let Some(ov) = &overlay {
-            out.compact_hover_keep_rects.push(ov.panel);
+        if metrics.tabs_anim > 0.01 {
+            draw_compact_tab_bar(&mut fp, input, w, metrics.tabs_anim, &mut out);
+            out.compact_hover_keep_rects.push(r(0.0, 0.0, w, TAB_BAR_H + 6.0));
+        }
+        (metrics, fp)
+    });
+    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out);
+    let split_drop_overlay = !input.overlay_opaque && input.ui.split_drop_edge.is_some()
+        && overlay.as_ref().is_some_and(|overlay| overlay.dismiss == UiAction::NoOp);
+    let inline_overlay = input.inline_overlay && !split_drop_overlay;
+    if let Some((metrics, mut fp)) = floating {
+        if input.ui.split_drop_edge.is_none() {
+            draw_compact_chrome(&mut fp, input, w, h, metrics, overlay.is_some(), &mut out);
+            if let Some(ov) = &overlay {
+                out.compact_hover_keep_rects.push(ov.panel);
+            }
         }
         if input.floating_separate_layer {
             out.floating_list = Some(fp.list);
             out.floating_hit_boxes = fp.hits;
-        } else if input.inline_overlay && overlay.is_some() {
+        } else if inline_overlay && overlay.is_some() {
             p.append(fp);
         } else {
             p.append_as_overlay(fp);
@@ -565,10 +665,11 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     }
 
     if let Some(Overlay { rect, panel, mut painter, dismiss, mut panels }) = overlay {
-        if input.inline_overlay {
+        out.overlay_pointer_passthrough = dismiss == UiAction::NoOp;
+        if inline_overlay {
             // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
             let ctx = input.ui.context_menu.is_some();
-            if input.ui.omnibox_open && !ctx && newtab_search_bar.is_none() {
+            if input.ui.omnibox_open && !ctx && newtab_search_bar.is_none() && !out.split_active {
                 // Scrim subtil dans la couche overlay (sous le panneau, au-dessus de la page).
                 let alpha = if compact {
                     if input.theme == ResolvedTheme::Dark { 0.34 } else { 0.16 }
@@ -621,6 +722,7 @@ enum Anchor {
     Vertical,
     Compact { pill: Rect, dots: Rect },
     NewTabSearch(Rect),
+    SplitPane(Rect),
 }
 
 fn bookmark_bar_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
@@ -832,6 +934,7 @@ fn build_overlay(
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let mut panels = Vec::new();
+    let mut overlay_top = 0.0;
     let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
         draw_context_menu(&mut op, menu, panel);
@@ -843,18 +946,18 @@ fn build_overlay(
                 let y = bar.y + bar.height + omnibox::COMPACT_DROPDOWN_GAP;
                 let avail_h = (h - y - 8.0).max(36.0);
                 let dh = omnibox::compact_dropdown_height(input.ui).min(avail_h).min(h);
-                let dropdown = r(bar.x, y.clamp(0.0, (h - dh).max(0.0)), bar.width, dh);
+                let dropdown = r(bar.x, clamp_safe(y, 0.0, h - dh), bar.width, dh);
                 omnibox::draw_newtab_omnibox(&mut op, input, bar, dropdown);
                 panels.push((bar, bar.height * 0.5));
                 panels.push((dropdown, 14.0));
                 let bounds = rect_union(bar, dropdown);
                 (bounds, bounds, UiAction::CloseOmnibox)
             }
-            Anchor::Compact { pill, .. } => {
+            Anchor::Compact { pill, .. } | Anchor::SplitPane(pill) => {
                 let y = pill.y + pill.height + omnibox::COMPACT_DROPDOWN_GAP;
                 let avail_h = (h - y - 8.0).max(36.0);
                 let dh = omnibox::compact_dropdown_height(input.ui).min(avail_h).min(h);
-                let dropdown = r(pill.x, y.clamp(0.0, (h - dh).max(0.0)), pill.width, dh);
+                let dropdown = r(pill.x, clamp_safe(y, 0.0, h - dh), pill.width, dh);
                 omnibox::draw_compact_omnibox(&mut op, input, pill, dropdown);
                 panels.push((pill, pill.height * 0.5));
                 panels.push((dropdown, 14.0));
@@ -866,7 +969,7 @@ fn build_overlay(
                 let width = bar.width.max(560.0).min((w - 40.0).max(w.min(120.0)));
                 let x = bar.x + (bar.width - width) / 2.0;
                 let y = TAB_BAR_H + 4.0;
-                let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
+                let panel = r(clamp_safe(x, 0.0, w - width), clamp_safe(y, 0.0, h - height), width, height);
                 draw_omnibox_suggestions(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
@@ -876,15 +979,23 @@ fn build_overlay(
                 let width = 640.0_f32.min((w - 80.0).max(w.min(200.0)));
                 let x = (w - width) / 2.0;
                 let y = h * 0.18;
-                let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
+                let panel = r(clamp_safe(x, 0.0, w - width), clamp_safe(y, 0.0, h - height), width, height);
                 draw_omnibox_suggestions(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
         }
+    } else if let Some(button) = out.split_button_rect.filter(|_| input.ui.split_popover_open) {
+        let panel = split_ui::draw_popover(&mut op, input, button, viewport, out.split_active);
+        panels.push((panel, split_ui::SPLIT_POPOVER_RADIUS));
+        (panel, panel, UiAction::ToggleSplitPopover)
+    } else if let Some((tab, anchor)) = input.ui.split_pane_menu.filter(|_| out.split_active) {
+        let panel = split_ui::draw_pane_menu(&mut op, input, tab, anchor, viewport);
+        panels.push((panel, split_ui::PANE_MENU_RADIUS));
+        (panel, panel, UiAction::TogglePaneMenu(tab))
     } else if let Some(popover) = &input.ui.bookmark_popover {
         let bar = match anchor {
-            Anchor::Horizontal(bar) | Anchor::NewTabSearch(bar) => bar,
+            Anchor::Horizontal(bar) | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => bar,
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
@@ -893,7 +1004,7 @@ fn build_overlay(
         (panel, panel, UiAction::CloseBookmarkPopover)
     } else if input.ui.password_picker_open && !input.data.matching_passwords.is_empty() {
         let bar = match anchor {
-            Anchor::Horizontal(bar) | Anchor::NewTabSearch(bar) => bar,
+            Anchor::Horizontal(bar) | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => bar,
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
@@ -910,12 +1021,30 @@ fn build_overlay(
     } else if input.ui.menu_open {
         let (vertical, dots) = match anchor {
             Anchor::Vertical => (true, sidebar_menu_rect(h)),
-            Anchor::Horizontal(_) | Anchor::NewTabSearch(_) => (false, toolbar_menu_rect(w)),
+            Anchor::Horizontal(_) | Anchor::NewTabSearch(_) | Anchor::SplitPane(_) => (false, toolbar_menu_rect(w)),
             Anchor::Compact { dots, .. } => (false, dots),
         };
         let (panel, bounds) = menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
         out.main_menu_rect = panels.first().map(|(rect, _)| *rect);
         (panel, bounds, UiAction::ToggleMenu)
+    } else if let Some(drag) = input.ui.split_dragging_divider.filter(|_| out.split_active) {
+        let badge = split_ui::draw_ratio(&mut op, viewport, drag);
+        panels.push((badge, 10.0));
+        (badge, badge, UiAction::NoOp)
+    } else if let Some(edge) = input.ui.split_drop_edge.filter(|_| !input.overlay_opaque) {
+        let (_, target) = split_drop_layout(out.tab_drop_content, edge, out.compact_active);
+        if target.width <= 0.0 || target.height <= 0.0 {
+            return None;
+        }
+        let panel = split_ui::draw_drop_preview(&mut op, target, edge);
+        panels.push((panel, 12.0));
+        if let Some(chip) = split_ui::draw_drop_chip(&mut op, input, panel) {
+            panels.push((chip, 9.0));
+        }
+        if out.compact_active {
+            overlay_top = TAB_BAR_H;
+        }
+        (panel, panel, UiAction::NoOp)
     } else if let Some(drag) = &input.ui.bookmark_drag {
         let panel = drag.rect();
         op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
@@ -931,7 +1060,7 @@ fn build_overlay(
         return None;
     };
     let x0 = (bounds.x - pad).max(0.0);
-    let y0 = (bounds.y - pad).max(0.0);
+    let y0 = (bounds.y - pad).max(overlay_top);
     let x1 = (bounds.x + bounds.width + pad).min(w);
     let y1 = (bounds.y + bounds.height + pad).min(h);
     Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
@@ -1007,7 +1136,7 @@ impl CompactMetrics {
         let ui = input.ui;
         let tab = input.browser.active_tab_meta();
         let is_newtab = active_tab_is_newtab(tab);
-        let tabs_anim = if settings.compact_tabs_pinned {
+        let tabs_anim = if settings.compact_tabs_pinned || ui.split_popover_open {
             1.0
         } else {
             ui.compact_tabs_anim.clamp(0.0, 1.0)
@@ -1067,54 +1196,59 @@ impl CompactMetrics {
     }
 }
 
-fn compact_glass_fill(input: &RenderInput<'_>, hovered: bool, alpha_scale: f32) -> Color {
+fn compact_glass_base_alpha(input: &RenderInput<'_>) -> f32 {
+    let settings = &input.browser.settings;
+    if input.ui.reduce_transparency
+        || !settings.chrome_translucent
+        || settings.chrome_opacity >= MAX_CHROME_OPACITY
+    {
+        return 1.0;
+    }
+    let user_alpha =
+        f32::from(settings.chrome_opacity.clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY)) / 100.0;
+    if input.native_glass_active {
+        match input.theme {
+            ResolvedTheme::Light => (user_alpha * 0.80).clamp(0.16, 0.96),
+            ResolvedTheme::Dark => (user_alpha * 0.74).clamp(0.14, 0.96),
+        }
+    } else {
+        (user_alpha * 0.92).clamp(0.18, 1.0)
+    }
+}
+
+pub(crate) fn compact_glass_fill(input: &RenderInput<'_>, hovered: bool, alpha_scale: f32) -> Color {
     let base = match input.theme {
         ResolvedTheme::Light => Color::from_hex(0xFFFFFF),
         ResolvedTheme::Dark => Color::from_hex(0x222226),
     };
-    let opaque = input.ui.reduce_transparency || !input.browser.settings.chrome_translucent;
-    let alpha: f32 = if opaque {
-        1.0
-    } else if input.native_glass_active {
-        match input.theme {
-            ResolvedTheme::Light => 0.54,
-            ResolvedTheme::Dark => 0.48,
-        }
-    } else {
-        match input.theme {
-            ResolvedTheme::Light => 0.78,
-            ResolvedTheme::Dark => 0.76,
-        }
-    };
+    let alpha = compact_glass_base_alpha(input);
     let alpha = (alpha + if hovered { 0.08 } else { 0.0 }).min(1.0) * alpha_scale;
     base.with_alpha(alpha)
 }
 
 fn compact_glass_border(input: &RenderInput<'_>, pal: ThemePalette, alpha_scale: f32) -> Color {
-    let opaque = input.ui.reduce_transparency || !input.browser.settings.chrome_translucent;
+    let settings = &input.browser.settings;
+    let opaque = input.ui.reduce_transparency
+        || !settings.chrome_translucent
+        || settings.chrome_opacity >= MAX_CHROME_OPACITY;
     if opaque {
         return pal.border_strong.with_alpha(alpha_scale);
     }
     match input.theme {
-        ResolvedTheme::Light => Color::from_hex_alpha(0x18181B, 0.14 * alpha_scale),
+        ResolvedTheme::Light => Color::from_hex_alpha(0x18181B, 0.16 * alpha_scale),
         ResolvedTheme::Dark => Color::from_hex_alpha(0xFFFFFF, 0.16 * alpha_scale),
     }
 }
 
-fn compact_tab_bar_fill(input: &RenderInput<'_>, pal: ThemePalette, alpha_scale: f32) -> Color {
-    let opaque = input.ui.reduce_transparency || !input.browser.settings.chrome_translucent;
+pub(crate) fn compact_tab_bar_fill(input: &RenderInput<'_>, pal: ThemePalette, alpha_scale: f32) -> Color {
+    let settings = &input.browser.settings;
+    let opaque = input.ui.reduce_transparency
+        || !settings.chrome_translucent
+        || settings.chrome_opacity >= MAX_CHROME_OPACITY;
     let alpha = if opaque {
         1.0
-    } else if input.native_glass_active {
-        match input.theme {
-            ResolvedTheme::Light => 0.62,
-            ResolvedTheme::Dark => 0.58,
-        }
     } else {
-        match input.theme {
-            ResolvedTheme::Light => 0.84,
-            ResolvedTheme::Dark => 0.82,
-        }
+        (compact_glass_base_alpha(input) + 0.08).clamp(0.22, 1.0)
     };
     pal.chrome_bg.with_alpha(alpha * alpha_scale)
 }
@@ -1138,7 +1272,7 @@ fn glass_quad(
 }
 
 /// Petit cadenas vectoriel net dessiné en quads (aucune dépendance glyphe/emoji).
-fn draw_padlock(p: &mut Painter, x: f32, y: f32, color: Color) {
+pub(crate) fn draw_padlock(p: &mut Painter, x: f32, y: f32, color: Color) {
     // Anse arrondie
     p.push_quad(Quad::rounded(x + 2.0, y, 5.0, 5.5, Color::TRANSPARENT, 2.5).with_border(color, 1.2));
     // Corps
@@ -1215,11 +1349,6 @@ fn draw_compact_chrome(
     let pal = p.pal;
     let settings = &input.browser.settings;
     let tab = input.browser.active_tab_meta();
-
-    // 1. Barre d'onglets révélée / épinglée (glisse depuis le haut sans décaler la page si temporaire).
-    if m.tabs_anim > 0.01 {
-        draw_compact_tab_bar(p, input, w, m.tabs_anim, out);
-    }
 
     // 2. Bulles circulaires gauche (<, ↻/×) et droite (⋯).
     if m.show_bubbles {
@@ -1400,10 +1529,6 @@ fn draw_compact_chrome(
         (bar_right - bar_left + 12.0).min(w),
         pill.y + pill.height + 6.0,
     ));
-    if m.tabs_anim > 0.01 {
-        out.compact_hover_keep_rects.push(r(0.0, 0.0, w, TAB_BAR_H + 6.0));
-    }
-
     // 5. Bandeau astuce premier lancement en bas au centre.
     if !settings.compact_hint_dismissed && !has_overlay && input.ui.toast.is_none() && w >= 240.0 && h >= 120.0 {
         draw_compact_hint(p, input, w, h, out);
@@ -1436,7 +1561,7 @@ fn draw_compact_tab_bar(
     p.hit(bar_full, UiAction::StartWindowDrag);
 
     let visible_h = (TAB_BAR_H + y0).max(0.0);
-    if visible_h > 0.0 {
+    if visible_h > 0.0 && !out.split_active {
         let vis = r(0.0, 0.0, w, visible_h);
         out.floating_hit_regions.push((vis, 0.0));
         out.floating_backdrop_regions.push((vis, 0.0));
@@ -1455,37 +1580,15 @@ fn draw_compact_tab_bar(
         PlatformChrome::MacOs => (w - 12.0 - pin_w).max(left),
         PlatformChrome::Windows => (w - win_ctrl_w - 8.0 - pin_w).max(left),
     };
-    let right_reserved = (w - pin_x + 8.0).max(0.0);
-    let avail_total = (w - left - right_reserved).max(0.0);
-    let bar = r(left.min(w), y0, avail_total, TAB_BAR_H);
+    let usable = (pin_x - left - 4.0).max(0.0);
+    let button = split_button_rect(left, usable, y0, TAB_BAR_H);
+    let tabs_end = button.map_or(pin_x - 8.0, |button| button.x - 4.0);
+    let bar = r(left.min(w), y0, tabs_end - left, TAB_BAR_H);
     out.tab_bar_rect = bar;
-
-    let plus = avail_total >= 40.0;
-    let avail_tabs = avail_total - if plus { 32.0 } else { 0.0 };
-    let capacity = ((avail_tabs / 32.0) as usize).max(usize::from(avail_tabs > 0.0));
-    let visible = visible_tabs(input.browser, capacity);
-    let tab_w = (avail_tabs / visible.len().max(1) as f32).min(220.0);
-    let tab_h = 28.0;
-    let ty = y0 + (TAB_BAR_H - tab_h) * 0.5;
-
-    for (i, tab) in input.browser.tabs[visible.clone()].iter().enumerate() {
-        let tx = left + i as f32 * tab_w;
-        let rc = r(tx, ty, tab_w - 4.0_f32.min(tab_w / 4.0), tab_h);
-        let compact = tab_w < 72.0;
-        let show_close = !compact || (tab_w >= 46.0 && input.browser.active_tab == Some(tab.id));
-        draw_compact_tab(p, input, tab, rc, compact, show_close, alpha);
-        out.tab_rects.push((tab.id, rc));
+    draw_horizontal_tabs(p, input, bar, Some(alpha), out);
+    if let Some(button) = button {
+        split_ui::draw_split_button(p, input, button, alpha, out);
     }
-    if plus {
-        let px = bar.x + (visible.len() as f32 * tab_w).min(avail_tabs);
-        let plus_rc = r(px + 2.0, ty, 28.0, tab_h);
-        if p.is_hovered(&UiAction::NewTab) {
-            p.quad(plus_rc, pal.surface_hover.with_alpha(alpha), 8.0);
-        }
-        p.centered(plus_rc, "+", 15.0, pal.text_secondary.with_alpha(alpha), FontWeight::Regular);
-        p.hit(plus_rc, UiAction::NewTab);
-    }
-    draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, bar, &out.tab_rects, false);
 
     // Bouton Épingle à droite.
     let pin_rc = r(pin_x, y0 + (TAB_BAR_H - 28.0) * 0.5, pin_w, 28.0);
@@ -1522,7 +1625,9 @@ fn draw_compact_tab(
     let pal = p.pal;
     let active = input.browser.active_tab == Some(tab.id);
     let action = UiAction::ActivateTab(tab.id);
-    if input.ui.dragging_tab == Some(tab.id) {
+    if input.ui.split_selected_tabs.contains(&tab.id) {
+        split_ui::draw_selected_tab(p, rc, 10.0, alpha);
+    } else if input.ui.dragging_tab == Some(tab.id) {
         p.bordered(rc, pal.surface_hover.with_alpha(0.65 * alpha), 10.0, pal.accent_bright.with_alpha(alpha));
     } else if active {
         p.push_quad(
@@ -1720,11 +1825,17 @@ const MENU_ITEM_H: f32 = 30.0;
 
 const MENU_PAD_Y: f32 = 6.0;
 const CTX_SEP_H: f32 = 7.0;
+const CTX_SPLIT_HEADING_H: f32 = 20.0;
 const MENU_MARGIN: f32 = 8.0;
 
 fn context_menu_height(menu: &ContextMenuState) -> f32 {
     let seps = menu.items.iter().enumerate().filter(|(i, it)| *i > 0 && it.separator_before).count();
-    2.0 * MENU_PAD_Y + menu.items.len() as f32 * MENU_ITEM_H + seps as f32 * CTX_SEP_H
+    let heading = if context_split_start(menu).is_some() { CTX_SPLIT_HEADING_H } else { 0.0 };
+    2.0 * MENU_PAD_Y + menu.items.len() as f32 * MENU_ITEM_H + seps as f32 * CTX_SEP_H + heading
+}
+
+fn context_split_start(menu: &ContextMenuState) -> Option<usize> {
+    menu.items.iter().position(|item| matches!(item.action, UiAction::SplitTabWithActive { .. }))
 }
 
 fn menu_width(w: f32) -> f32 {
@@ -1737,7 +1848,7 @@ fn menu_height(natural_height: f32, h: f32) -> f32 {
 
 fn menu_position(position: f32, size: f32, extent: f32) -> f32 {
     let upper = (extent - size - MENU_MARGIN).max(0.0);
-    position.clamp(MENU_MARGIN.min(upper), upper)
+    clamp_safe(position, MENU_MARGIN.min(upper), upper)
 }
 
 pub(crate) fn context_menu_rect(menu: &ContextMenuState, w: f32, h: f32) -> Rect {
@@ -1757,6 +1868,7 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
     let scale = panel.height / context_menu_height(menu);
     let mut y = panel.y + MENU_PAD_Y * scale;
     let font_size = 13.0_f32.min(MENU_ITEM_H * scale - 2.0);
+    let split_start = context_split_start(menu);
     for (i, item) in menu.items.iter().enumerate() {
         if i > 0 && item.separator_before {
             let sep_h = CTX_SEP_H * scale;
@@ -1765,6 +1877,11 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
             }
             y += sep_h;
         }
+        if split_start == Some(i) {
+            let heading = r(panel.x + 16.0, y, panel.width - 32.0, CTX_SPLIT_HEADING_H * scale);
+            p.text_ex(heading, "Ouvrir en vue partagée", 11.5, pal.text_secondary, FontWeight::SemiBold, TextAlign::Left);
+            y += heading.height;
+        }
         let row = r(panel.x + 6.0, y, panel.width - 12.0, MENU_ITEM_H * scale);
         let enabled = !item.disabled;
         if enabled && p.is_hovered(&item.action) {
@@ -1772,9 +1889,15 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
         }
         let color = if enabled { pal.text_primary } else { pal.text_muted };
         let sc_w = item.shortcut.as_ref().map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
-        let label_w = (row.width - 20.0 - sc_w).max(0.0);
         if font_size >= 8.0 {
-            p.label(r(row.x + 10.0, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), font_size, color);
+            let mut indent = 10.0;
+            if let UiAction::SplitTabWithActive { edge, .. } = item.action {
+                let icon = r(row.x + indent, row.y + (row.height - 14.0) / 2.0, 16.0, 14.0);
+                split_ui::draw_edge_icon(p, icon, edge, enabled);
+                indent += 22.0;
+            }
+            let label_w = (row.width - indent - 10.0 - sc_w).max(0.0);
+            p.label(r(row.x + indent, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), font_size, color);
             if let Some(sc) = &item.shortcut {
                 p.text_ex(r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height), sc, font_size.min(12.0), pal.text_muted, FontWeight::Regular, TextAlign::Right);
             }
@@ -1788,7 +1911,7 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
 
 // ───────────────────────────── Onglets ─────────────────────────────
 
-fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
+pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
     if tab.engine == EngineKind::Native {
         p.image(rc, imagine_gpu::ImageId::Mascot);
     } else {
@@ -1815,7 +1938,7 @@ fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
     }
 }
 
-fn tab_title(tab: &TabMeta) -> String {
+pub(crate) fn tab_title(tab: &TabMeta) -> String {
     if !tab.title.is_empty() {
         return tab.title.clone();
     }
@@ -1839,18 +1962,44 @@ pub(crate) fn draw_window_controls(p: &mut Painter, right: f32, top: f32, bw: f3
     p.icon_button(r(x0 + 2.0 * bw, top, bw, bh), "×", c, UiAction::WindowClose);
 }
 
-fn visible_tabs(browser: &BrowserState, capacity: usize) -> std::ops::Range<usize> {
-    let count = browser.tabs.len().min(capacity);
-    let active = browser.tabs.iter().position(|tab| Some(tab.id) == browser.active_tab).unwrap_or(0);
-    let start = active.saturating_sub(count / 2).min(browser.tabs.len() - count);
+fn visible_range(total: usize, active: usize, capacity: usize) -> Range<usize> {
+    let count = total.min(capacity);
+    let start = active.saturating_sub(count / 2).min(total - count);
     start..start + count
+}
+
+struct TabRun<'a> {
+    indexes: Range<usize>,
+    group: Option<&'a SplitGroup>,
+}
+
+fn tab_runs(browser: &BrowserState) -> Vec<TabRun<'_>> {
+    let mut runs: Vec<TabRun<'_>> = Vec::new();
+    for (index, tab) in browser.tabs.iter().enumerate() {
+        let group = browser.split_group_for_tab(tab.id);
+        let same_group = |run: &TabRun<'_>| {
+            run.group.zip(group).is_some_and(|(previous, current)| previous.id == current.id)
+        };
+        if let Some(run) = runs.last_mut().filter(|run| same_group(run)) {
+            run.indexes.end = index + 1;
+        } else {
+            runs.push(TabRun { indexes: index..index + 1, group });
+        }
+    }
+    runs
+}
+
+fn active_tab_index(browser: &BrowserState) -> usize {
+    browser.tabs.iter().position(|tab| Some(tab.id) == browser.active_tab).unwrap_or(0)
 }
 
 fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, compact: bool, show_close: bool) {
     let pal = p.pal;
     let active = input.browser.active_tab == Some(tab.id);
     let action = UiAction::ActivateTab(tab.id);
-    if input.ui.dragging_tab == Some(tab.id) {
+    if input.ui.split_selected_tabs.contains(&tab.id) {
+        split_ui::draw_selected_tab(p, rc, 8.0, 1.0);
+    } else if input.ui.dragging_tab == Some(tab.id) {
         p.bordered(rc, pal.surface_hover.with_alpha(0.65), 8.0, pal.accent_bright);
     } else if active {
         p.bordered(rc, pal.surface, 8.0, pal.border);
@@ -1894,16 +2043,72 @@ fn draw_tab_drop_indicator(
     let last = tabs.last().map(|(_, rect)| *rect);
     let marker = if vertical {
         let y = next.map_or_else(|| last.map_or(bar.y, |tab| tab.y + tab.height), |tab| tab.y);
-        r(bar.x, (y - 1.0).clamp(bar.y, bar.y + (bar.height - 2.0).max(0.0)), bar.width, 2.0_f32.min(bar.height))
+        r(bar.x, clamp_safe(y - 1.0, bar.y, bar.y + (bar.height - 2.0).max(0.0)), bar.width, 2.0_f32.min(bar.height))
     } else {
         let x = next.map_or_else(|| last.map_or(bar.x, |tab| tab.x + tab.width), |tab| tab.x);
         let height = 28.0_f32.min(bar.height);
-        r((x - 1.0).clamp(bar.x, bar.x + (bar.width - 2.0).max(0.0)), (bar.height - height) / 2.0, 2.0_f32.min(bar.width), height)
+        r(clamp_safe(x - 1.0, bar.x, bar.x + (bar.width - 2.0).max(0.0)), bar.y + (bar.height - height) / 2.0, 2.0_f32.min(bar.width), height)
     };
     p.quad(marker, p.pal.accent_bright, 0.0);
 }
 
-fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, tab_rects: &mut Vec<(TabId, Rect)>) -> Rect {
+fn split_button_rect(left: f32, width: f32, y: f32, height: f32) -> Option<Rect> {
+    let button_w = split_ui::SPLIT_BUTTON_W;
+    (width >= button_w && height >= 24.0).then(|| r(left + width - button_w, y + (height - 28.0) / 2.0, button_w, 28.0_f32.min(height)))
+}
+
+fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, compact_alpha: Option<f32>, out: &mut FrameOutput) {
+    if bar.height < 28.0 {
+        return;
+    }
+    let plus = bar.width >= 40.0;
+    let avail_tabs = bar.width - if plus { 32.0 } else { 0.0 };
+    let capacity = ((avail_tabs / 32.0) as usize).max(usize::from(avail_tabs > 0.0));
+    let browser = input.browser;
+    let visible = visible_range(browser.tabs.len(), active_tab_index(browser), capacity);
+    let runs = tab_runs(browser);
+    // Étend la plage aux groupes qui rencontrent ses bords pour garder leurs segments reliés.
+    let first = runs.partition_point(|run| run.indexes.end <= visible.start);
+    let end = if visible.is_empty() { first } else { runs.partition_point(|run| run.indexes.start < visible.end) };
+    let runs = &runs[first..end];
+    let count: usize = runs.iter().map(|run| run.indexes.len()).sum();
+    let tab_w = (avail_tabs / count.max(1) as f32).min(220.0);
+    let y = bar.y + (bar.height - 28.0) / 2.0;
+    let mut x = bar.x;
+    let alpha = compact_alpha.unwrap_or(1.0);
+    for run in runs {
+        let tabs = &browser.tabs[run.indexes.clone()];
+        let step = run.group.map_or(tab_w, |_| tab_w.min(170.0) * tabs.len() as f32);
+        let rc = r(x, y, step - 4.0_f32.min(step / 4.0), 28.0);
+        if let Some(group) = run.group {
+            split_ui::draw_group_tab(p, input, group, tabs, rc, alpha, out);
+        } else if let Some(tab) = tabs.first() {
+            let compact_tab = tab_w < 72.0;
+            let show_close = !compact_tab || (tab_w >= 46.0 && count > 1 && browser.active_tab == Some(tab.id));
+            if compact_alpha.is_some() {
+                draw_compact_tab(p, input, tab, rc, compact_tab, show_close, alpha);
+            } else {
+                draw_tab(p, input, tab, rc, compact_tab, show_close);
+            }
+            out.tab_rects.push((tab.id, rc));
+        }
+        x += step;
+    }
+    if plus {
+        let plus_rect = r(x + 2.0, y, 28.0, 28.0);
+        if p.is_hovered(&UiAction::NewTab) {
+            p.quad(plus_rect, p.pal.surface_hover.with_alpha(alpha), 8.0);
+        }
+        p.centered(plus_rect, "+", 15.0, p.pal.text_secondary.with_alpha(alpha), FontWeight::Regular);
+        p.hit(plus_rect, UiAction::NewTab);
+    }
+    if input.ui.split_drop_edge.is_none() {
+        let first = runs.first().map_or(visible.start, |run| run.indexes.start);
+        draw_tab_drop_indicator(p, input.ui.tab_drop_index, first, bar, &out.tab_rects, false);
+    }
+}
+
+fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, out: &mut FrameOutput) -> Rect {
     let pal = p.pal;
     let height = TAB_BAR_H.min(h);
     let chrome = r(0.0, 0.0, w, height);
@@ -1913,29 +2118,12 @@ fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, tab_re
         PlatformChrome::MacOs => (MAC_TRAFFIC_LIGHTS_W, 8.0),
         PlatformChrome::Windows => (8.0, 3.0 * WIN_BTN_H),
     };
-    let avail_total = (w - left - right).max(0.0);
-    let bar = r(left.min(w), 0.0, avail_total, height);
-    let plus = avail_total >= 40.0;
-    let avail_tabs = avail_total - if plus { 32.0 } else { 0.0 };
-    let capacity = ((avail_tabs / 32.0) as usize).max(usize::from(avail_tabs > 0.0));
-    let visible = visible_tabs(input.browser, capacity);
-    let tab_w = (avail_tabs / visible.len().max(1) as f32).min(220.0);
-    let tab_h = 28.0_f32.min(height);
-    let y = (height - tab_h) / 2.0;
-    if height >= 28.0 {
-        for (i, tab) in input.browser.tabs[visible.clone()].iter().enumerate() {
-            let x = left + i as f32 * tab_w;
-            let rc = r(x, y, tab_w - 4.0_f32.min(tab_w / 4.0), tab_h);
-            let compact = tab_w < 72.0;
-            let show_close = !compact || (tab_w >= 46.0 && input.browser.active_tab == Some(tab.id));
-            draw_tab(p, input, tab, rc, compact, show_close);
-            tab_rects.push((tab.id, rc));
-        }
-        if plus {
-            let x = bar.x + (visible.len() as f32 * tab_w).min(avail_tabs);
-            p.icon_button(r(x + 2.0, y, 28.0, tab_h), "+", pal.text_secondary, UiAction::NewTab);
-        }
-        draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, bar, tab_rects, false);
+    let button = split_button_rect(left, w - left - right - 4.0, 0.0, height);
+    let tabs_end = button.map_or(w - right, |button| button.x - 4.0);
+    let bar = r(left.min(w), 0.0, tabs_end - left, height);
+    draw_horizontal_tabs(p, input, bar, None, out);
+    if let Some(button) = button {
+        split_ui::draw_split_button(p, input, button, 1.0, out);
     }
     if input.platform == PlatformChrome::Windows {
         draw_window_controls(p, w, 0.0, WIN_BTN_H.min(w / 3.0), height);
@@ -2174,12 +2362,18 @@ fn sidebar_menu_rect(h: f32) -> Rect {
     r(10.0, h - 38.0, 34.0, 32.0)
 }
 
-fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mut Vec<(TabId, Rect)>) -> Rect {
+fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut FrameOutput) -> Rect {
     let pal = p.pal;
     p.quad(r(0.0, 0.0, SIDEBAR_W, h), pal.chrome_bg, 0.0);
     p.hit(r(0.0, 0.0, SIDEBAR_W, TAB_BAR_H), UiAction::StartWindowDrag);
     let nav_x = if input.platform == PlatformChrome::MacOs { MAC_TRAFFIC_LIGHTS_W } else { 8.0 };
     nav_buttons(p, input, nav_x, 5.0, 28.0, 30.0, true);
+    let split_right = match input.platform {
+        PlatformChrome::MacOs => SIDEBAR_W - 10.0,
+        PlatformChrome::Windows => SIDEBAR_W - 3.0 * WIN_BTN_V,
+    };
+    let button = r(split_right - split_ui::SPLIT_BUTTON_W, 5.0, split_ui::SPLIT_BUTTON_W, 28.0);
+    split_ui::draw_split_button(p, input, button, 1.0, out);
 
     // Champ de recherche pilule.
     draw_address_bar(p, input, sidebar_address_rect());
@@ -2207,11 +2401,20 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
     // Liste d'onglets.
     let mut y = sep_y + 10.0;
     let tab_bar = r(10.0, y, SIDEBAR_W - 20.0, tab_bottom - y);
-    let visible = visible_tabs(input.browser, ((tab_bar.height - 36.0) / 38.0) as usize);
-    for tab in &input.browser.tabs[visible.clone()] {
+    let runs = tab_runs(input.browser);
+    let active = active_tab_index(input.browser);
+    let active_run = runs.partition_point(|run| run.indexes.end <= active);
+    let visible = visible_range(runs.len(), active_run, ((tab_bar.height - 36.0) / 38.0) as usize);
+    let runs = &runs[visible];
+    for run in runs {
         let rc = r(tab_bar.x, y, tab_bar.width, 34.0);
-        draw_tab(p, input, tab, rc, false, true);
-        tab_rects.push((tab.id, rc));
+        let tabs = &input.browser.tabs[run.indexes.clone()];
+        if let Some(group) = run.group {
+            split_ui::draw_group_tab(p, input, group, tabs, rc, 1.0, out);
+        } else if let Some(tab) = tabs.first() {
+            draw_tab(p, input, tab, rc, false, true);
+            out.tab_rects.push((tab.id, rc));
+        }
         y += 38.0;
     }
     let new_row = r(tab_bar.x, y, tab_bar.width, 34.0);
@@ -2220,7 +2423,10 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, tab_rects: &mu
     }
     p.label(r(new_row.x + 12.0, new_row.y, new_row.width - 12.0, new_row.height), "+  Nouvel onglet", 12.5, pal.text_secondary);
     p.hit(new_row, UiAction::NewTab);
-    draw_tab_drop_indicator(p, input.ui.tab_drop_index, visible.start, tab_bar, tab_rects, true);
+    if input.ui.split_drop_edge.is_none() {
+        let first = runs.first().map_or(0, |run| run.indexes.start);
+        draw_tab_drop_indicator(p, input.ui.tab_drop_index, first, tab_bar, &out.tab_rects, true);
+    }
 
     // Barre inférieure.
     if show_update {

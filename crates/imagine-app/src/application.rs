@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use imagine_core::{
     AppSettings, BrowserState, EngineKind, InternalPage, LayoutMode, MemoryAction, MemoryPressure,
-    StartupBehavior, TabId, UpdateStatus,
+    SplitEdge, StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::EngineEvent;
 use imagine_engine_webview::WebViewHub;
@@ -26,9 +26,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Icon, Window, WindowId};
 
 use super::drag::{
-    bookmark_drag_offsets, bookmark_storage_index, contains, drop_index, hit_window,
-    vertically_outside, BookmarkDrop, BookmarkDropArea, DragKind, LiveDetachedWindow, ScreenPoint,
-    WindowBounds,
+    bookmark_drag_offsets, bookmark_storage_index, classify_tab_drop, contains, drop_index, hit_window,
+    BookmarkDrop, BookmarkDropArea, DragKind, LiveDetachedWindow, ScreenPoint, TabDrop, WindowBounds,
 };
 use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
@@ -69,13 +68,6 @@ enum EventTarget {
     FloatingOverlay,
 }
 
-enum TabDrop {
-    Reorder(usize),
-    Transfer { window_key: u32, index: usize },
-    Detach,
-    External,
-}
-
 impl App {
     pub fn new(args: Args, proxy: EventLoopProxy<UserEvent>) -> Self {
         Self {
@@ -91,8 +83,10 @@ impl App {
     }
 
     fn refresh_cursor_monitor_flags(&self) {
-        let mut any_compact = false;
-        let mut any_transient = false;
+        let pointer_drag = self.shared.as_ref().and_then(|shared| shared.pointer_drag.as_ref())
+            .is_some_and(|drag| matches!(drag.kind, DragKind::Tab(_)));
+        let mut any_transient = pointer_drag || self.windows.iter().any(|win| win.dragging_split_divider.is_some());
+        let mut any_compact = any_transient;
         for win in &self.windows {
             if win.is_compact_mode() {
                 any_compact = true;
@@ -372,6 +366,7 @@ impl App {
             return;
         };
         match command {
+            WindowCommand::SaveSession => self.save_session(false),
             WindowCommand::Open { urls, private } => match self.make_window(el, None, None, !urls.is_empty(), true) {
                 Ok(mut win) => {
                     win.is_private = private;
@@ -508,12 +503,12 @@ impl App {
     ) -> Option<LiveDetachedWindow> {
         let source = &self.windows[self.window_index(source_key)?];
         let original_index = source.browser.tabs.iter().position(|meta| meta.id == tab)?;
-        let first = source.last_frame.as_ref()?.tab_rects.first()?.1;
+        let grab_point = source.last_frame.as_ref().and_then(|frame| frame.tab_rects.first())
+            .map_or((100.0, 18.0), |&(_, first)| {
+                (first.x + first.width.min(100.0) / 2.0, first.y + first.height / 2.0)
+            });
         let bounds = WindowBounds::of(&source.window)?;
-        let grab_offset = bounds.grab_offset(
-            source.window.outer_position().ok()?,
-            (first.x + first.width.min(100.0) / 2.0, first.y + first.height / 2.0),
-        );
+        let grab_offset = bounds.grab_offset(source.window.outer_position().ok()?, grab_point);
         let target_pos = screen_cursor.minus(grab_offset);
         let window_key = self.detach_tab(
             el, source_key, tab, Some(target_pos.window_position()), false,
@@ -590,6 +585,9 @@ impl App {
         let source_win = &mut self.windows[from];
         source_win.pip_drag = None;
         let has_video = source_win.video_tabs.remove(&tab);
+        let reader = source_win.reader_docs.remove(&tab);
+        source_win.reader_scrolls.remove(&tab);
+        source_win.ui.split_selected_tabs.retain(|&id| id != tab);
         let was_reading = source_win.compact.remove_tab(tab).unwrap_or(false);
         let now = now_ms();
         let meta = shared.tabs.detach(&mut source_win.browser, &mut source_win.ui, tab, now)
@@ -597,6 +595,9 @@ impl App {
         let mut target_cx = WindowContext::new(&mut self.windows[to], shared);
         target_cx.leave_fullscreen(true);
         target_cx.win.browser.adopt_tab(meta, drop_index, true, now);
+        if let Some(doc) = reader {
+            target_cx.win.reader_docs.insert(tab, doc);
+        }
         if has_video {
             target_cx.win.video_tabs.insert(tab);
         }
@@ -819,6 +820,9 @@ impl App {
             }
             cx.handle_effects();
             cx.win.dirty |= changed;
+            if cx.win.dirty {
+                cx.win.window.request_redraw();
+            }
             if let Some(command) = cx.command {
                 self.execute_command(el, key, command);
             }
@@ -924,12 +928,15 @@ impl App {
             return;
         }
         for tab in shared.tabs.poll_readers() {
-            if let Some(win) = self
-                .windows
-                .iter_mut()
-                .find(|win| win.browser.active_tab == Some(tab))
+            if let Some(win) = shared.owner.get(&tab)
+                .and_then(|key| self.windows.iter_mut().find(|win| win.key == *key))
             {
-                win.dirty = true;
+                if let Some(doc) = shared.tabs.reader_doc(Some(tab)) {
+                    win.reader_docs.insert(tab, doc.clone());
+                } else {
+                    win.reader_docs.remove(&tab);
+                }
+                win.dirty |= win.browser.visible_tabs().contains(&tab);
             }
         }
         if shared.last_memory.elapsed() >= MEMORY_INTERVAL {
@@ -988,11 +995,27 @@ impl App {
 
     // ---------- Glisser-déposer ----------
 
-    fn tab_drop(&self, source: &WinState, tab: TabId, screen: ScreenPoint) -> Option<TabDrop> {
-        let point = WindowBounds::of(&source.window)?.local(screen);
-        let frame = source.last_frame.as_ref()?;
-        if contains(frame.tab_bar_rect, point) {
-            return Some(TabDrop::Reorder(source.drop_index(frame, point, Some(tab))));
+    fn tab_drop(&self, source: &WinState, tab: TabId, partner: Option<TabId>, screen: ScreenPoint) -> Option<TabDrop> {
+        let bounds = WindowBounds::of(&source.window)?;
+        let point = bounds.local(screen);
+        let reorder = source.last_frame.as_ref()
+            .filter(|frame| bounds.hit(screen) && contains(frame.tab_bar_rect, point))
+            .map(|frame| source.drop_index(frame, point, Some(tab)));
+        let can_split = !source.ui.content_fullscreen && partner.is_some_and(|id| {
+            source.browser.tab(id).is_some() && source.browser.split_group_for_tab(id)
+                .is_none_or(|group| group.panes.len() < 4 && !group.panes.contains(&tab))
+        });
+        let tab_row_bottom = source.last_frame.as_ref()
+            .map_or(imagine_ui::layout::TAB_BAR_H, |frame| frame.tab_row_bottom);
+        let local_drop = classify_tab_drop(
+            bounds.logical_size(),
+            can_split.then_some(source.tab_drop_content),
+            tab_row_bottom,
+            reorder,
+            point,
+        );
+        if matches!(local_drop, Some(TabDrop::Reorder(_))) {
+            return local_drop;
         }
         if source.modifiers.alt_key()
             && source.browser.tab(tab).is_some_and(|t| is_http_url(&t.url))
@@ -1002,10 +1025,7 @@ impl App {
         if let Some((window_key, index)) = self.tab_bar_target(source, screen, false) {
             return Some(TabDrop::Transfer { window_key, index });
         }
-        if source.browser.tabs.len() >= 2 && vertically_outside(frame.tab_bar_rect, point.1) {
-            return Some(TabDrop::Detach);
-        }
-        None
+        local_drop.filter(|_| source.browser.tabs.len() >= 2)
     }
 
     fn tab_bar_target(&self, source: &WinState, screen: ScreenPoint, detached: bool) -> Option<(u32, usize)> {
@@ -1163,11 +1183,16 @@ impl App {
             self.shared.as_mut().expect("application initialisée").pointer_drag = Some(drag);
             return;
         };
+        if !drag.record_cursor(screen) {
+            self.shared.as_mut().expect("application initialisée").pointer_drag = Some(drag);
+            return;
+        }
         let point = bounds.local(screen);
         drag.update_distance(point);
 
         let mut dragging_tab = None;
         let mut drop_at = None;
+        let mut split_drop = None;
         let mut native_started = false;
         if drag.moved {
             match &drag.kind {
@@ -1191,7 +1216,7 @@ impl App {
                     } else {
                         let source = &self.windows[index];
                         dragging_tab = Some((source.key, *tab));
-                        match self.tab_drop(source, *tab, screen) {
+                        match self.tab_drop(source, *tab, drag.split_partner, screen) {
                             Some(TabDrop::External) => {
                                 if let Some(meta) = source.browser.tab(*tab) {
                                     native_started = imagine_platform::start_url_drag(
@@ -1209,6 +1234,9 @@ impl App {
                             Some(TabDrop::Transfer { window_key, index }) => {
                                 drop_at = Some((window_key, index));
                             }
+                            Some(TabDrop::Split(edge)) => {
+                                split_drop = Some((source.key, edge, point));
+                            }
                             Some(TabDrop::Detach) => {
                                 drag.live_detached = self.detach_tab_live_window(el, drag.window_key, *tab, screen);
                                 if drag.live_detached.is_some() {
@@ -1224,18 +1252,18 @@ impl App {
         let shared = self.shared.as_mut().expect("application initialisée");
         if native_started {
             shared.native_url_drag = Some(drag.window_key);
-            self.set_drag_visuals(None, None);
+            self.set_drag_visuals(None, None, None);
         } else {
             shared.pointer_drag = Some(drag);
-            self.set_drag_visuals(dragging_tab, drop_at);
+            self.set_drag_visuals(dragging_tab, drop_at, split_drop);
         }
     }
 
-    fn finish_drag(&mut self, screen: Option<ScreenPoint>) {
+    fn finish_drag(&mut self, el: &ActiveEventLoop, screen: Option<ScreenPoint>) {
         let Some(mut drag) = self.shared.as_mut().and_then(|s| s.pointer_drag.take()) else {
             return;
         };
-        self.set_drag_visuals(None, None);
+        self.set_drag_visuals(None, None, None);
         if let (DragKind::Tab(tab), Some(mut live)) = (&drag.kind, drag.live_detached.take()) {
             let screen = screen.unwrap_or(live.cursor);
             live.follow(screen);
@@ -1248,9 +1276,7 @@ impl App {
             return;
         };
         if let Some(point) = screen.and_then(|screen| WindowBounds::of(&self.windows[index].window).map(|bounds| bounds.local(screen))) {
-            if matches!(drag.kind, DragKind::Bookmark { .. }) {
-                drag.update_distance(point);
-            }
+            drag.update_distance(point);
         }
         match drag.kind {
             DragKind::Bookmark { preview, .. } => self.finish_bookmark_drag(index, preview, drag.moved, screen),
@@ -1259,25 +1285,52 @@ impl App {
                 WindowContext::new(&mut self.windows[index], shared)
                     .dispatch(UiAction::OpenOmnibox);
             }
-            DragKind::Tab(tab) if drag.moved => {
+            DragKind::Tab(tab) => {
                 let source = &self.windows[index];
-                let destination = screen.and_then(|screen| self.tab_drop(source, tab, screen));
+                let destination = screen.filter(|_| drag.moved)
+                    .and_then(|screen| self.tab_drop(source, tab, drag.split_partner, screen));
                 match destination {
                     Some(TabDrop::Transfer { window_key, index }) => {
                         self.move_tab_to_window(drag.window_key, window_key, tab, Some(index), true);
                     }
-                    Some(TabDrop::Reorder(to)) => {
-                        let source = &mut self.windows[index];
-                        if source.browser.move_tab(tab, to) {
-                            source.dirty = true;
-                            source.window.request_redraw();
+                    Some(TabDrop::Split(edge)) => {
+                        if let Some(partner) = drag.split_partner {
+                            let shared = self.shared.as_mut().expect("application initialisée");
+                            let mut cx = WindowContext::new(&mut self.windows[index], shared);
+                            if cx.split_tab_on_edge(tab, partner, edge, true, now_ms()) {
+                                self.save_session(false);
+                            }
                         }
                     }
+                    Some(TabDrop::Detach) => {
+                        if let Some(screen) = screen {
+                            if let Some(live) = self.detach_tab_live_window(el, drag.window_key, tab, screen) {
+                                self.finish_live_drag(live, tab, None);
+                            }
+                        }
+                    }
+                    Some(TabDrop::Reorder(to)) => {
+                        self.windows[index].browser.move_tab(tab, to);
+                        self.activate_clicked_tab(index, tab);
+                    }
+                    None if !drag.moved => self.activate_clicked_tab(index, tab),
                     _ => {}
                 }
             }
             _ => {}
         }
+    }
+
+    fn activate_clicked_tab(&mut self, index: usize, tab: TabId) {
+        let win = &mut self.windows[index];
+        let shared = self.shared.as_mut().expect("application initialisée");
+        let action = if win.browser.split_group_for_tab(tab).is_some() {
+            UiAction::ActivateSplitPane(tab)
+        } else {
+            UiAction::ActivateTab(tab)
+        };
+        WindowContext::new(win, shared).dispatch(action);
+        win.window.request_redraw();
     }
 
     fn finish_live_drag(&mut self, mut live: LiveDetachedWindow, tab: TabId, target: Option<(u32, usize)>) {
@@ -1297,7 +1350,10 @@ impl App {
         }
     }
 
-    fn set_drag_visuals(&mut self, dragging: Option<(u32, TabId)>, drop_at: Option<(u32, usize)>) {
+    fn set_drag_visuals(
+        &mut self, dragging: Option<(u32, TabId)>, drop_at: Option<(u32, usize)>,
+        split_drop: Option<(u32, SplitEdge, (f32, f32))>,
+    ) {
         for win in &mut self.windows {
             let tab = dragging
                 .filter(|(key, _)| *key == win.key)
@@ -1305,9 +1361,19 @@ impl App {
             let index = drop_at
                 .filter(|(key, _)| *key == win.key)
                 .map(|(_, index)| index);
-            if win.ui.dragging_tab != tab || win.ui.tab_drop_index != index {
+            let preview = split_drop.filter(|&(key, _, _)| key == win.key);
+            let edge = preview.map(|(_, edge, _)| edge);
+            let cursor = preview.map(|(_, _, cursor)| cursor);
+            let preview_changed = win.ui.split_drop_edge != edge || win.ui.split_drop_cursor != cursor;
+            let tab_changed = win.ui.dragging_tab != tab;
+            if preview_changed || tab_changed || win.ui.tab_drop_index != index {
+                win.ui.split_drop_edge = edge;
+                win.ui.split_drop_cursor = cursor;
                 win.ui.dragging_tab = tab;
                 win.ui.tab_drop_index = index;
+                if tab_changed {
+                    win.tick_compact(Instant::now());
+                }
                 win.dirty = true;
                 win.window.request_redraw();
             }
@@ -1331,7 +1397,8 @@ impl App {
             match (&drag.kind, &drag.live_detached) {
                 (DragKind::Tab(tab), Some(live)) => self.windows.iter().find(|win| win.key == live.window_key)
                     .is_none_or(|win| win.browser.active_tab != Some(*tab) || win.ui.content_fullscreen),
-                (DragKind::Tab(tab), None) => source.browser.active_tab != Some(*tab),
+                (DragKind::Tab(tab), None) => source.browser.tab(*tab).is_none()
+                    || source.browser.active_tab != drag.source_active_tab,
                 (DragKind::Bookmark { tab, preview }, _) => source.browser.active_tab != *tab
                     || source.wants_overlay()
                     || !shared.bookmarks.iter().any(|b| b.id == preview.bookmark_id),
@@ -1346,7 +1413,7 @@ impl App {
             }
         }
         if self.shared.as_ref().is_some_and(|s| s.pointer_drag.is_none()) {
-            self.set_drag_visuals(None, None);
+            self.set_drag_visuals(None, None, None);
             for win in &mut self.windows {
                 win.cancel_bookmark_drag();
             }
@@ -1369,13 +1436,13 @@ impl App {
                     WindowContext::new(&mut self.windows[index], shared).show_toast("Page envoyée");
                 }
             }
-            self.set_drag_visuals(None, None);
+            self.set_drag_visuals(None, None, None);
         }
     }
 }
 
 impl ApplicationHandler<UserEvent> for App {
-    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::GlobalCursorMoved {
                 native_window_id,
@@ -1390,12 +1457,37 @@ impl ApplicationHandler<UserEvent> for App {
                 else {
                     return;
                 };
+                let key = win.key;
+                let mut screen = None;
+                let mut command = None;
                 if let Some(shared) = self.shared.as_mut() {
+                    if let Some(drag) = shared.pointer_drag.as_ref().filter(|drag| {
+                        drag.window_key == key && matches!(drag.kind, DragKind::Tab(_))
+                    }) {
+                        screen = if drag.live_detached.is_some() {
+                            imagine_platform::global_cursor_position().map(ScreenPoint::from_global)
+                        } else {
+                            // Même repère que CursorMoved, y compris au-dessus de la WebView.
+                            WindowBounds::of(&win.window).map(|bounds| bounds.screen_from_logical((x, y)))
+                        };
+                    }
                     let mut cx = WindowContext::new(win, shared);
-                    cx.on_global_cursor(x, y, in_bounds);
+                    if cx.win.dragging_split_divider.is_some() {
+                        cx.win.cursor = (x, y);
+                        cx.update_split_divider_drag();
+                    } else {
+                        cx.on_global_cursor(x, y, in_bounds);
+                    }
                     if cx.win.dirty {
                         cx.win.window.request_redraw();
                     }
+                    command = cx.command;
+                }
+                if let Some(command) = command {
+                    self.execute_command(el, key, command);
+                }
+                if let Some(screen) = screen {
+                    self.update_drag(el, screen);
                 }
                 self.refresh_cursor_monitor_flags();
             }
@@ -1524,6 +1616,11 @@ impl ApplicationHandler<UserEvent> for App {
             PhysicalPosition::new(f64::from(x) * scale, f64::from(y) * scale)
         };
         let screen = shared.pointer_drag.as_ref().and_then(|drag| {
+            if left_released && drag.window_key == key && matches!(drag.kind, DragKind::Tab(_)) {
+                if let Some(position) = imagine_platform::global_cursor_position() {
+                    return Some(ScreenPoint::from_global(position));
+                }
+            }
             if drag.live_detached.is_some() {
                 if !main_like || drag.window_key != key || (cursor_moved.is_none() && !left_released) {
                     return None;
@@ -1546,9 +1643,13 @@ impl ApplicationHandler<UserEvent> for App {
                 })
         });
 
-        if created_webview && shared.tabs.live_webview_count() > shared.settings.memory_policy.max_live_webviews {
-            // Le dépassement du budget respecte la grâce, indépendamment de la pression OS.
-            Self::run_memory_governor(shared, &mut self.windows, MemoryPressure::Normal);
+        if created_webview {
+            let visible = self.windows.iter().map(|win| win.browser.visible_tabs().len()).sum::<usize>();
+            let max_live = shared.settings.memory_policy.max_live_webviews.max(visible + 1);
+            if shared.tabs.live_webview_count() > max_live {
+                // Le dépassement du budget respecte la grâce, indépendamment de la pression OS.
+                Self::run_memory_governor(shared, &mut self.windows, MemoryPressure::Normal);
+            }
         }
         if focused || left_pressed {
             self.bring_to_front(index);
@@ -1558,7 +1659,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.clear_cancelled_drag();
         if left_released {
-            self.finish_drag(screen);
+            self.finish_drag(el, screen);
         } else if let Some(screen) = screen.filter(|_| {
             self.shared
                 .as_ref()
@@ -1737,6 +1838,16 @@ impl WinState {
             ui,
             compact,
             pip_drag: None,
+            dragging_opacity_slider: None,
+            split_anim: Default::default(),
+            split_transition: None,
+            dragging_split_divider: None,
+            last_divider_click: None,
+            divider_drag_origin: (0.0, 0.0),
+            reader_docs: Default::default(),
+            reader_scrolls: Default::default(),
+            frame_tab: None,
+            tab_drop_content: Default::default(),
             video_tabs: Default::default(),
             modifiers: Default::default(),
             select_all_field: false,
