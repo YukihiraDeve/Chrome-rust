@@ -8,6 +8,7 @@ use glyphon::{
     Attrs, Buffer, Cache, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
     TextArea, TextAtlas, TextBounds, TextRenderer, Viewport, Weight, Wrap,
 };
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use std::sync::Arc;
 
 const TRIM_INTERVAL_FRAMES: u64 = 64;
@@ -44,7 +45,15 @@ pub enum GpuError {
 
 pub type GpuResult<T> = Result<T, GpuError>;
 
-/// Surface de présentation + ressources texte propres à la fenêtre.
+enum SurfaceOwner {
+    Window(Arc<winit::window::Window>),
+    Raw {
+        raw_display: RawDisplayHandle,
+        raw_window: RawWindowHandle,
+    },
+}
+
+/// Surface de présentation + ressources texte propres à la fenêtre ou couche native.
 pub struct GpuSurface {
     pub surface: wgpu::Surface<'static>,
     pub config: wgpu::SurfaceConfiguration,
@@ -56,7 +65,7 @@ pub struct GpuSurface {
     pub frame_count: u64,
     pub transparent: bool,
     // La fenêtre doit être détruite après la surface (ordre des champs).
-    window: Arc<winit::window::Window>,
+    owner: SurfaceOwner,
 }
 
 pub struct GpuContext {
@@ -257,7 +266,14 @@ impl GpuContext {
             scratch_instances: Vec::new(),
             scratch_buffers: Vec::new(),
         };
-        let gs = ctx.build_surface(surface, window, true)?;
+        let size = window.inner_size();
+        let gs = ctx.build_surface(
+            surface,
+            SurfaceOwner::Window(window),
+            size.width,
+            size.height,
+            true,
+        )?;
         Ok((ctx, gs))
     }
 
@@ -271,13 +287,60 @@ impl GpuContext {
             .instance
             .create_surface(window.clone())
             .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
-        self.build_surface(surface, window, transparent)
+        let size = window.inner_size();
+        self.build_surface(
+            surface,
+            SurfaceOwner::Window(window),
+            size.width,
+            size.height,
+            transparent,
+        )
+    }
+
+    /// Crée et configure une `GpuSurface` à partir de handles natifs bruts
+    /// (ex. la sous-vue Metal d'une couche flottante macOS), avec la même
+    /// configuration de format et d'alpha transparent que [`Self::create_surface`].
+    ///
+    /// # Safety
+    /// `raw_display` et `raw_window` doivent pointer vers un affichage et une vue/fenêtre
+    /// natifs valides et le rester jusqu'à la destruction de la `GpuSurface` retournée.
+    pub unsafe fn create_surface_unsafe(
+        &self,
+        raw_display: RawDisplayHandle,
+        raw_window: RawWindowHandle,
+        width: u32,
+        height: u32,
+        transparent: bool,
+    ) -> GpuResult<GpuSurface> {
+        // SAFETY: garanti par la précondition de la fonction ; la surface est détruite
+        // avant les handles natifs détenus par l'appelant.
+        let surface = unsafe {
+            self.instance.create_surface_unsafe(
+                wgpu::SurfaceTargetUnsafe::RawHandle {
+                    raw_display_handle: Some(raw_display),
+                    raw_window_handle: raw_window,
+                },
+            )
+        }
+        .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
+        self.build_surface(
+            surface,
+            SurfaceOwner::Raw {
+                raw_display,
+                raw_window,
+            },
+            width,
+            height,
+            transparent,
+        )
     }
 
     fn build_surface(
         &self,
         surface: wgpu::Surface<'static>,
-        window: Arc<winit::window::Window>,
+        owner: SurfaceOwner,
+        width: u32,
+        height: u32,
         transparent: bool,
     ) -> GpuResult<GpuSurface> {
         let caps = surface.get_capabilities(&self.adapter);
@@ -291,12 +354,11 @@ impl GpuContext {
                 alpha_mode,
                 wgpu::CompositeAlphaMode::Opaque | wgpu::CompositeAlphaMode::Auto
             );
-        let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            width: size.width.max(1),
-            height: size.height.max(1),
+            width: width.max(1),
+            height: height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
             desired_maximum_frame_latency: 1,
             alpha_mode,
@@ -345,7 +407,7 @@ impl GpuContext {
             overlay_text_renderer,
             frame_count: 0,
             transparent,
-            window,
+            owner,
         })
     }
 
@@ -482,10 +544,28 @@ impl GpuContext {
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Lost => {
-                surface.surface = self
-                    .instance
-                    .create_surface(surface.window.clone())
-                    .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
+                surface.surface = match &surface.owner {
+                    SurfaceOwner::Window(window) => self
+                        .instance
+                        .create_surface(window.clone())
+                        .map_err(|e| GpuError::CreateSurface(e.to_string()))?,
+                    SurfaceOwner::Raw {
+                        raw_display,
+                        raw_window,
+                    } => {
+                        // SAFETY: l'appelant de `create_surface_unsafe` garantit la validité
+                        // des handles pendant toute la durée de vie de `GpuSurface`.
+                        unsafe {
+                            self.instance.create_surface_unsafe(
+                                wgpu::SurfaceTargetUnsafe::RawHandle {
+                                    raw_display_handle: Some(*raw_display),
+                                    raw_window_handle: *raw_window,
+                                },
+                            )
+                        }
+                        .map_err(|e| GpuError::CreateSurface(e.to_string()))?
+                    }
+                };
                 surface.surface.configure(&self.device, &surface.config);
                 return Ok(());
             }

@@ -57,7 +57,7 @@ fn excerpt(s: &str, max: usize) -> String {
 
 fn layout_label(b: &BrowserState) -> &'static str {
     match b.settings.layout {
-        LayoutMode::Horizontal => "Onglets verticaux",
+        LayoutMode::Compact | LayoutMode::Horizontal => "Onglets verticaux",
         LayoutMode::Vertical => "Onglets horizontaux",
     }
 }

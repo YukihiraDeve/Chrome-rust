@@ -113,6 +113,7 @@ pub enum UiAction {
     GoForward,
     Reload,
     OpenOmnibox,
+    OpenNewTabSearch,
     CloseOmnibox,
     SelectSuggestion(usize),
     OpenUrl(String),
@@ -282,6 +283,9 @@ pub enum UiAction {
     SubmitNewFolderModal,
     DeleteBookmarkFolder(i64),
     OpenBookmarkFolderInManager(i64),
+    ToggleCompactTabsPinned,
+    ExpandCompactPill,
+    DismissCompactHint,
 }
 
 /// Ligne d'un menu contextuel.
@@ -331,6 +335,7 @@ pub struct UiState {
     /// Position d'insertion dans la liste complète des onglets.
     pub tab_drop_index: Option<usize>,
     pub omnibox_open: bool,
+    pub omnibox_from_newtab: bool,
     pub omnibox_input: String,
     /// Index en `char`, toujours `<= omnibox_input.chars().count()`.
     pub omnibox_cursor: usize,
@@ -397,6 +402,17 @@ pub struct UiState {
     /// Réserve de l'espace pour afficher le toast au-dessus de la WebView native.
     pub dock_toast: bool,
     pub context_menu: Option<ContextMenuState>,
+    pub compact_tabs_revealed: bool,
+    /// 0.0 = masqué, 1.0 = affiché.
+    pub compact_tabs_anim: f32,
+    pub compact_reading: bool,
+    /// `true` quand la souris survole la pastille réduite pour la ré-agrandir.
+    pub compact_pill_expanded: bool,
+    /// 0.0 = barre complète, 1.0 = pastille réduite domaine.
+    pub compact_pill_anim: f32,
+    /// Repli de sécurité si la couche flottante échoue sur WebView.
+    pub compact_force_classic: bool,
+    pub reduce_transparency: bool,
 }
 
 impl Default for UiState {
@@ -412,6 +428,7 @@ impl Default for UiState {
             dragging_tab: None,
             tab_drop_index: None,
             omnibox_open: false,
+            omnibox_from_newtab: false,
             omnibox_input: String::new(),
             omnibox_cursor: 0,
             omnibox_suggestions: Vec::new(),
@@ -471,6 +488,13 @@ impl Default for UiState {
             toast: None,
             dock_toast: false,
             context_menu: None,
+            compact_tabs_revealed: false,
+            compact_tabs_anim: 0.0,
+            compact_reading: false,
+            compact_pill_expanded: false,
+            compact_pill_anim: 0.0,
+            compact_force_classic: false,
+            reduce_transparency: false,
         }
     }
 }
@@ -503,6 +527,7 @@ fn clean(s: &str) -> String {
 
 impl UiState {
     pub fn close_all_menus(&mut self) {
+        self.omnibox_from_newtab = false;
         self.menu_open = false;
         self.password_picker_open = false;
         self.password_picker_scroll_y = 0.0;
@@ -533,7 +558,8 @@ impl UiState {
                 UiAction::NoOp | UiAction::ToggleMenu | UiAction::NewTab | UiAction::NewWindow
                 | UiAction::NewPrivateWindow | UiAction::OpenInternalPage(InternalPage::Downloads | InternalPage::Settings)
                 | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom | UiAction::ToggleWindowFullscreen
-                | UiAction::PrintPage | UiAction::OpenFindInPage | UiAction::OpenCustomize | UiAction::QuitApp,
+                | UiAction::PrintPage | UiAction::OpenFindInPage | UiAction::OpenCustomize
+                | UiAction::ToggleCompactTabsPinned | UiAction::QuitApp,
             ) if self.menu_open => {
                 self.active_submenu = None;
             }
@@ -558,12 +584,18 @@ impl UiState {
     pub fn open_omnibox(&mut self, initial: &str) {
         self.close_all_menus();
         self.omnibox_open = true;
+        self.omnibox_from_newtab = false;
         self.omnibox_input = clean(initial);
         self.omnibox_cursor = self.char_count();
         self.omnibox_all_selected = !self.omnibox_input.is_empty();
         self.omnibox_suggestions.clear();
         self.omnibox_selected = 0;
         self.omnibox_cursor_x_px = 0.0;
+    }
+
+    pub fn open_newtab_search(&mut self) {
+        self.open_omnibox("");
+        self.omnibox_from_newtab = true;
     }
 
     /// Ouvre un menu contextuel (ferme l'Omnibox et le menu `•••`).
@@ -579,6 +611,7 @@ impl UiState {
 
     pub fn close_omnibox(&mut self) {
         self.omnibox_open = false;
+        self.omnibox_from_newtab = false;
         self.omnibox_input.clear();
         self.omnibox_cursor = 0;
         self.omnibox_all_selected = false;

@@ -1,11 +1,11 @@
 use imagine_core::{AccentColor, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, EngineKind, InternalPage, LayoutMode, Lifecycle, MemoryPressure, PipCorner, PipDragMode, ResolvedTheme, TabId, ThemeMode};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
-use imagine_gpu::{ImageId, TextAlign};
+use imagine_gpu::{ImageId, QuadIcon, TextAlign};
 use imagine_platform::MemorySnapshot;
 use imagine_search::{Suggestion, SuggestionKind};
 
 use crate::draw::{contains, r};
-use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, TAB_BAR_H, TOOLBAR_H};
+use crate::layout::{address_bar_rect, build_frame, FrameOutput, PageData, RenderInput, BOOKMARKS_BAR_H, COMPACT_TOP_SAFE_H, MAC_TRAFFIC_LIGHTS_W, TAB_BAR_H, TOOLBAR_H};
 use crate::state::{BookmarkPopoverState, MainSubmenu, PlatformChrome, SettingsSection, UiAction, UiState};
 use crate::DEFAULT_PIP_ASPECT;
 use imagine_core::{AvailableUpdate, SearchEngineId, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID};
@@ -53,6 +53,8 @@ fn test_input<'a>(b: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
         resize_inset: 0.0,
         inline_overlay: false,
         overlay_opaque: false,
+        floating_separate_layer: false,
+        native_glass_active: false,
         data: PageData::default(),
     }
 }
@@ -634,7 +636,7 @@ fn overflowed_tab_bars_expose_visible_tabs_and_the_drop_marker() {
         let rc = f.tab_rects.iter().find(|(id, _)| *id == active).unwrap().1;
         assert!(f.main_list.quads.iter().any(|q| q.x == rc.x && q.y == rc.y && q.border_color == accent));
         assert!(f.main_list.quads.iter().any(|q| q.fill == accent && match layout {
-            LayoutMode::Horizontal => q.width == 2.0 && (q.x - rc.x).abs() <= 1.0,
+            LayoutMode::Horizontal | LayoutMode::Compact => q.width == 2.0 && (q.x - rc.x).abs() <= 1.0,
             LayoutMode::Vertical => q.height == 2.0 && (q.y - rc.y).abs() <= 1.0,
         }));
         if layout == LayoutMode::Horizontal {
@@ -663,7 +665,7 @@ fn horizontal_hit_testing_mac_and_windows() {
     assert_eq!(f.hit_test_main(20.0, 20.0), Some(UiAction::StartWindowDrag));
     assert!(f.hit_boxes.iter().all(|h| h.action != UiAction::WindowClose));
     let first = find(&f, &UiAction::ActivateTab(TabId(1)));
-    assert!(first.x >= 78.0);
+    assert!(first.x >= MAC_TRAFFIC_LIGHTS_W);
 
     let f = frame(&b, &ui, ResolvedTheme::Light, PlatformChrome::Windows, true, None);
     assert_eq!(f.hit_test_main(1280.0 - 21.0, 21.0), Some(UiAction::WindowClose));
@@ -804,6 +806,24 @@ fn omnibox_utf8_editing() {
 }
 
 #[test]
+fn newtab_search_focus_is_cleared_on_close_or_reopen() {
+    let mut ui = UiState::default();
+    ui.open_omnibox("ancienne recherche");
+    ui.open_newtab_search();
+    assert!(ui.omnibox_open && ui.omnibox_from_newtab && ui.omnibox_input.is_empty());
+    ui.close_omnibox();
+    assert!(!ui.omnibox_open && !ui.omnibox_from_newtab);
+
+    ui.open_newtab_search();
+    ui.close_all_menus();
+    assert!(!ui.omnibox_from_newtab);
+
+    ui.open_newtab_search();
+    ui.open_omnibox("");
+    assert!(ui.omnibox_open && !ui.omnibox_from_newtab);
+}
+
+#[test]
 fn omnibox_navigation_and_completion() {
     let mut ui = UiState::default();
     ui.open_omnibox("ru");
@@ -890,7 +910,7 @@ fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
             .map(UiAction::SetSearchEngine)
             .chain([UiAction::ToggleGoogleSuggestions, UiAction::ToggleAutocompleteUrls]).collect()),
         (Appearance, "Apparence", vec![
-            UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
+            UiAction::SetLayout(LayoutMode::Compact), UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
             UiAction::SetTheme(ThemeMode::System), UiAction::SetTheme(ThemeMode::Light), UiAction::SetTheme(ThemeMode::Dark),
             UiAction::ToggleBookmarksBar, UiAction::ToggleChromeTranslucency, UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::OpenCustomize,
         ]),
@@ -1215,6 +1235,8 @@ fn frame_data(b: &BrowserState, ui: &UiState, inline: bool, data: PageData<'_>) 
         resize_inset: 0.0,
         inline_overlay: inline,
         overlay_opaque: false,
+        floating_separate_layer: false,
+        native_glass_active: false,
         data,
     })
 }
@@ -1718,6 +1740,8 @@ fn opaque_overlay_has_no_margin() {
         resize_inset: 0.0,
         inline_overlay: false,
         overlay_opaque: true,
+        floating_separate_layer: false,
+        native_glass_active: false,
         data: PageData::default(),
     });
     let (rect, panel) = (f.overlay_rect.unwrap(), f.overlay_panel_rect.unwrap());
@@ -2073,7 +2097,7 @@ fn new_tab_centers_the_mascot_above_search() {
                 for (width, height) in [(1280.0, 800.0), (380.0, 300.0), (240.0, 180.0)] {
                     let f = build_frame(&RenderInput { width, height, theme, platform, ..test_input(&b, &ui) });
                     let content = f.content_rect;
-                    let bar = find(&f, &UiAction::OpenOmnibox);
+                    let bar = find(&f, &UiAction::OpenNewTabSearch);
                     assert!(bar.y >= content.y && bar.y + bar.height <= content.y + content.height);
                     assert!(!f.main_list.texts.iter().any(|t| t.text == "Im" && t.y >= content.y && t.x >= content.x));
                     let mut page_images = f.main_list.images.iter()
@@ -2098,6 +2122,74 @@ fn new_tab_centers_the_mascot_above_search() {
                         && overlaps(logo, Rect { x: q.x, y: q.y, width: q.width, height: q.height })));
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn newtab_omnibox_keeps_search_and_suggestions_under_the_mascot() {
+    let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+    for layout in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let b = browser(layout);
+        let mut ui = UiState { compact_pill_anim: 1.0, ..UiState::default() };
+        let render = |ui: &UiState, inline_overlay| {
+            build_frame(&RenderInput { inline_overlay, ..test_input(&b, ui) })
+        };
+        let idle = render(&ui, true);
+        let bar = find(&idle, &UiAction::OpenNewTabSearch);
+        let (x, y) = center(&bar);
+        assert_eq!(idle.hit_test_main(x, y), Some(UiAction::OpenNewTabSearch));
+        let address = find(&idle, &UiAction::OpenOmnibox);
+
+        ui.open_newtab_search();
+        ui.omnibox_insert_str("éza");
+        ui.omnibox_move_left();
+        ui.omnibox_cursor_x_px = 15.0;
+        ui.omnibox_suggestions = (0..8).map(|i| sugg(&format!("Suggestion {i}"), "")).collect();
+        ui.omnibox_select_prev();
+        let focused = render(&ui, true);
+        let [(field, radius), (dropdown, 14.0)] = focused.overlay_panels.as_slice() else {
+            panic!("Deux panneaux attendus pour {layout:?}");
+        };
+        assert_eq!((*field, *radius), (bar, bar.height / 2.0));
+        assert_eq!((dropdown.x, dropdown.width), (bar.x, bar.width));
+        assert_eq!(dropdown.y, bar.y + bar.height + crate::omnibox::COMPACT_DROPDOWN_GAP);
+        assert_eq!(focused.hit_test_main(x, y), Some(UiAction::OpenNewTabSearch));
+        let (x, y) = center(&address);
+        assert_eq!(focused.hit_test_main(x, y), Some(UiAction::OpenOmnibox));
+        assert!(focused.main_list.texts.iter().any(|text| contains(&address, text.x, text.y)));
+        assert!(!focused.main_list.texts.iter().any(|text| contains(&bar, text.x, text.y)));
+        assert_eq!(crate::layout::omnibox_input_font_size(&b, &ui), crate::omnibox::NEWTAB_SEARCH_FONT);
+        let (x, y) = center(&find(&focused, &UiAction::SelectSuggestion(7)));
+        assert_eq!(focused.hit_test_main(x, y), Some(UiAction::SelectSuggestion(7)));
+        assert_eq!(focused.hit_test_main(20.0, 700.0), Some(UiAction::CloseOmnibox));
+        assert!(focused.main_list.overlay_texts.iter().any(|text| {
+            text.text == "éza" && text.x == bar.x + 38.0 && text.size == 14.0
+        }));
+        assert!(focused.main_list.overlay_quads.iter().any(|quad| {
+            quad.x == bar.x + 38.0 + ui.omnibox_cursor_x_px && quad.width == 1.8 && quad.fill == pal.accent_bright
+        }));
+        assert!(focused.main_list.overlay_texts.iter().any(|text| text.text == "Google"));
+        assert!(focused.main_list.overlay_texts.iter().any(|text| text.text == "Moteur par défaut : Google"));
+
+        let separate = render(&ui, false);
+        let origin = separate.overlay_rect.unwrap();
+        for (window_rect, local_rect) in [(field, separate.overlay_panels[0].0), (dropdown, separate.overlay_panels[1].0)] {
+            assert_eq!(local_rect, Rect { x: window_rect.x - origin.x, y: window_rect.y - origin.y, ..*window_rect });
+        }
+
+        ui.open_omnibox("");
+        let expected_top_font = if layout == LayoutMode::Compact {
+            crate::omnibox::COMPACT_INPUT_FONT
+        } else {
+            crate::omnibox::PANEL_INPUT_FONT
+        };
+        assert_eq!(crate::layout::omnibox_input_font_size(&b, &ui), expected_top_font);
+        let top = render(&ui, true).overlay_panels[0].0;
+        assert!(top.y < bar.y);
+        if layout == LayoutMode::Compact {
+            assert_eq!(address.y, 10.0);
+            assert_eq!(top, address);
         }
     }
 }
@@ -2193,7 +2285,8 @@ fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
         assert!(f.overlay_list.is_none());
         for action in AccentColor::ALL.map(UiAction::SetAccent).into_iter().chain([
             UiAction::CloseCustomize, UiAction::SetTheme(ThemeMode::System), UiAction::SetTheme(ThemeMode::Light),
-            UiAction::SetTheme(ThemeMode::Dark), UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
+            UiAction::SetTheme(ThemeMode::Dark), UiAction::SetLayout(LayoutMode::Compact),
+            UiAction::SetLayout(LayoutMode::Horizontal), UiAction::SetLayout(LayoutMode::Vertical),
         ]) {
             let (x, y) = center(&find(&f, &action));
             assert_eq!(f.hit_test_main(x, y), Some(action));
@@ -2214,7 +2307,7 @@ fn customize_is_docked_and_scrolls_to_all_appearance_controls() {
         assert!(has(&opaque, &UiAction::ToggleChromeTranslucency));
         assert!(!has(&opaque, &UiAction::SetChromeOpacity(84)));
         if layout == LayoutMode::Vertical {
-            assert!(f.main_list.texts.iter().any(|t| t.text == "Disponible en disposition horizontale"));
+            assert!(f.main_list.texts.iter().any(|t| t.text == "Disponible en disposition Classique"));
             assert!(f.main_list.texts.iter().any(|t| t.text.starts_with("Remplacés par les favoris")));
         }
         for action in [UiAction::ToggleNewTabTintedBg, UiAction::ResetAppearanceDefaults] {
@@ -2744,7 +2837,7 @@ fn onboarding_steps_fill_the_window_without_web_content() {
         ]),
         (Personalization, vec![22.0, 40.0], vec![
             OnboardingBack, OnboardingNext, SetTheme(ThemeMode::System), SetTheme(ThemeMode::Light),
-            SetTheme(ThemeMode::Dark), SetLayout(LayoutMode::Horizontal), SetLayout(LayoutMode::Vertical),
+            SetTheme(ThemeMode::Dark), SetLayout(LayoutMode::Compact), SetLayout(LayoutMode::Horizontal), SetLayout(LayoutMode::Vertical),
         ]),
         (SearchEngine, vec![22.0], vec![OnboardingBack, OnboardingNext]),
         (FinalSettings, vec![22.0], vec![
@@ -2870,5 +2963,397 @@ fn onboarding_preview_and_summary_follow_current_settings() {
                   "Google Chrome · 42 favoris, 120 entrées",
                   "Astuce : Ctrl+L place le curseur dans la barre d'adresse."] {
         assert!(ready.main_list.texts.iter().any(|t| t.text == label), "{label}");
+    }
+}
+
+// ───────────────────────────── Redesign Compact / Flottant ─────────────────────────────
+
+#[test]
+fn compact_content_rect_geometry_and_reveal_invariance() {
+    let mut b = browser(LayoutMode::Compact);
+    let mut ui = UiState::default();
+
+    // 1. Nouvel onglet : plein écran (0 px réservés).
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.compact_active);
+    assert!(!f.compact_tabs_visible);
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    // 2. Page web en haut de page : plein écran dès y = 0 (barre flottante par-dessus le site, zéro bande grise).
+    b.navigate_active("https://carnet.exemple.fr/interface-sobre", 1);
+    let f = build_frame(&test_input(&b, &ui));
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    // Mode Lecteur : plein écran dès y = 0 également.
+    b.switch_active_engine(EngineKind::Reader);
+    let f_reader = build_frame(&test_input(&b, &ui));
+    assert_eq!((f_reader.content_rect.y, f_reader.content_rect.height), (0.0, 800.0));
+    b.switch_active_engine(EngineKind::WebView);
+
+    // 3. Page web en lecture : plein écran 800/800 px (zéro saut de géométrie au scroll).
+    ui.compact_reading = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    // 4. Lecture + pastille ré-étendue au survol : la page conserve toute sa hauteur.
+    ui.compact_pill_expanded = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    // 5. Révélation temporaire au survol : NE décale jamais content_rect.
+    ui.compact_pill_expanded = false;
+    ui.compact_tabs_revealed = true;
+    ui.compact_tabs_anim = 1.0;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.compact_tabs_visible);
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    ui.compact_pill_expanded = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.compact_tabs_visible);
+    assert_eq!((f.content_rect.y, f.content_rect.height), (0.0, 800.0));
+
+    // 6. Onglets épinglés : toujours 38 px (en lecture comme en haut de page).
+    b.settings.compact_tabs_pinned = true;
+    let f_read = build_frame(&test_input(&b, &ui));
+    assert_eq!((f_read.content_rect.y, f_read.content_rect.height), (TAB_BAR_H, 800.0 - TAB_BAR_H));
+    ui.compact_reading = false;
+    let f_top = build_frame(&test_input(&b, &ui));
+    assert_eq!((f_top.content_rect.y, f_top.content_rect.height), (TAB_BAR_H, 800.0 - TAB_BAR_H));
+
+    // 7. Pages internes (hors NewTab) réservent la marge haute 56 px (+ pinned_h).
+    b.settings.compact_tabs_pinned = false;
+    for page in [InternalPage::Settings, InternalPage::Bookmarks, InternalPage::History, InternalPage::Memory] {
+        b.navigate_active(page.url(), 2);
+        let f = build_frame(&test_input(&b, &ui));
+        assert_eq!(f.content_rect.y, COMPACT_TOP_SAFE_H, "{page:?}");
+    }
+    b.settings.compact_tabs_pinned = true;
+    let f_settings_pinned = build_frame(&test_input(&b, &ui));
+    assert_eq!(f_settings_pinned.content_rect.y, TAB_BAR_H + COMPACT_TOP_SAFE_H);
+    b.settings.compact_tabs_pinned = false;
+
+    // 8. Repli de sécurité vers le mode classique.
+    ui.compact_force_classic = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(!f.compact_active);
+    assert_eq!(f.content_rect.y, TAB_BAR_H + TOOLBAR_H);
+}
+
+#[test]
+fn compact_full_bar_vs_reduced_pill_hit_targets_and_regions() {
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://carnet.exemple.fr/interface-sobre", 1);
+    b.tabs[0].can_go_back = true;
+    b.tabs[0].is_loading = false;
+    b.open_url_in_new_tab("https://doc.rust-lang.org/book", 2);
+    b.activate_tab(TabId(1), 3);
+
+    // Barre complète (pill_anim = 0.0) : pas de badge compteur d'onglets, étoile favori conservée.
+    let mut ui = UiState::default();
+    let f = build_frame(&test_input(&b, &ui));
+    for action in [
+        UiAction::GoBack,
+        UiAction::Reload,
+        UiAction::ToggleBookmark,
+        UiAction::ToggleMenu,
+        UiAction::OpenOmnibox,
+    ] {
+        let rc = find(&f, &action);
+        let (x, y) = center(&rc);
+        assert_eq!(f.hit_test_main(x, y), Some(action.clone()), "barre complète : {action:?}");
+    }
+    assert_eq!(f.compact_pill_rect.height, 36.0);
+    assert!(f.main_list.overlay_texts.iter().any(|t| t.text == "carnet.exemple.fr"));
+    assert!(f.main_list.overlay_texts.iter().any(|t| t.text == "/interface-sobre"));
+    assert!(
+        !f.main_list.overlay_texts.iter().any(|t| t.text == b.tabs.len().to_string()),
+        "le badge compteur d'onglets ne doit plus être affiché dans la pilule compacte"
+    );
+    // Icônes vectorielles SDF (Back + Reload) au lieu de glyphes texte.
+    assert!(f.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Back && q.width == 16.0));
+    assert!(f.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Reload && q.width == 16.0));
+    assert!(!f.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Stop));
+    assert!(f.main_list.overlay_texts.iter().all(|t| t.text != "<" && t.text != "↻"));
+
+    // Chargement actif -> bouton StopLoading remplace Reload (icône SDF Stop).
+    b.tabs[0].is_loading = true;
+    ui.load_progress = 0.45;
+    let f_load = build_frame(&test_input(&b, &ui));
+    assert!(has(&f_load, &UiAction::StopLoading));
+    assert!(!has(&f_load, &UiAction::Reload));
+    assert!(f_load.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Back));
+    assert!(f_load.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Stop && q.width == 16.0));
+    assert!(!f_load.main_list.overlay_quads.iter().any(|q| q.icon == QuadIcon::Reload));
+
+    // Pastille réduite en lecture (pill_anim = 1.0) : boutons superflus absents, ExpandCompactPill présent.
+    b.tabs[0].is_loading = false;
+    ui.compact_reading = true;
+    ui.compact_pill_anim = 1.0;
+    let f_pill = build_frame(&test_input(&b, &ui));
+    for gone in [
+        UiAction::GoBack,
+        UiAction::Reload,
+        UiAction::ToggleBookmark,
+        UiAction::ToggleMenu,
+        UiAction::OpenOmnibox,
+    ] {
+        assert!(!has(&f_pill, &gone), "pastille réduite ne doit pas exposer {gone:?}");
+    }
+    let pill = find(&f_pill, &UiAction::ExpandCompactPill);
+    assert_eq!(pill, f_pill.compact_pill_rect);
+    assert_eq!(pill.height, 28.0);
+    assert!(pill.width < 280.0);
+    // Seul le domaine reste visible (sans chemin).
+    assert!(f_pill.main_list.overlay_texts.iter().any(|t| t.text == "carnet.exemple.fr"));
+    assert!(!f_pill.main_list.overlay_texts.iter().any(|t| t.text == "/interface-sobre"));
+    // Seule la pastille (+ éventuel bandeau astuce) figure dans les hit regions.
+    assert_eq!(f_pill.floating_hit_regions.len(), 2); // pastille + hint
+}
+
+#[test]
+fn compact_revealed_tabs_pin_button_and_hint_banner() {
+    let mut b = browser(LayoutMode::Compact);
+    b.open_url_in_new_tab("https://example.org", 1);
+
+    // Au repos : pas de bouton épingle, mais bandeau d'astuce visible.
+    let mut ui = UiState::default();
+    for (platform, expected_sc) in [(PlatformChrome::MacOs, "⇧⌘E"), (PlatformChrome::Windows, "Ctrl+Maj+E")] {
+        let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+        assert!(!has(&f, &UiAction::ToggleCompactTabsPinned));
+        assert!(has(&f, &UiAction::DismissCompactHint));
+        assert!(
+            f.main_list.overlay_texts.iter().any(|t| t.text.contains(expected_sc)),
+            "astuce doit afficher {expected_sc}"
+        );
+    }
+
+    // Une fois l'astuce fermée : bandeau absent.
+    b.settings.compact_hint_dismissed = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(!has(&f, &UiAction::DismissCompactHint));
+
+    // Onglets révélés : bouton Épingle + onglets + bouton + présents.
+    ui.compact_tabs_revealed = true;
+    ui.compact_tabs_anim = 1.0;
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        let f = build_frame(&RenderInput { platform, ..test_input(&b, &ui) });
+        assert!(f.compact_tabs_visible);
+        let pin = find(&f, &UiAction::ToggleCompactTabsPinned);
+        let (x, y) = center(&pin);
+        assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleCompactTabsPinned));
+        assert_eq!(f.tab_rects.len(), 2);
+        if platform == PlatformChrome::MacOs {
+            assert!(f.tab_rects[0].1.x >= MAC_TRAFFIC_LIGHTS_W);
+        }
+        assert!(has(&f, &UiAction::NewTab));
+        assert!(!f.compact_hover_keep_rects.is_empty());
+        assert_eq!(has(&f, &UiAction::WindowClose), platform == PlatformChrome::Windows);
+    }
+}
+
+#[test]
+fn compact_separate_floating_layer_and_liquid_glass_alpha() {
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://carnet.exemple.fr/interface-sobre", 1);
+    b.settings.compact_hint_dismissed = true;
+    let mut ui = UiState::default();
+
+    // floating_separate_layer = true -> floating_list & floating_hit_boxes remplis.
+    let sep = build_frame(&RenderInput {
+        floating_separate_layer: true,
+        native_glass_active: true,
+        ..test_input(&b, &ui)
+    });
+    let fl = sep.floating_list.as_ref().expect("floating_list attendue");
+    assert_eq!(fl.clear_color, imagine_gpu::Color::TRANSPARENT);
+    assert!(!sep.floating_hit_boxes.is_empty());
+    assert!(!sep.floating_hit_regions.is_empty());
+    assert!(!sep.floating_backdrop_regions.is_empty());
+    let (px, py) = center(&sep.compact_pill_rect);
+    assert_eq!(sep.hit_test_floating(px, py), Some(UiAction::OpenOmnibox));
+    assert!(fl.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.54).abs() < 0.02));
+
+    let sep_dark = build_frame(&RenderInput {
+        theme: ResolvedTheme::Dark,
+        floating_separate_layer: true,
+        native_glass_active: true,
+        ..test_input(&b, &ui)
+    });
+    let fl_sep_dark = sep_dark.floating_list.as_ref().unwrap();
+    assert!(fl_sep_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.48).abs() < 0.02));
+
+    // native_glass_active = false -> alpha plus soutenu (~0.78 clair / ~0.76 sombre).
+    let fallback_light = build_frame(&RenderInput {
+        theme: ResolvedTheme::Light,
+        floating_separate_layer: true,
+        native_glass_active: false,
+        ..test_input(&b, &ui)
+    });
+    let fl_light = fallback_light.floating_list.as_ref().unwrap();
+    assert!(fl_light.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.78).abs() < 0.02));
+
+    let fallback_dark = build_frame(&RenderInput {
+        theme: ResolvedTheme::Dark,
+        floating_separate_layer: true,
+        native_glass_active: false,
+        ..test_input(&b, &ui)
+    });
+    let fl_dark = fallback_dark.floating_list.as_ref().unwrap();
+    assert!(fl_dark.quads.iter().any(|q| q.glass_rim && (q.fill.a - 0.76).abs() < 0.02));
+
+    // reduce_transparency = true -> opaque (alpha 1.0, pas de glass_rim).
+    ui.reduce_transparency = true;
+    let opaque = build_frame(&RenderInput {
+        floating_separate_layer: true,
+        native_glass_active: true,
+        ..test_input(&b, &ui)
+    });
+    let fl_op = opaque.floating_list.as_ref().unwrap();
+    assert!(fl_op.quads.iter().all(|q| !q.glass_rim));
+    assert!(fl_op.quads.iter().any(|q| (q.fill.a - 1.0).abs() < 0.01));
+
+    // floating_separate_layer = false -> inline dans main_list.
+    let inline = build_frame(&RenderInput {
+        floating_separate_layer: false,
+        ..test_input(&b, &ui)
+    });
+    assert!(inline.floating_list.is_none());
+    assert!(inline.floating_hit_boxes.is_empty());
+    assert_eq!(inline.hit_test_main(px, py), Some(UiAction::OpenOmnibox));
+}
+
+#[test]
+fn compact_menu_and_floating_omnibox_overlays() {
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active("https://carnet.exemple.fr/interface-sobre", 1);
+
+    // Menu ⋯ contient le switch « Toujours afficher les onglets » en mode Compact.
+    let mut ui = UiState { menu_open: true, ..UiState::default() };
+    for (platform, expected_sc) in [(PlatformChrome::MacOs, "⇧⌘E"), (PlatformChrome::Windows, "Ctrl+Maj+E")] {
+        let f = build_frame(&RenderInput { platform, inline_overlay: false, ..test_input(&b, &ui) });
+        let ol = f.overlay_list.as_ref().unwrap();
+        let toggle_hit = f
+            .overlay_hit_boxes
+            .iter()
+            .find(|h| h.action == UiAction::ToggleCompactTabsPinned)
+            .expect("ligne toggle compact");
+        let toggle_label = ol
+            .texts
+            .iter()
+            .find(|t| t.text == "Toujours afficher les onglets")
+            .expect("libellé toggle sur une seule ligne non tronqué");
+        assert!(toggle_label.single_line, "le libellé toggle ne doit pas passer en 2 lignes sur {platform:?}");
+        let label_center_y = toggle_label.y + toggle_label.max_height * 0.5;
+        let row_center_y = toggle_hit.rect.y + toggle_hit.rect.height * 0.5;
+        assert!(
+            (label_center_y - row_center_y).abs() <= 1.5,
+            "libellé mal centré verticalement sur {platform:?}: label={label_center_y}, row={row_center_y}"
+        );
+        assert!(ol.texts.iter().any(|t| t.text == expected_sc));
+        // Bandeau d'astuce masqué tant qu'un overlay est ouvert.
+        assert!(!has(&f, &UiAction::DismissCompactHint));
+    }
+
+    // Omnibox flottante : pilule focus + panneau de suggestions de même largeur dessous + scrim.
+    ui.menu_open = false;
+    ui.open_omnibox("rust ownership");
+    ui.omnibox_suggestions = vec![sugg("rust ownership", "rust ownership"), sugg("rust book", "rust book")];
+    let f = build_frame(&RenderInput { inline_overlay: true, ..test_input(&b, &ui) });
+    assert_eq!(f.overlay_panels.len(), 2);
+    let (pill_p, drop_p) = (f.overlay_panels[0].0, f.overlay_panels[1].0);
+    assert_eq!(pill_p.width, drop_p.width);
+    assert!((drop_p.y - (pill_p.y + pill_p.height + 8.0)).abs() < 0.01);
+    assert!(f.main_list.overlay_quads.iter().any(|q| q.width == 1280.0 && q.height == 800.0 && (q.fill.a - 0.16).abs() < 0.01));
+    assert_eq!(f.hit_test_main(20.0, 700.0), Some(UiAction::CloseOmnibox));
+    let sugg_rc = find(&f, &UiAction::SelectSuggestion(0));
+    let (sx, sy) = center(&sugg_rc);
+    assert_eq!(f.hit_test_main(sx, sy), Some(UiAction::SelectSuggestion(0)));
+    assert!(
+        !f.main_list.overlay_texts.iter().any(|t| t.text == b.tabs.len().to_string()),
+        "le badge compteur d'onglets ne doit pas apparaître en saisie Omnibox compacte"
+    );
+}
+
+#[test]
+fn settings_and_customize_expose_all_three_layouts_and_compact_switches() {
+    use crate::customize::customize_scroll_limit;
+
+    // 1. imagine://settings expose Compacte, Classique, Verticale et « Toujours afficher les onglets ».
+    let mut b = browser(LayoutMode::Compact);
+    b.navigate_active(InternalPage::Settings.url(), 1);
+    let mut ui = UiState { settings_section: SettingsSection::Appearance, ..UiState::default() };
+    let f = build_frame(&RenderInput { height: 1100.0, ..test_input(&b, &ui) });
+    for mode in LayoutMode::ALL {
+        assert!(has(&f, &UiAction::SetLayout(mode)), "settings doit exposer {mode:?}");
+    }
+    assert!(has(&f, &UiAction::ToggleCompactTabsPinned));
+    // Recherche « Flottante » retrouve la disposition des onglets.
+    ui.settings_search = "Flottante".into();
+    let f_search = build_frame(&RenderInput { height: 1100.0, ..test_input(&b, &ui) });
+    assert!(has(&f_search, &UiAction::SetLayout(LayoutMode::Compact)));
+
+    // En mode Classique, le switch « Toujours afficher les onglets » est désactivé.
+    b.settings.layout = LayoutMode::Horizontal;
+    ui.settings_search.clear();
+    let f_classic = build_frame(&RenderInput { height: 1100.0, ..test_input(&b, &ui) });
+    assert!(!has(&f_classic, &UiAction::ToggleCompactTabsPinned));
+
+    // 2. Panneau Personnaliser en mode Compact.
+    b.settings.layout = LayoutMode::Compact;
+    b.navigate_active("https://example.com", 2);
+    let mut cui = UiState { customize_open: true, ..UiState::default() };
+    let cf = build_frame(&test_input(&b, &cui));
+    let panel = cf.customize_panel_rect.unwrap();
+    for mode in LayoutMode::ALL {
+        assert!(has(&cf, &UiAction::SetLayout(mode)), "customize doit exposer {mode:?}");
+    }
+    assert!(has(&cf, &UiAction::ToggleCompactTabsPinned));
+
+    cui.customize_scroll_y = customize_scroll_limit(panel);
+    let cf_bot = build_frame(&test_input(&b, &cui));
+    // Contrôles classiques désactivés en Compact, raccourcis Nouvel onglet toujours actifs.
+    assert!(!has(&cf_bot, &UiAction::ToggleHomeButton));
+    assert!(!has(&cf_bot, &UiAction::ToggleDownloadsButton));
+    for mode in BookmarksBarMode::ALL {
+        assert!(!has(&cf_bot, &UiAction::SetBookmarksBarMode(mode)));
+    }
+    assert!(has(&cf_bot, &UiAction::ToggleNewTabShortcuts));
+    assert!(has(&cf_bot, &UiAction::ResetAppearanceDefaults));
+    assert!(cf_bot.main_list.texts.iter().any(|t| t.text == "Disponible en disposition Classique"));
+
+    // 3. Robustesse sur petites fenêtres en mode Compact.
+    for (width, height) in [(240.0, 180.0), (350.0, 400.0), (420.0, 600.0)] {
+        let mut rui = UiState { compact_tabs_revealed: true, compact_tabs_anim: 1.0, ..UiState::default() };
+        let rf = build_frame(&RenderInput { width, height, ..test_input(&b, &rui) });
+        assert!(rf.compact_active);
+        rui.open_omnibox("test");
+        let _ = build_frame(&RenderInput { width, height, inline_overlay: true, ..test_input(&b, &rui) });
+    }
+}
+
+#[test]
+fn nav_buttons_emit_vector_icons_across_all_layouts() {
+    let ui = UiState::default();
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        b.navigate_active("https://example.org", 1);
+        b.tabs[0].can_go_back = true;
+        b.tabs[0].can_go_forward = true;
+        b.tabs[0].is_loading = false;
+
+        let f = build_frame(&test_input(&b, &ui));
+        for icon in [QuadIcon::Back, QuadIcon::Forward, QuadIcon::Reload] {
+            assert!(
+                f.main_list.quads.iter().any(|q| q.icon == icon && q.width == 15.0 && (q.border_width - 1.6).abs() < 1e-4),
+                "{layout:?} doit émettre l'icône SDF {icon:?}"
+            );
+        }
+        assert!(f.main_list.texts.iter().all(|t| t.text != "<" && t.text != ">" && t.text != "↻" && t.text != "✕"));
+
+        b.tabs[0].is_loading = true;
+        let f_load = build_frame(&test_input(&b, &ui));
+        assert!(f_load.main_list.quads.iter().any(|q| q.icon == QuadIcon::Stop && q.width == 15.0));
+        assert!(!f_load.main_list.quads.iter().any(|q| q.icon == QuadIcon::Reload));
     }
 }

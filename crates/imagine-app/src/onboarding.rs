@@ -28,6 +28,8 @@ impl WindowContext<'_> {
         self.leave_fullscreen(true);
         self.win.close_popups();
         self.destroy_overlay();
+        self.win.hide_floating_layer();
+        self.win.sync_window_buttons(false, true);
         self.win.ui.find_open = false;
         self.win.ui.find_query.clear();
         self.win.ui.find_results = None;

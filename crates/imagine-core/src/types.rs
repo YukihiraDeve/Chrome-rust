@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentSearch {
@@ -62,10 +62,42 @@ pub enum Lifecycle {
     Hibernated,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
 pub enum LayoutMode {
+    #[default]
+    Compact,
     Horizontal,
     Vertical,
+}
+
+impl<'de> Deserialize<'de> for LayoutMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "Horizontal" => Self::Horizontal,
+            "Vertical" => Self::Vertical,
+            _ => Self::Compact,
+        })
+    }
+}
+
+impl LayoutMode {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Horizontal, Self::Vertical];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compacte",
+            Self::Horizontal => "Classique",
+            Self::Vertical => "Verticale",
+        }
+    }
+
+    pub fn is_compact(self) -> bool {
+        matches!(self, Self::Compact)
+    }
+
+    pub fn is_horizontal(self) -> bool {
+        matches!(self, Self::Compact | Self::Horizontal)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -582,6 +614,22 @@ mod tests {
         assert_eq!(
             InternalPage::from_url("imagine://favoris"),
             Some(InternalPage::Bookmarks),
+        );
+    }
+
+    #[test]
+    fn layout_modes_match_the_available_choices() {
+        assert_eq!(
+            LayoutMode::ALL.map(LayoutMode::label),
+            ["Compacte", "Classique", "Verticale"],
+        );
+        assert_eq!(
+            LayoutMode::ALL.map(LayoutMode::is_compact),
+            [true, false, false],
+        );
+        assert_eq!(
+            LayoutMode::ALL.map(LayoutMode::is_horizontal),
+            [true, true, false],
         );
     }
 

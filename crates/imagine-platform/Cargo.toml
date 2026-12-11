@@ -16,7 +16,30 @@ raw-window-handle.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
 objc2-foundation.workspace = true
-objc2-app-kit = { workspace = true, features = ["NSSpellChecker"] }
+block2.workspace = true
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAMetalLayer"] }
+objc2-app-kit = { workspace = true, features = [
+    "NSAccessibility",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSAppearance",
+    "NSButton",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSPasteboard",
+    "NSResponder",
+    "NSScreen",
+    "NSSpellChecker",
+    "NSToolbar",
+    "NSUserInterfaceItemIdentification",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-quartz-core",
+] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Registry"] }

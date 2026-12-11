@@ -42,6 +42,7 @@ pub enum ShortcutCmd {
     Back,
     Forward,
     ToggleLayout,
+    ToggleCompactTabsPinned,
     ToggleReader,
     TogglePip,
     OpenMemory,
@@ -265,6 +266,7 @@ pub fn map_shortcut_for(key: &Key, mods: ModifiersState, primary: ModifiersState
         ("[", false) => Some(ShortcutCmd::Back),
         ("]", false) => Some(ShortcutCmd::Forward),
         ("b", false) | ("s", true) => Some(ShortcutCmd::ToggleLayout),
+        ("e", true) => Some(ShortcutCmd::ToggleCompactTabsPinned),
         ("m", true) => Some(ShortcutCmd::OpenMemory),
         ("d", false) => Some(ShortcutCmd::ToggleBookmark),
         ("y", false) => Some(ShortcutCmd::OpenHistory),
@@ -670,5 +672,26 @@ mod tests {
         let (guards, _) = WEBVIEW_PIP_SHORTCUT.split_once("event.preventDefault()").unwrap();
         assert!(guards.contains("(event.composedPath && event.composedPath()[0]) || event.target"));
         assert!(guards.contains("target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)"));
+    }
+
+    #[test]
+    fn compact_tabs_pinned_shortcut_matches_cmd_and_ctrl_shift_e() {
+        assert_eq!(
+            map_shortcut_for(&ch("E"), CMD | ModifiersState::SHIFT, CMD),
+            Some(ShortcutCmd::ToggleCompactTabsPinned)
+        );
+        assert_eq!(
+            map_shortcut_for(&ch("e"), CTRL | ModifiersState::SHIFT, CTRL),
+            Some(ShortcutCmd::ToggleCompactTabsPinned)
+        );
+        assert_eq!(
+            map_webview_shortcut_for("E", true, false, true, false, CMD),
+            Some(ShortcutCmd::ToggleCompactTabsPinned)
+        );
+        assert_eq!(
+            map_webview_shortcut_for("e", false, true, true, false, CTRL),
+            Some(ShortcutCmd::ToggleCompactTabsPinned)
+        );
+        assert_eq!(map_shortcut_for(&ch("e"), CMD, CMD), None);
     }
 }

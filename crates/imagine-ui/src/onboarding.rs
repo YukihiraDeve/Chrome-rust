@@ -641,38 +641,51 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
         "Disposition des onglets",
         14.0,
     );
-    let lw = (column - 12.0) / 2.0;
+    let lw = (column - 20.0) / 3.0;
     for (i, (layout, title, detail)) in [
         (
+            LayoutMode::Compact,
+            "Compacte",
+            "Barre flottante",
+        ),
+        (
             LayoutMode::Horizontal,
-            "Horizontale",
-            "Onglets en haut, classique",
+            "Classique",
+            "Onglets en haut",
         ),
         (
             LayoutMode::Vertical,
             "Verticale",
-            "Barre latérale, façon Arc",
+            "Barre latérale",
         ),
     ]
     .into_iter()
     .enumerate()
     {
-        let x = i as f32 * (lw + 12.0);
+        let x = i as f32 * (lw + 10.0);
         let rc = r(x, 383.0, lw, 100.0);
         let action = UiAction::SetLayout(layout);
         option(p, rc, &action, settings.layout == layout);
-        preview_theme(p, r(x + 9.0, 392.0, lw - 18.0, 43.0), p.pal);
-        let chrome = if layout == LayoutMode::Horizontal {
-            r(x + 10.0, 393.0, lw - 20.0, 9.0)
-        } else {
-            r(x + 10.0, 393.0, 34.0, 41.0)
-        };
-        p.quad(chrome, p.pal.border_strong, 3.0);
-        strong(p, r(x + 9.0, 438.0, lw - 18.0, 20.0), title, 13.0);
+        let mini = r(x + 9.0, 392.0, lw - 18.0, 43.0);
+        preview_theme(p, mini, p.pal);
+        match layout {
+            LayoutMode::Compact => {
+                p.bordered(r(mini.x + 1.0, mini.y + 1.0, mini.width - 2.0, mini.height - 2.0), p.pal.content_bg, 3.0, p.pal.border);
+                let pw = (mini.width * 0.56).max(16.0);
+                p.bordered(r(mini.x + (mini.width - pw) * 0.5, mini.y + 5.0, pw, 7.0), p.pal.surface, 3.5, p.pal.border_strong);
+            }
+            LayoutMode::Horizontal => {
+                p.quad(r(x + 10.0, 393.0, lw - 20.0, 9.0), p.pal.border_strong, 3.0);
+            }
+            LayoutMode::Vertical => {
+                p.quad(r(x + 10.0, 393.0, 26.0, 41.0), p.pal.border_strong, 3.0);
+            }
+        }
+        strong(p, r(x + 9.0, 438.0, lw - 18.0, 20.0), title, 12.5);
         p.label(
             r(x + 9.0, 457.0, lw - 18.0, 18.0),
             detail,
-            11.5,
+            11.0,
             p.pal.text_secondary,
         );
         p.hit(rc, action);
@@ -707,45 +720,56 @@ fn draw_preview(p: &mut Painter, rc: Rect, layout: LayoutMode, pal: ThemePalette
             .with_shadow(pal.shadow, 16.0, 7.0),
     );
     let (x, y) = (rc.x + 2.0, rc.y + 2.0);
-    let area = if layout == LayoutMode::Horizontal {
-        p.quad(r(x, y, rc.width - 4.0, 32.0), pal.chrome_bg, 8.0);
-        p.quad(r(x + 70.0, y + 7.0, 88.0, 23.0), pal.surface, 6.0);
-        p.quad(r(x, y + 32.0, rc.width - 4.0, 29.0), pal.toolbar_bg, 0.0);
-        p.quad(
-            r(x + 70.0, y + 39.0, rc.width - 92.0, 15.0),
-            pal.surface_alt,
-            7.5,
-        );
-        for i in 0..3 {
-            p.quad(
-                r(x + 12.0 + 16.0 * i as f32, y + 43.0, 7.0, 7.0),
-                pal.border_strong,
-                3.0,
-            );
+    let area = match layout {
+        LayoutMode::Compact => {
+            let pw = (rc.width - 104.0).clamp(80.0, 190.0);
+            let px = rc.x + (rc.width - pw) * 0.5;
+            p.bordered(r(px, y + 10.0, pw, 18.0), pal.surface, 9.0, pal.border_strong);
+            p.bordered(r(px - 22.0, y + 11.0, 16.0, 16.0), pal.surface, 8.0, pal.border);
+            p.bordered(r(px + pw + 6.0, y + 11.0, 16.0, 16.0), pal.surface, 8.0, pal.border);
+            r(x, y + 28.0, rc.width - 4.0, rc.height - 32.0)
         }
-        p.separator_h(x, y + 61.0, rc.width - 4.0);
-        r(x, y + 62.0, rc.width - 4.0, rc.height - 66.0)
-    } else {
-        let sidebar = 118.0;
-        p.quad(r(x, y, sidebar, rc.height - 4.0), pal.chrome_bg, 8.0);
-        p.quad(
-            r(x + 9.0, y + 36.0, sidebar - 18.0, 17.0),
-            pal.surface_alt,
-            7.0,
-        );
-        for i in 0..4 {
-            let fill = if i == 0 {
-                pal.accent_soft
-            } else {
-                pal.surface_alt
-            };
+        LayoutMode::Horizontal => {
+            p.quad(r(x, y, rc.width - 4.0, 32.0), pal.chrome_bg, 8.0);
+            p.quad(r(x + 70.0, y + 7.0, 88.0, 23.0), pal.surface, 6.0);
+            p.quad(r(x, y + 32.0, rc.width - 4.0, 29.0), pal.toolbar_bg, 0.0);
             p.quad(
-                r(x + 9.0, y + 64.0 + 23.0 * i as f32, sidebar - 18.0, 16.0),
-                fill,
-                4.0,
+                r(x + 70.0, y + 39.0, rc.width - 92.0, 15.0),
+                pal.surface_alt,
+                7.5,
             );
+            for i in 0..3 {
+                p.quad(
+                    r(x + 12.0 + 16.0 * i as f32, y + 43.0, 7.0, 7.0),
+                    pal.border_strong,
+                    3.0,
+                );
+            }
+            p.separator_h(x, y + 61.0, rc.width - 4.0);
+            r(x, y + 62.0, rc.width - 4.0, rc.height - 66.0)
         }
-        r(x + sidebar, y, rc.width - sidebar - 4.0, rc.height - 4.0)
+        LayoutMode::Vertical => {
+            let sidebar = 118.0;
+            p.quad(r(x, y, sidebar, rc.height - 4.0), pal.chrome_bg, 8.0);
+            p.quad(
+                r(x + 9.0, y + 36.0, sidebar - 18.0, 17.0),
+                pal.surface_alt,
+                7.0,
+            );
+            for i in 0..4 {
+                let fill = if i == 0 {
+                    pal.accent_soft
+                } else {
+                    pal.surface_alt
+                };
+                p.quad(
+                    r(x + 9.0, y + 64.0 + 23.0 * i as f32, sidebar - 18.0, 16.0),
+                    fill,
+                    4.0,
+                );
+            }
+            r(x + sidebar, y, rc.width - sidebar - 4.0, rc.height - 4.0)
+        }
     };
     for (i, color) in [0xFF5F57, 0xFEBC2E, 0x28C840].into_iter().enumerate() {
         p.quad(
@@ -920,7 +944,8 @@ fn draw_ready(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboardi
         theme.to_owned()
     };
     let layout = match settings.layout {
-        LayoutMode::Horizontal => "Horizontaux",
+        LayoutMode::Compact => "Compacte",
+        LayoutMode::Horizontal => "Classique",
         LayoutMode::Vertical => "Barre latérale verticale",
     };
     let protection = if settings.adblock_enabled {

@@ -620,6 +620,10 @@ document.addEventListener('reset', resetDirty, true);
 window.addEventListener('pagehide', resetDirty);
 var ts=null,sc=function(){ts=null;P({type:'scroll',y:window.scrollY||0})};
 window.addEventListener('scroll',function(){if(ts===null)ts=setTimeout(sc,600)},{passive:true});
+var cr=false,cf=null,cs=function(){cf=null;var y=window.scrollY||0;var r=cr?y>2:y>56;if(r!==cr){cr=r;P({type:'chrome_scroll',reading:r})}};
+var csched=function(){if(cf===null)cf=requestAnimationFrame(cs)};
+window.addEventListener('scroll',csched,{passive:true});
+window.addEventListener('pageshow',csched,{passive:true});
 var nv=function(){var h=window.history,n=h.length;P({type:'nav',canBack:n>1,canForward:false})};
 window.addEventListener('load',nv);window.addEventListener('popstate',nv);
 const passwordInput = 'input[type=password]';
@@ -692,7 +696,7 @@ else if(l.length===1){if('fglktwrdybjqnps,[]+=-0123456789'.indexOf(l)>=0)h=true;
 else if(l==='h')h=c&&!m;
 else if(l==='o')h=c&&!m&&s;
 else if(l==='u')h=c&&!m&&!s;
-else if(l==='m')h=s}}
+else if(l==='m'||l==='e')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
 if(x&&(l==='l'||l==='k'||l==='t')){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}catch(_){}}
 P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})}catch(x){}},true);
@@ -1140,6 +1144,7 @@ try {
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
+        assert!(off.contains("'chrome_scroll'") && off.contains("requestAnimationFrame(cs)"));
         // Le script chargé par page inclut les contrôles PiP et l'édition orthographique.
         assert!(on.len() < 32 * 1024, "script trop gros : {}", on.len());
     }

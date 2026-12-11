@@ -17,7 +17,7 @@ pub mod theme;
 pub use bookmarks_page::BOOKMARK_MANAGER_ROW_H;
 pub use layout::{
     apply_pip_drag, build_frame, normalize_pip_aspect, pip_rect, pip_rect_for_aspect, resolve_pip_rect,
-    FrameOutput, PageData, RenderInput,
+    FrameOutput, PageData, RenderInput, COMPACT_TOP_EDGE_TRIGGER_H, COMPACT_TOP_SAFE_H,
 };
 pub use onboarding::{OnboardingImportSource, OnboardingState, OnboardingStep};
 pub use state::{

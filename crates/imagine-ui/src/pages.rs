@@ -31,71 +31,92 @@ pub(crate) fn draw_page(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta,
 
 // ───────────────────────────── Nouvel onglet ─────────────────────────────
 
-fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
-    const LOGO_GAP: f32 = 24.0;
-    const COMPACT_SHORTCUT_HEIGHT: f32 = 54.0;
-    const COMPACT_SHORTCUT_GAP: f32 = 6.0;
+const LOGO_GAP: f32 = 24.0;
+const COMPACT_SHORTCUT_HEIGHT: f32 = 54.0;
+const COMPACT_SHORTCUT_GAP: f32 = 6.0;
 
-    let pal = p.pal;
-    let settings = &input.browser.settings;
-    if settings.newtab_tinted_bg {
-        p.quad(rc, pal.newtab_tint_bg, 0.0);
-    }
+pub(crate) fn newtab_search_bar_rect(input: &RenderInput<'_>, rc: Rect) -> Option<Rect> {
+    newtab_search_geometry(input, rc).map(|(bar, _)| bar)
+}
+
+fn newtab_search_geometry(input: &RenderInput<'_>, rc: Rect) -> Option<(Rect, Option<Rect>)> {
     if rc.width < 40.0 || rc.height < 30.0 {
-        return;
+        return None;
     }
     let cx = rc.x + rc.width / 2.0;
     let compact = rc.height < 220.0;
-    let show_shortcuts = settings.show_newtab_shortcuts && !crate::layout::uses_vertical_layout(input);
     let (top, bar_h) = if compact {
         let top = 4.0_f32.min(rc.height - 30.0);
         (top, 32.0_f32.min(rc.height - top))
     } else {
         ((rc.height * 0.2).max(24.0), 46.0)
     };
-    let shortcut_space = if compact && show_shortcuts {
+    let shortcut_space = if compact && show_newtab_shortcuts(input) {
         COMPACT_SHORTCUT_GAP + COMPACT_SHORTCUT_HEIGHT
     } else {
         0.0
     };
     let logo_size = 80.0_f32.min(rc.width).min(rc.height - top - bar_h - LOGO_GAP - shortcut_space);
     let logo_y = rc.y + top;
-    let bar_y = if logo_size >= 24.0 {
+    let logo = (logo_size >= 24.0).then(|| r(cx - logo_size / 2.0, logo_y, logo_size, logo_size));
+    let bar_y = logo.map_or(logo_y, |_| logo_y + logo_size + LOGO_GAP);
+    let bw = 560.0_f32.min(rc.width - 48.0).max(200.0).min(rc.width);
+    Some((r(cx - bw / 2.0, bar_y, bw, bar_h), logo))
+}
+
+fn show_newtab_shortcuts(input: &RenderInput<'_>) -> bool {
+    input.browser.settings.show_newtab_shortcuts && !crate::layout::uses_vertical_layout(input)
+}
+
+/// Dessine le badge du moteur et renvoie la zone de texte disponible.
+pub(crate) fn newtab_search_text_rect(p: &mut Painter, bar: Rect, engine: &str) -> Rect {
+    let badge_width = (approx_text_width(engine, 11.0) + 22.0).max(62.0);
+    let badge_space = if bar.width >= badge_width + 56.0 {
+        p.pill_badge(r(bar.x + bar.width - badge_width - 12.0, bar.y + (bar.height - 26.0) / 2.0, badge_width, 26.0), engine, 11.0);
+        badge_width + 20.0
+    } else {
+        8.0
+    };
+    r(bar.x + 38.0, bar.y, (bar.width - 38.0 - badge_space).max(0.0), bar.height)
+}
+
+fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    let pal = p.pal;
+    let settings = &input.browser.settings;
+    if settings.newtab_tinted_bg {
+        p.quad(rc, pal.newtab_tint_bg, 0.0);
+    }
+    let Some((bar, logo)) = newtab_search_geometry(input, rc) else { return };
+    if let Some(logo) = logo {
         p.list.images.push(ImageQuad {
             id: ImageId::Mascot,
-            x: cx - logo_size / 2.0,
-            y: logo_y,
-            w: logo_size,
-            h: logo_size,
+            x: logo.x,
+            y: logo.y,
+            w: logo.width,
+            h: logo.height,
             opacity: 1.0,
         });
-        logo_y + logo_size + LOGO_GAP
-    } else {
-        logo_y
-    };
-
-    let bw = 560.0_f32.min(rc.width - 48.0).max(200.0).min(rc.width);
-    let bar = r(cx - bw / 2.0, bar_y, bw, bar_h);
-    p.push_quad(
-        Quad::rounded(bar.x, bar.y, bar.width, bar.height, pal.surface_alt, bar.height / 2.0)
-            .with_border(pal.border, 1.0)
-            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.35), 16.0, 4.0),
-    );
-    p.magnifier(bar.x + 14.0, bar.y + (bar.height - 15.0) / 2.0, pal.text_muted);
-    let engine = settings.search_engine.label();
-    let badge_width = (approx_text_width(engine, 11.0) + 22.0).max(62.0);
-    let badge_space = if bar.width >= badge_width + 56.0 { badge_width + 20.0 } else { 8.0 };
-    let text_w = (bar.width - 38.0 - badge_space).max(0.0);
-    if text_w >= 8.0 {
-        let label = truncate(&format!("Rechercher avec {engine} ou saisir une adresse"), (text_w / 7.5) as usize);
-        p.label(r(bar.x + 38.0, bar.y, text_w, bar.height), &label, 14.0, pal.text_muted);
     }
-    if badge_space > 8.0 {
-        p.pill_badge(r(bar.x + bar.width - badge_width - 12.0, bar.y + (bar.height - 26.0) / 2.0, badge_width, 26.0), engine, 11.0);
-    }
-    p.hit(bar, UiAction::OpenOmnibox);
 
-    if show_shortcuts {
+    if !(input.ui.omnibox_open && input.ui.omnibox_from_newtab) {
+        p.push_quad(
+            Quad::rounded(bar.x, bar.y, bar.width, bar.height, pal.surface_alt, bar.height / 2.0)
+                .with_border(pal.border, 1.0)
+                .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.35), 16.0, 4.0),
+        );
+        p.magnifier(bar.x + 14.0, bar.y + (bar.height - 15.0) / 2.0, pal.text_muted);
+        let engine = settings.search_engine.label();
+        let field = newtab_search_text_rect(p, bar, engine);
+        if field.width >= 8.0 {
+            let label = truncate(&format!("Rechercher avec {engine} ou saisir une adresse"), (field.width / 7.5) as usize);
+            p.label(field, &label, crate::omnibox::NEWTAB_SEARCH_FONT, pal.text_muted);
+        }
+    }
+    p.hit(bar, UiAction::OpenNewTabSearch);
+
+    let cx = rc.x + rc.width / 2.0;
+    if show_newtab_shortcuts(input) {
+        let compact = rc.height < 220.0;
         // Rangée de raccourcis + tuile « Ajouter ».
         let (tw, th, gap) = if compact { (32.0, COMPACT_SHORTCUT_HEIGHT, 12.0) } else { (56.0, 88.0, 24.0) };
         let count = input.browser.shortcuts.len() + 1;

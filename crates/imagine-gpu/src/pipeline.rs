@@ -18,7 +18,7 @@ pub struct QuadInstance {
     pub shadow_color: [f32; 4],
     /// radius, border_width, shadow_blur, shadow_offset_y
     pub params: [f32; 4],
-    /// dashed, réservé ×3
+    /// dashed, glass_rim, icon, réservé
     pub flags: [u32; 4],
 }
 
@@ -35,7 +35,12 @@ impl QuadInstance {
                 q.shadow_blur * scale,
                 q.shadow_offset_y * scale,
             ],
-            flags: [u32::from(q.dashed_border), 0, 0, 0],
+            flags: [
+                u32::from(q.dashed_border),
+                u32::from(q.glass_rim),
+                q.icon as u32,
+                0,
+            ],
         }
     }
 }
@@ -187,6 +192,14 @@ mod tests {
         let bytes = bytemuck::bytes_of(&z);
         assert_eq!(bytes.len(), 96);
         assert_eq!(z.rect, [2.0, 4.0, 6.0, 8.0]);
+        assert_eq!(z.flags, [0, 0, 0, 0]);
+        let g = QuadInstance::from_quad(
+            &Quad::rounded(0.0, 0.0, 100.0, 32.0, crate::Color::from_hex(0xFFFFFF), 16.0)
+                .with_glass_rim(),
+            1.0,
+            false,
+        );
+        assert_eq!(g.flags, [0, 1, 0, 0]);
     }
 
     #[test]
@@ -205,6 +218,30 @@ mod tests {
     }
 
     #[test]
+    fn icon_quad_encodes_flags_and_stroke_width() {
+        use crate::QuadIcon;
+        let fg = crate::Color::from_hex_alpha(0x112233, 0.8);
+        for (icon, code) in [
+            (QuadIcon::None, 0u32),
+            (QuadIcon::Back, 1),
+            (QuadIcon::Forward, 2),
+            (QuadIcon::Reload, 3),
+            (QuadIcon::Stop, 4),
+        ] {
+            let q = Quad::icon(10.0, 20.0, 16.0, 16.0, fg, 1.65, icon);
+            assert_eq!(q.icon, icon);
+            assert_eq!(q.border_color, crate::Color::TRANSPARENT);
+            assert_eq!(q.shadow_blur, 0.0);
+            assert!(!q.dashed_border && !q.glass_rim);
+            let inst = QuadInstance::from_quad(&q, 2.0, false);
+            assert_eq!(inst.rect, [20.0, 40.0, 32.0, 32.0]);
+            assert_eq!(inst.flags, [0, 0, code, 0]);
+            assert!((inst.params[1] - 3.3).abs() < 1e-5);
+            assert_eq!(inst.fill, fg.to_rgba());
+        }
+    }
+
+    #[test]
     fn shader_structure() {
         let s = SHADER_SOURCE;
         for needle in [
@@ -213,12 +250,33 @@ mod tests {
             "@fragment",
             "fn fs_main",
             "fn sd_rounded_box",
+            "fn sd_segment",
             "var<uniform> globals",
             "@location(5) flags: vec4<u32>",
+            "glass_rim",
+            "in.icon != 0u",
         ] {
             assert!(s.contains(needle), "shader sans `{needle}`");
         }
         assert_eq!(s.matches('{').count(), s.matches('}').count());
         assert_eq!(s.matches('(').count(), s.matches(')').count());
+    }
+
+    #[test]
+    fn shader_compiles_with_wgpu_when_adapter_available() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let Ok((device, _queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let _pipeline = QuadPipeline::new(&device, wgpu::TextureFormat::Bgra8Unorm);
     }
 }

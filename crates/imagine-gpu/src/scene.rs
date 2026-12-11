@@ -73,7 +73,19 @@ impl Color {
     }
 }
 
-/// Rectangle (éventuellement arrondi, ombré, bordé), en pixels logiques.
+/// Icône vectorielle SDF rendue analytiquement dans `shader.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum QuadIcon {
+    #[default]
+    None = 0,
+    Back = 1,
+    Forward = 2,
+    Reload = 3,
+    Stop = 4,
+}
+
+/// Rectangle (éventuellement arrondi, ombré, bordé) ou icône SDF, en pixels logiques.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Quad {
     pub x: f32,
@@ -88,6 +100,8 @@ pub struct Quad {
     pub shadow_offset_y: f32,
     pub shadow_color: Color,
     pub dashed_border: bool,
+    pub glass_rim: bool,
+    pub icon: QuadIcon,
 }
 
 impl Quad {
@@ -105,6 +119,8 @@ impl Quad {
             shadow_offset_y: 0.0,
             shadow_color: Color::TRANSPARENT,
             dashed_border: false,
+            glass_rim: false,
+            icon: QuadIcon::None,
         }
     }
 
@@ -119,6 +135,22 @@ impl Quad {
         Self {
             corner_radius,
             ..Self::solid(x, y, width, height, fill)
+        }
+    }
+
+    pub fn icon(
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: Color,
+        stroke_width: f32,
+        icon: QuadIcon,
+    ) -> Self {
+        Self {
+            border_width: stroke_width,
+            icon,
+            ..Self::solid(x, y, width, height, color)
         }
     }
 
@@ -140,6 +172,11 @@ impl Quad {
         self.shadow_color = color;
         self.shadow_blur = blur;
         self.shadow_offset_y = offset_y;
+        self
+    }
+
+    pub fn with_glass_rim(mut self) -> Self {
+        self.glass_rim = true;
         self
     }
 }
@@ -360,8 +397,10 @@ mod tests {
         assert_eq!(q.corner_radius, 6.0);
         assert_eq!(q.border_width, 2.0);
         assert!(!q.dashed_border);
+        assert!(!q.glass_rim);
         assert_eq!(q.shadow_blur, 8.0);
         assert!(q.with_dashed_border(red, 1.0).dashed_border);
+        assert!(q.with_glass_rim().glass_rim);
         assert_eq!(Quad::solid(0.0, 0.0, 1.0, 1.0, red).corner_radius, 0.0);
     }
 

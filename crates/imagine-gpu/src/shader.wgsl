@@ -15,7 +15,7 @@ struct Instance {
     @location(2) border_color: vec4<f32>,
     @location(3) shadow_color: vec4<f32>,
     @location(4) params: vec4<f32>,        // radius, border_width, shadow_blur, shadow_offset_y
-    @location(5) flags: vec4<u32>,         // dashed, _, _, _
+    @location(5) flags: vec4<u32>,         // dashed, glass_rim, icon, _
 };
 
 struct VsOut {
@@ -27,6 +27,8 @@ struct VsOut {
     @location(4) shadow_color: vec4<f32>,
     @location(5) params: vec4<f32>,
     @location(6) @interpolate(flat) dashed: u32,
+    @location(7) @interpolate(flat) glass_rim: u32,
+    @location(8) @interpolate(flat) icon: u32,
 };
 
 fn corner(i: u32) -> vec2<f32> {
@@ -62,6 +64,8 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VsOut {
     out.shadow_color = inst.shadow_color;
     out.params = inst.params;
     out.dashed = inst.flags.x;
+    out.glass_rim = inst.flags.y;
+    out.icon = inst.flags.z;
     return out;
 }
 
@@ -69,6 +73,13 @@ fn sd_rounded_box(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
     let r = min(radius, min(half_size.x, half_size.y));
     let q = abs(p) - half_size + vec2<f32>(r, r);
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn sd_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let pa = p - a;
+    let ba = b - a;
+    let h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
 }
 
 // Abscisse curviligne le long du périmètre (haut → droite → bas → gauche), pour les pointillés.
@@ -94,6 +105,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let blur = in.params.z;
     let off_y = in.params.w;
 
+    // Icônes vectorielles SDF analytiques (flags.z != 0)
+    if (in.icon != 0u) {
+        let p = in.local;
+        let r = min(in.half_size.x, in.half_size.y);
+        let half_w = max(bw * 0.5, 0.5);
+        var d = 1e6;
+        if (in.icon == 1u) {
+            // Back : chevron gauche à bouts et sommet arrondis
+            let tip = vec2<f32>(-0.24 * r, 0.0);
+            let top = vec2<f32>(0.20 * r, -0.46 * r);
+            let bot = vec2<f32>(0.20 * r, 0.46 * r);
+            d = min(sd_segment(p, top, tip), sd_segment(p, tip, bot)) - half_w;
+        } else if (in.icon == 2u) {
+            // Forward : miroir exact du chevron
+            let tip = vec2<f32>(0.24 * r, 0.0);
+            let top = vec2<f32>(-0.20 * r, -0.46 * r);
+            let bot = vec2<f32>(-0.20 * r, 0.46 * r);
+            d = min(sd_segment(p, top, tip), sd_segment(p, tip, bot)) - half_w;
+        } else if (in.icon == 3u) {
+            // Reload : arc circulaire horaire ~300° + pointe de flèche à angle droit
+            let arc_r = 0.54 * r;
+            let a_head = -0.62;
+            let a_tail = 0.42;
+            let p_head = vec2<f32>(cos(a_head), sin(a_head)) * arc_r;
+            let p_tail = vec2<f32>(cos(a_tail), sin(a_tail)) * arc_r;
+            let ang = atan2(p.y, p.x);
+            var d_arc: f32;
+            if (ang >= a_tail || ang <= a_head) {
+                d_arc = abs(length(p) - arc_r);
+            } else {
+                d_arc = min(length(p - p_tail), length(p - p_head));
+            }
+            let d_h1 = sd_segment(p, p_head, p_head + vec2<f32>(0.02, -0.34) * r);
+            let d_h2 = sd_segment(p, p_head, p_head + vec2<f32>(-0.34, 0.03) * r);
+            d = min(d_arc, min(d_h1, d_h2)) - half_w;
+        } else if (in.icon == 4u) {
+            // Stop : croix nette à bouts arrondis
+            let s = 0.38 * r;
+            let d1 = sd_segment(p, vec2<f32>(-s, -s), vec2<f32>(s, s));
+            let d2 = sd_segment(p, vec2<f32>(s, -s), vec2<f32>(-s, s));
+            d = min(d1, d2) - half_w;
+        }
+        let cov = clamp(0.5 - d, 0.0, 1.0);
+        let a = in.fill.a * cov;
+        return vec4<f32>(in.fill.rgb * a, a);
+    }
+
     // Ombre douce
     let d_sh = sd_rounded_box(in.local - vec2<f32>(0.0, off_y), in.half_size, radius);
     let sh_half = max(blur * 0.5, 0.5);
@@ -108,8 +166,34 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     rgb = in.fill.rgb * fa + rgb * (1.0 - fa);
     alpha = fa + alpha * (1.0 - fa);
 
-    // Bordure intérieure
-    if (bw > 0.0) {
+    // Rendu Liquid Glass (flags.y != 0) ou bordure intérieure standard
+    if (in.glass_rim != 0u) {
+        let v = clamp((in.local.y / max(in.half_size.y, 1.0)) * 0.5 + 0.5, 0.0, 1.0);
+
+        // Léger reflet interne spéculaire en haut de la pilule (~4% blanc vers 0 au milieu).
+        let top_sheen = 1.0 - smoothstep(0.0, 0.55, v);
+        let sheen_a = 0.04 * top_sheen * top_sheen * cov;
+        rgb = vec3<f32>(1.0) * sheen_a + rgb * (1.0 - sheen_a);
+        alpha = sheen_a + alpha * (1.0 - sheen_a);
+
+        // Liseré de bordure à dégradé vertical (spéculaire en haut, subtil en bas).
+        let rim_w = select(1.0, bw, bw > 0.0);
+        let ring = cov * clamp(d + rim_w + 0.5, 0.0, 1.0);
+        let top_rim = 1.0 - smoothstep(0.0, 0.55, v);
+        let bot_rim = smoothstep(0.45, 1.0, v);
+        var rim_rgb: vec3<f32>;
+        var rim_a: f32;
+        if (bw > 0.0 && in.border_color.a > 0.0) {
+            rim_rgb = mix(in.border_color.rgb, vec3<f32>(1.0), 0.28 * top_rim);
+            rim_rgb = mix(rim_rgb, rim_rgb * 0.72, 0.45 * bot_rim);
+            rim_a = clamp(in.border_color.a * mix(1.12, 0.58, v), 0.0, 1.0) * ring;
+        } else {
+            rim_rgb = mix(vec3<f32>(1.0), vec3<f32>(0.08, 0.08, 0.12), bot_rim);
+            rim_a = mix(0.22, 0.08, v) * ring;
+        }
+        rgb = rim_rgb * rim_a + rgb * (1.0 - rim_a);
+        alpha = rim_a + alpha * (1.0 - rim_a);
+    } else if (bw > 0.0) {
         let ring = clamp(0.5 - d, 0.0, 1.0) * clamp(d + bw + 0.5, 0.0, 1.0);
         var m = 1.0;
         if (in.dashed != 0u) {

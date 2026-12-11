@@ -1,24 +1,28 @@
 //! Cycle de vie des fenêtres, routage moteur et coordination des gestes interfenêtres.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use imagine_core::{
-    AppSettings, BrowserState, EngineKind, InternalPage, MemoryAction, MemoryPressure,
+    AppSettings, BrowserState, EngineKind, InternalPage, LayoutMode, MemoryAction, MemoryPressure,
     StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::EngineEvent;
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{GpuContext, GpuSurface, ImageId};
-use imagine_platform::{configure_main_window, now_ms, sample_memory, UrlDragOutcome};
+use imagine_platform::{
+    configure_main_window, install_cursor_monitor, now_ms, prefers_reduced_transparency,
+    sample_memory, window_native_id, CursorMonitor, UrlDragOutcome,
+};
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
 use imagine_ui::{BookmarkDragPreview, FrameOutput, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{ElementState, MouseButton, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Icon, Window, WindowId};
 
 use super::drag::{
@@ -36,12 +40,33 @@ use crate::updater::{
 };
 use crate::Args;
 
+#[derive(Debug, Clone, Copy)]
+pub enum UserEvent {
+    GlobalCursorMoved {
+        native_window_id: usize,
+        x: f32,
+        y: f32,
+        in_bounds: bool,
+    },
+}
+
 pub struct App {
     args: Args,
+    proxy: EventLoopProxy<UserEvent>,
+    cursor_monitor: Option<CursorMonitor>,
+    cursor_monitor_active: Arc<AtomicBool>,
+    cursor_monitor_compact: Arc<AtomicBool>,
     // De l'arrière vers l'avant. Les surfaces sont détruites avant le GPU partagé.
     windows: Vec<WinState>,
     shared: Option<Shared>,
     failed: bool,
+}
+
+enum EventTarget {
+    Main,
+    Overlay,
+    #[cfg(target_os = "windows")]
+    FloatingOverlay,
 }
 
 enum TabDrop {
@@ -52,13 +77,37 @@ enum TabDrop {
 }
 
 impl App {
-    pub fn new(args: Args) -> Self {
+    pub fn new(args: Args, proxy: EventLoopProxy<UserEvent>) -> Self {
         Self {
             args,
+            proxy,
+            cursor_monitor: None,
+            cursor_monitor_active: Arc::new(AtomicBool::new(false)),
+            cursor_monitor_compact: Arc::new(AtomicBool::new(false)),
             windows: Vec::new(),
             shared: None,
             failed: false,
         }
+    }
+
+    fn refresh_cursor_monitor_flags(&self) {
+        let mut any_compact = false;
+        let mut any_transient = false;
+        for win in &self.windows {
+            if win.is_compact_mode() {
+                any_compact = true;
+                if win
+                    .compact
+                    .needs_cursor_tracking(&win.ui, win.browser.settings.compact_tabs_pinned)
+                {
+                    any_transient = true;
+                }
+            }
+        }
+        self.cursor_monitor_compact
+            .store(any_compact, Ordering::Relaxed);
+        self.cursor_monitor_active
+            .store(any_transient, Ordering::Relaxed);
     }
 
     pub fn failed(&self) -> bool {
@@ -197,10 +246,34 @@ impl App {
             .window
             .focus_window();
         if !self.args.smoke_test {
+            if self.cursor_monitor.is_none() {
+                let proxy = self.proxy.clone();
+                let active_flag = Arc::clone(&self.cursor_monitor_active);
+                let compact_flag = Arc::clone(&self.cursor_monitor_compact);
+                self.cursor_monitor =
+                    install_cursor_monitor(move |native_window_id, x, y, in_bounds| {
+                        if !compact_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let transient = active_flag.load(Ordering::Relaxed);
+                        if !transient
+                            && (!in_bounds || y > crate::compact::GLOBAL_CURSOR_TOP_BAND_Y)
+                        {
+                            return;
+                        }
+                        let _ = proxy.send_event(UserEvent::GlobalCursorMoved {
+                            native_window_id,
+                            x,
+                            y,
+                            in_bounds,
+                        });
+                    });
+            }
             let shared = self.shared.as_mut().expect("application initialisée");
             shared.silent_update_check = true;
             shared.updater.check_async(false);
         }
+        self.refresh_cursor_monitor_flags();
         Ok(())
     }
 
@@ -379,6 +452,7 @@ impl App {
         // Les WebViews ne doivent pas survivre à leur fenêtre parente.
         let win = &mut self.windows[index];
         win.destroy_overlay();
+        win.destroy_floating();
         let shared = self.shared.as_mut().expect("application initialisée");
         let mut cx = WindowContext::new(win, shared);
         cx.leave_fullscreen(true);
@@ -389,6 +463,7 @@ impl App {
         }
         self.windows.remove(index);
         self.clear_cancelled_drag();
+        self.refresh_cursor_monitor_flags();
     }
 
     fn detach_tab(
@@ -515,6 +590,7 @@ impl App {
         let source_win = &mut self.windows[from];
         source_win.pip_drag = None;
         let has_video = source_win.video_tabs.remove(&tab);
+        let was_reading = source_win.compact.remove_tab(tab).unwrap_or(false);
         let now = now_ms();
         let meta = shared.tabs.detach(&mut source_win.browser, &mut source_win.ui, tab, now)
             .expect("onglet vérifié");
@@ -523,6 +599,9 @@ impl App {
         target_cx.win.browser.adopt_tab(meta, drop_index, true, now);
         if has_video {
             target_cx.win.video_tabs.insert(tab);
+        }
+        if was_reading {
+            target_cx.win.compact.set_tab_reading(tab, true);
         }
         target_cx.register_tab(tab);
         target_cx.reset_active_tab_ui();
@@ -576,6 +655,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        self.cursor_monitor = None;
         // Lors d’une mise à jour, la sauvegarde précède le lancement du script.
         if self
             .shared
@@ -596,6 +676,7 @@ impl App {
     fn destroy_windows(&mut self) {
         for win in &mut self.windows {
             win.destroy_overlay();
+            win.destroy_floating();
             if let Some(shared) = self.shared.as_mut() {
                 WindowContext::new(win, shared).stop_current_pip();
             }
@@ -606,6 +687,7 @@ impl App {
         }
         self.windows.clear();
         self.sync_mascot_texture();
+        self.refresh_cursor_monitor_flags();
     }
 
     fn exit_if_requested(&mut self, el: &ActiveEventLoop) {
@@ -869,6 +951,14 @@ impl App {
                     if let Some(overlay) = &mut win.overlay {
                         surfaces.push(&mut overlay.surface);
                     }
+                    #[cfg(target_os = "macos")]
+                    if let Some(floating) = &mut win.floating {
+                        surfaces.push(&mut floating.surface);
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some(floating) = &mut win.floating_overlay {
+                        surfaces.push(&mut floating.surface);
+                    }
                 }
             }
             if !surfaces.is_empty() {
@@ -892,6 +982,7 @@ impl App {
             shared.last_session_save = Instant::now();
             self.save_session(false);
         }
+        self.refresh_cursor_monitor_flags();
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
     }
 
@@ -1283,7 +1374,34 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
+    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::GlobalCursorMoved {
+                native_window_id,
+                x,
+                y,
+                in_bounds,
+            } => {
+                let Some(win) = self
+                    .windows
+                    .iter_mut()
+                    .find(|w| w.native_id == native_window_id)
+                else {
+                    return;
+                };
+                if let Some(shared) = self.shared.as_mut() {
+                    let mut cx = WindowContext::new(win, shared);
+                    cx.on_global_cursor(x, y, in_bounds);
+                    if cx.win.dirty {
+                        cx.win.window.request_redraw();
+                    }
+                }
+                self.refresh_cursor_monitor_flags();
+            }
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.shared.is_some() {
             return;
@@ -1315,13 +1433,28 @@ impl ApplicationHandler for App {
             self.route_engine_events(el);
             self.exit_if_requested(el);
         }
-        let Some(mut index) = self.windows.iter().position(|win| {
-            win.window.id() == id || win.overlay.as_ref().is_some_and(|o| o.window.id() == id)
-        }) else {
+        let found = self.windows.iter().enumerate().find_map(|(i, win)| {
+            if win.window.id() == id {
+                Some((i, EventTarget::Main))
+            } else if win.overlay.as_ref().is_some_and(|o| o.window.id() == id) {
+                Some((i, EventTarget::Overlay))
+            } else {
+                #[cfg(target_os = "windows")]
+                if win
+                    .floating_overlay
+                    .as_ref()
+                    .is_some_and(|f| f.window.id() == id)
+                {
+                    return Some((i, EventTarget::FloatingOverlay));
+                }
+                None
+            }
+        });
+        let Some((mut index, target)) = found else {
             return;
         };
         let key = self.windows[index].key;
-        let main = self.windows[index].window.id() == id;
+        let main_like = !matches!(target, EventTarget::Overlay);
         let other_windows = if matches!(
             event,
             WindowEvent::MouseInput {
@@ -1329,7 +1462,7 @@ impl ApplicationHandler for App {
                 button: MouseButton::Right,
                 ..
             }
-        ) && main
+        ) && main_like
         {
             self.windows
                 .iter()
@@ -1343,7 +1476,7 @@ impl ApplicationHandler for App {
         };
 
         let cursor_moved = match event {
-            WindowEvent::CursorMoved { position, .. } if main => Some(position),
+            WindowEvent::CursorMoved { position, .. } if main_like => Some(position),
             _ => None,
         };
         let left_pressed = matches!(
@@ -1378,10 +1511,11 @@ impl ApplicationHandler for App {
         };
         let win = &mut self.windows[index];
         let mut cx = WindowContext::new(win, shared);
-        if main {
-            cx.main_event(el, event, &other_windows);
-        } else {
-            cx.overlay_event(event);
+        match target {
+            EventTarget::Main => cx.main_event(el, event, &other_windows),
+            EventTarget::Overlay => cx.overlay_event(event),
+            #[cfg(target_os = "windows")]
+            EventTarget::FloatingOverlay => cx.floating_overlay_event(event, &other_windows),
         }
         let command = cx.command;
         let created_webview = cx.created_webview;
@@ -1391,7 +1525,7 @@ impl ApplicationHandler for App {
         };
         let screen = shared.pointer_drag.as_ref().and_then(|drag| {
             if drag.live_detached.is_some() {
-                if !main || drag.window_key != key || (cursor_moved.is_none() && !left_released) {
+                if !main_like || drag.window_key != key || (cursor_moved.is_none() && !left_released) {
                     return None;
                 }
                 // La fenêtre qui capture la souris peut elle-même changer de position.
@@ -1400,10 +1534,10 @@ impl ApplicationHandler for App {
                 }
             }
             cursor_moved
-                .or_else(|| (main && left_released).then(|| local(win.cursor, &win.window)))
+                .or_else(|| (main_like && left_released).then(|| local(win.cursor, &win.window)))
                 .and_then(|p| WindowBounds::of(&win.window).map(|bounds| bounds.screen(p)))
                 .or_else(|| {
-                    if main || !left_released {
+                    if main_like || !left_released {
                         return None;
                     }
                     let overlay = &win.overlay.as_ref()?.window;
@@ -1435,6 +1569,7 @@ impl ApplicationHandler for App {
         self.sync_windows();
         self.poll_omnibox();
         self.sync_mascot_texture();
+        self.refresh_cursor_monitor_flags();
         self.exit_if_requested(el);
     }
 
@@ -1570,15 +1705,37 @@ fn create_window(el: &ActiveEventLoop, position: Option<Position>, active: bool)
 impl WinState {
     fn new(key: u32, window: Arc<Window>, surface: GpuSurface, browser: BrowserState) -> Self {
         let window_fullscreen = window.fullscreen().is_some();
+        let native_id = window_native_id(&window);
+        let now = Instant::now();
+        let mut ui = UiState {
+            reduce_transparency: prefers_reduced_transparency(),
+            ..UiState::default()
+        };
+        let mut compact = crate::compact::CompactController::new(now);
+        compact.on_layout_changed(
+            &mut ui,
+            browser.settings.layout == LayoutMode::Compact,
+            browser.settings.compact_tabs_pinned,
+            false,
+            now,
+            true,
+        );
         let mut win = Self {
             key,
+            native_id,
             is_private: false,
             overlay: None,
+            #[cfg(target_os = "macos")]
+            floating: None,
+            #[cfg(target_os = "windows")]
+            floating_overlay: None,
+            floating_failed: false,
             surface,
             chrome_backdrop_supported: false,
             window,
             browser,
-            ui: UiState::default(),
+            ui,
+            compact,
             pip_drag: None,
             video_tabs: Default::default(),
             modifiers: Default::default(),

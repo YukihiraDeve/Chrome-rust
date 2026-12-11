@@ -2,19 +2,19 @@
 
 Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
 
-Version du workspace et des paquets documentés **0.1.7**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
+Version du workspace et des paquets documentés **0.2.1**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
 Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.1.7-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
-- **Windows x64.** Lancez `Imagine-0.1.7-windows-x64.exe` directement ou extrayez `Imagine-0.1.7-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.2.1-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.2.1-windows-x64.exe` directement ou extrayez `Imagine-0.2.1-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
 ## Fonctionnalités
 
 - **Premier lancement local.** L’assistant guide l’import, le choix du thème et du moteur de recherche, puis propose d’ouvrir les réglages du navigateur par défaut. Il reste accessible via `imagine://welcome` ou l’option `--onboarding`.
-- **Fenêtres et onglets.** Dispositions horizontale et verticale, glisser-déposer entre fenêtres, onglets épinglés, fenêtres privées, réouverture des onglets fermés et restauration de session. Le thème suit le système ou se règle manuellement. L’accent et la barre d’outils sont personnalisables.
+- **Fenêtres et onglets.** Dispositions horizontale compacte flottante (Liquid Glass, onglets auto-masqués révélés au bord haut ou via `Mod+Maj+E`, barre réduite en pastille domaine au défilement), horizontale classique et verticale, glisser-déposer entre fenêtres, onglets épinglés, fenêtres privées, réouverture des onglets fermés et restauration de session. Le thème suit le système ou se règle manuellement. L’accent et la barre d’outils sont personnalisables.
 - **Omnibox.** La barre d’adresse combine les URL, l’historique, les recherches récentes locales et les suggestions Google lorsqu’elles sont activées. Google est le moteur par défaut. Bing, DuckDuckGo, Qwant et Ecosia sont aussi disponibles. Les recherches récentes et les suggestions réseau sont désactivées en fenêtre privée.
 - **Navigation et vidéo.** WebView système pour les sites et les applications Web, recherche dans la page, zoom, impression, outils de développement et mode Lecture pour les articles. L’incrustation vidéo PiP reste visible en changeant d’onglet. Elle se déplace en glissant la vidéo et se redimensionne par les bords ou les coins.
 - **Orthographe.** Le clic droit sur un mot mal orthographié dans un champ Web affiche les suggestions du correcteur du système quand la langue est disponible. Un clic sur une suggestion remplace le mot dans le champ.
@@ -85,6 +85,7 @@ Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS
 | `Mod+G` / `Mod+Maj+G`, ou `Entrée` / `Maj+Entrée` dans la recherche | Occurrence suivante / précédente |
 | `Mod++` ou `Mod+=`, `Mod+-`, `Mod+0` | Agrandir, réduire ou réinitialiser le zoom |
 | `Mod+B`, ou `Ctrl+Maj+S` sur Windows | Basculer entre onglets horizontaux et verticaux |
+| `Mod+Maj+E` | Épingler ou masquer automatiquement les onglets en disposition compacte |
 | `Mod+Maj+R` | Basculer en mode Lecture ou revenir au Web |
 | `Alt+P` | Activer ou fermer l’incrustation vidéo |
 | `Mod+D` / `Mod+Maj+D` | Ajouter ou gérer le favori de la page / ajouter tous les onglets aux favoris |

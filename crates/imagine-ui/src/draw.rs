@@ -1,7 +1,7 @@
 //! Primitives de dessin partagées : `Painter` accumule quads, textes et zones de clic.
 
 use imagine_engine::Rect;
-use imagine_gpu::{Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
+use imagine_gpu::{Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, QuadIcon, TextAlign, TextSpan};
 
 use crate::state::{HitBox, UiAction};
 use crate::theme::ThemePalette;
@@ -97,6 +97,13 @@ impl Painter {
         }
         self.centered(rc, glyph, 15.0, color, FontWeight::Regular);
         self.hit(rc, action);
+    }
+
+    /// Icône vectorielle SDF centrée dans `rc` (carré de côté `size`).
+    pub fn vector_icon(&mut self, rc: Rect, icon: QuadIcon, size: f32, stroke: f32, color: Color) {
+        let x = rc.x + (rc.width - size) * 0.5;
+        let y = rc.y + (rc.height - size) * 0.5;
+        self.list.push_quad(Quad::icon(x, y, size, size, color, stroke, icon));
     }
 
     pub fn separator_h(&mut self, x: f32, y: f32, w: f32) {

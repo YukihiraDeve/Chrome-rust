@@ -6,13 +6,13 @@ use imagine_gpu::{Color, FontWeight, TextAlign};
 
 use crate::draw::{r, truncate, Painter};
 use crate::layout::RenderInput;
-use crate::menu::bookmarks_bar_shortcut;
+use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::state::UiAction;
 use crate::theme::ThemePalette;
 
 pub const CUSTOMIZE_PANEL_W: f32 = 320.0;
 const HEADER_H: f32 = 52.0;
-const BODY_H: f32 = 852.0;
+const BODY_H: f32 = 912.0;
 
 pub fn customize_scroll_limit(panel: Rect) -> f32 {
     (BODY_H - (panel.height - HEADER_H).max(0.0)).max(0.0)
@@ -86,6 +86,8 @@ pub(crate) fn draw_customize(p: &mut Painter, input: &RenderInput<'_>, panel: Re
 
 fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
     let settings = &input.browser.settings;
+    let compact = settings.layout == LayoutMode::Compact;
+    let classic = settings.layout == LayoutMode::Horizontal;
     let vertical = settings.layout == LayoutMode::Vertical;
     let pal = p.pal;
     let at = |y, h| r(body.x, body.y + y, body.width, h);
@@ -105,59 +107,77 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
     heading(p, at(198.0, 24.0), "Disposition des onglets");
     draw_layouts(p, at(228.0, 82.0), settings.layout);
 
-    heading(p, at(326.0, 24.0), "Barre d’outils");
-    let toolbar = at(356.0, 96.0);
-    let disabled = "Disponible en disposition horizontale";
+    let pin_detail = if compact {
+        format!("Raccourci : {}", compact_tabs_shortcut(input.platform))
+    } else {
+        "Disponible en disposition Compacte".to_string()
+    };
+    switch_card(
+        p,
+        at(320.0, 48.0),
+        &[Switch {
+            title: "Toujours afficher les onglets",
+            detail: &pin_detail,
+            value: settings.compact_tabs_pinned,
+            action: UiAction::ToggleCompactTabsPinned,
+            enabled: compact,
+            height: 48.0,
+        }],
+    );
+
+    heading(p, at(384.0, 24.0), "Barre d’outils");
+    let toolbar = at(414.0, 96.0);
+    let disabled = "Disponible en disposition Classique";
     switch_card(
         p,
         toolbar,
         &[
             Switch {
                 title: "Bouton Accueil",
-                detail: if vertical {
+                detail: if !classic {
                     disabled
                 } else {
                     "Revient à la page Nouvel onglet"
                 },
                 value: settings.show_home_button,
                 action: UiAction::ToggleHomeButton,
-                enabled: !vertical,
+                enabled: classic,
                 height: 48.0,
             },
             Switch {
                 title: "Bouton Téléchargements",
-                detail: if vertical {
+                detail: if !classic {
                     disabled
                 } else {
                     "Accès direct aux fichiers récents"
                 },
                 value: settings.show_downloads_button,
                 action: UiAction::ToggleDownloadsButton,
-                enabled: !vertical,
+                enabled: classic,
                 height: 48.0,
             },
         ],
     );
     p.label(
-        at(460.0, 20.0),
+        at(518.0, 20.0),
         "Barre de favoris",
         12.5,
-        if vertical {
+        if !classic {
             pal.text_muted
         } else {
             pal.text_primary
         },
     );
-    let mode_detail = if vertical {
+    let mode_detail = if !classic {
         disabled
     } else {
         bookmarks_bar_shortcut(input.platform)
     };
-    p.label(at(480.0, 16.0), mode_detail, 11.5, pal.text_muted);
+    p.label(at(538.0, 16.0), mode_detail, 11.5, pal.text_muted);
     segments(
         p,
-        at(500.0, 32.0),
-        !vertical,
+        at(558.0, 32.0),
+        classic,
         BookmarksBarMode::ALL.map(|mode| {
             (
                 mode.label(),
@@ -169,7 +189,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
 
     switch_card(
         p,
-        at(540.0, 62.0),
+        at(598.0, 62.0),
         &[Switch {
             title: "Transparence de la barre",
             detail: "Effet verre léger sur la barre\nde navigation",
@@ -182,7 +202,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
     let newtab_y = if settings.chrome_translucent {
         segments(
             p,
-            at(608.0, 32.0),
+            at(666.0, 32.0),
             true,
             [("Légère", 92), ("Moyenne", 84), ("Marquée", 74)].map(|(label, value)| {
                 (
@@ -192,9 +212,9 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) {
                 )
             }),
         );
-        652.0
+        710.0
     } else {
-        614.0
+        672.0
     };
     heading(p, at(newtab_y, 24.0), "Page Nouvel onglet");
     let shortcut_h = if vertical { 62.0 } else { 48.0 };
@@ -344,15 +364,10 @@ fn draw_accents(p: &mut Painter, input: &RenderInput<'_>, row: Rect) {
 
 fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
     let pal = p.pal;
-    let width = (row.width - 10.0) / 2.0;
-    for (i, (label, mode)) in [
-        ("Horizontale", LayoutMode::Horizontal),
-        ("Verticale", LayoutMode::Vertical),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let card = r(row.x + i as f32 * (width + 10.0), row.y, width, row.height);
+    let gap = 8.0_f32.min(row.width / 16.0);
+    let width = ((row.width - 2.0 * gap) / 3.0).max(0.0);
+    for (i, mode) in LayoutMode::ALL.into_iter().enumerate() {
+        let card = r(row.x + i as f32 * (width + gap), row.y, width, row.height);
         let action = UiAction::SetLayout(mode);
         let selected = mode == current;
         let fill = if p.is_hovered(&action) {
@@ -369,41 +384,60 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
             imagine_gpu::Quad::rounded(card.x, card.y, card.width, card.height, fill, 9.0)
                 .with_border(border, 2.0),
         );
-        if card.width >= 32.0 {
-            let preview = r(card.x + 9.0, card.y + 9.0, card.width - 18.0, 42.0);
+        if card.width >= 28.0 {
+            let pad = 7.0_f32.min(card.width * 0.12);
+            let preview = r(card.x + pad, card.y + 8.0, card.width - 2.0 * pad, 42.0);
             p.quad(preview, pal.surface_alt, 5.0);
-            let (chrome, content) = match mode {
-                LayoutMode::Horizontal => (
-                    r(preview.x, preview.y, preview.width, 10.0),
-                    r(
-                        preview.x + 5.0,
-                        preview.y + 14.0,
-                        preview.width - 10.0,
-                        23.0,
-                    ),
-                ),
-                LayoutMode::Vertical => {
-                    let sidebar = 18.0_f32.min(preview.width / 4.0);
-                    (
-                        r(preview.x, preview.y, sidebar, preview.height),
+            match mode {
+                LayoutMode::Compact => {
+                    let content = r(preview.x + 2.0, preview.y + 2.0, (preview.width - 4.0).max(0.0), preview.height - 4.0);
+                    p.quad(content, pal.content_bg, 3.0);
+                    let max_pill_w = (preview.width - 8.0).max(0.0);
+                    let pill_w = (preview.width * 0.56).max(12.0_f32.min(max_pill_w)).min(max_pill_w);
+                    if pill_w >= 4.0 {
+                        let px = preview.x + (preview.width - pill_w) * 0.5;
+                        p.bordered(r(px, preview.y + 5.0, pill_w, 6.0), pal.surface, 3.0, pal.border_strong);
+                    }
+                }
+                LayoutMode::Horizontal => {
+                    p.quad(r(preview.x, preview.y, preview.width, 10.0), pal.border_strong, 3.0);
+                    p.quad(
                         r(
-                            preview.x + sidebar + 4.0,
+                            preview.x + 4.0,
+                            preview.y + 14.0,
+                            (preview.width - 8.0).max(0.0),
+                            23.0,
+                        ),
+                        pal.content_bg,
+                        3.0,
+                    );
+                }
+                LayoutMode::Vertical => {
+                    let sidebar = 16.0_f32.min(preview.width / 3.5);
+                    p.quad(r(preview.x, preview.y, sidebar, preview.height), pal.border_strong, 3.0);
+                    p.quad(
+                        r(
+                            preview.x + sidebar + 3.0,
                             preview.y + 4.0,
-                            preview.width - sidebar - 8.0,
+                            (preview.width - sidebar - 7.0).max(0.0),
                             34.0,
                         ),
-                    )
+                        pal.content_bg,
+                        3.0,
+                    );
                 }
-            };
-            p.quad(chrome, pal.border_strong, 3.0);
-            p.quad(content, pal.content_bg, 3.0);
+            }
         }
-        p.label(
-            r(card.x + 9.0, card.y + 54.0, card.width - 18.0, 24.0),
-            label,
-            12.0,
-            pal.text_primary,
-        );
+        let label_w = (card.width - 10.0).max(0.0);
+        if label_w >= 12.0 {
+            p.centered(
+                r(card.x + 5.0, card.y + 54.0, label_w, 24.0),
+                &truncate(mode.label(), (label_w / 6.2).max(1.0) as usize),
+                11.5,
+                pal.text_primary,
+                if selected { FontWeight::SemiBold } else { FontWeight::Regular },
+            );
+        }
         p.hit(card, action);
     }
 }
@@ -527,11 +561,18 @@ pub(crate) fn draw_switch(p: &mut Painter, track: Rect, value: bool, enabled: bo
     } else {
         pal.border_strong
     };
-    p.quad(track, fill, 11.0);
+    let pad = 2.0_f32.min(track.height * 0.2);
+    let knob = (track.height - 2.0 * pad).max(4.0);
+    let knob_x = if on {
+        track.x + track.width - pad - knob
+    } else {
+        track.x + pad
+    };
+    p.quad(track, fill, track.height * 0.5);
     p.quad(
-        r(track.x + if on { 18.0 } else { 2.0 }, track.y + 2.0, 18.0, 18.0),
+        r(knob_x, track.y + pad, knob, knob),
         Color::from_hex(0xFFFFFF),
-        9.0,
+        knob * 0.5,
     );
 }
 

@@ -6,14 +6,17 @@ use std::time::{Duration, Instant};
 
 use imagine_core::{
     classify_input, AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind,
-    ImportReport, InputIntent, InternalPage, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
+    ImportReport, InputIntent, InternalPage, LayoutMode, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::{PipAction, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
     attach_overlay_window, detach_overlay_window, detect_system_theme, format_bytes, now_ms,
-    sample_memory, theme_from_winit, MemorySnapshot,
+    prefers_reduced_motion, prefers_reduced_transparency, sample_memory,
+    set_window_buttons_visible, theme_from_winit, MemorySnapshot,
 };
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use imagine_platform::FloatingRegion;
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
 use imagine_ui::{build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, UiAction, UiState};
@@ -23,6 +26,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Window};
 
+use crate::compact::{CompactController, CompactPointerInput};
 use crate::ctxmenu;
 use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, EditCmd, ShortcutCmd};
 use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
@@ -39,7 +43,7 @@ mod page_tools;
 #[path = "drag.rs"]
 mod drag;
 
-pub use application::App;
+pub use application::{App, UserEvent};
 use drag::{contains, DragKind, PointerDrag};
 
 const MEMORY_INTERVAL: Duration = Duration::from_secs(5);
@@ -143,6 +147,8 @@ fn toggle_id(ids: &mut Vec<i64>, id: i64) {
 fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
     match action {
         UiAction::SetLayout(layout) => settings.layout = layout,
+        UiAction::ToggleCompactTabsPinned => settings.compact_tabs_pinned = !settings.compact_tabs_pinned,
+        UiAction::DismissCompactHint => settings.compact_hint_dismissed = true,
         UiAction::SetTheme(theme) => settings.theme = theme,
         UiAction::SetAccent(accent) => settings.accent = accent,
         UiAction::ToggleHomeButton => settings.show_home_button = !settings.show_home_button,
@@ -258,6 +264,41 @@ struct OverlayWin {
     pointer_passthrough: bool,
 }
 
+#[cfg(target_os = "macos")]
+struct FloatingSurface {
+    // IMPORTANT : `surface` doit être droppée AVANT `layer` (ordre des champs Rust).
+    surface: GpuSurface,
+    layer: imagine_platform::FloatingLayer,
+    logical_size: (f32, f32),
+    scale: f32,
+    visible: bool,
+}
+
+#[cfg(target_os = "windows")]
+struct FloatingOverlayWin {
+    // La surface doit être détruite avant la fenêtre.
+    surface: GpuSurface,
+    window: Arc<Window>,
+    pos: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    regions: Vec<FloatingRegion>,
+    visible: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn to_floating_regions(src: &[(Rect, f32)]) -> Vec<FloatingRegion> {
+    src.iter()
+        .map(|&(rc, radius)| FloatingRegion {
+            x: rc.x,
+            y: rc.y,
+            width: rc.width,
+            height: rc.height,
+            radius,
+        })
+        .collect()
+}
+
 /// Ressources et préférences communes à toutes les fenêtres.
 struct Shared {
     tabs: TabManager,
@@ -315,13 +356,20 @@ struct PipDragState {
 
 struct WinState {
     key: u32,
+    native_id: usize,
     is_private: bool,
     overlay: Option<OverlayWin>,
+    #[cfg(target_os = "macos")]
+    floating: Option<FloatingSurface>,
+    #[cfg(target_os = "windows")]
+    floating_overlay: Option<FloatingOverlayWin>,
+    floating_failed: bool,
     surface: GpuSurface,
     chrome_backdrop_supported: bool,
     window: Arc<Window>,
     browser: BrowserState,
     ui: UiState,
+    compact: CompactController,
     pip_drag: Option<PipDragState>,
     video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
@@ -507,7 +555,17 @@ impl<'a> WindowContext<'a> {
                     }
                     self.win.sync_video_presence();
                 }
-                TabSideEffect::TabMediaReset(tab) => self.clear_tab_media(tab),
+                TabSideEffect::TabMediaReset(tab) => {
+                    self.clear_tab_media(tab);
+                    if self.win.compact.reset_tab_reading(tab) {
+                        self.sync_compact_active_tab();
+                    }
+                }
+                TabSideEffect::ChromeScrollState { tab, reading } => {
+                    if self.win.compact.set_tab_reading(tab, reading) {
+                        self.sync_compact_active_tab();
+                    }
+                }
                 TabSideEffect::FindResults { current, total } => {
                     if self.win.ui.find_open && !self.win.ui.find_query.is_empty() {
                         self.win.ui.find_results = Some((current, total));
@@ -642,6 +700,7 @@ impl<'a> WindowContext<'a> {
             self.win.sync_video_presence();
         }
         self.shared.tabs.apply_settings(&mut self.win.browser, settings);
+        self.win.sync_compact_after_layout_change();
     }
 
     fn save_settings(&mut self) {
@@ -694,6 +753,7 @@ impl<'a> WindowContext<'a> {
                             drag.base_delta = drag.last_delta;
                         }
                         self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
+                        self.win.bring_floating_to_front();
                     }
                 }
             }
@@ -732,6 +792,7 @@ impl<'a> WindowContext<'a> {
                 );
                 self.win.ui.pip_custom_rect = Some(rect);
                 self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
+                self.win.bring_floating_to_front();
             }
             PipAction::DragEnd if self.win.ui.pip_tab == Some(tab) => self.win.pip_drag = None,
             PipAction::FocusTab | PipAction::NextCorner
@@ -792,6 +853,7 @@ impl<'a> WindowContext<'a> {
         self.stop_current_pip();
         self.win.close_popups();
         self.win.destroy_overlay();
+        self.win.hide_floating_layer();
         if self.win.ui.find_open {
             self.win.ui.close_find();
             self.shared.tabs.with_tab(tab, |r| r.clear_find_in_page());
@@ -838,6 +900,7 @@ impl<'a> WindowContext<'a> {
         self.win.ui.find_results = None;
         self.win.ui.load_progress = 0.0;
         self.win.load_started_at = None;
+        self.sync_compact_active_tab();
         self.refresh_page_data();
     }
 
@@ -860,6 +923,7 @@ impl<'a> WindowContext<'a> {
         }
         self.win.pip_drag = None;
         self.win.video_tabs.remove(&id);
+        self.win.compact.remove_tab(id);
         self.shared.owner.remove(&id);
         // BrowserState crée un nouvel onglet quand le dernier est fermé.
         if let Some(active) = self.win.browser.active_tab {
@@ -868,13 +932,84 @@ impl<'a> WindowContext<'a> {
         self.win.ui.reader_scroll_y = 0.0;
         self.win.ui.page_scroll_y = 0.0;
         self.win.sync_video_presence();
+        self.sync_compact_active_tab();
+    }
+
+    fn sync_compact_active_tab(&mut self) {
+        let active = self.win.browser.active_tab_meta().map(|t| (t.id, t.engine));
+        let compact_active = self.win.is_compact_mode();
+        let pinned = self.win.browser.settings.compact_tabs_pinned;
+        let overlay_open = self.win.wants_overlay();
+        let changed = self.win.compact.sync_active_tab(
+            &mut self.win.ui,
+            active,
+            compact_active,
+            pinned,
+            overlay_open,
+            Instant::now(),
+            prefers_reduced_motion(),
+        );
+        self.win.dirty |= changed;
+    }
+
+    fn update_compact_pointer(&mut self, x: f32, y: f32, in_bounds: bool) {
+        if !self.win.is_compact_mode() {
+            return;
+        }
+        let Some(frame) = self.win.last_frame.as_ref() else {
+            return;
+        };
+        if !frame.compact_active {
+            return;
+        }
+        let input = CompactPointerInput {
+            x,
+            y,
+            in_bounds,
+            compact_active: frame.compact_active,
+            pinned: self.win.browser.settings.compact_tabs_pinned,
+            overlay_open: self.win.wants_overlay(),
+            hover_keep_rects: &frame.compact_hover_keep_rects,
+            pill_rect: frame.compact_pill_rect,
+            now: Instant::now(),
+            reduce_motion: prefers_reduced_motion(),
+        };
+        if self.win.compact.on_pointer(&mut self.win.ui, input) {
+            self.win.dirty = true;
+        }
+    }
+
+    pub(super) fn on_global_cursor(&mut self, x: f32, y: f32, in_bounds: bool) {
+        if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+            return;
+        }
+        self.update_compact_pointer(x, y, in_bounds);
     }
 
     // ---------- Boucle ----------
 
     fn tick(&mut self) -> Duration {
+        let now = Instant::now();
         let animating = self.win.tick_bookmark_animation();
-        if self.win.toast_until.is_some_and(|t| Instant::now() >= t) {
+        let compact_active = self.win.is_compact_mode();
+        let pinned = self.win.browser.settings.compact_tabs_pinned;
+        let overlay_open = self.win.wants_overlay();
+        let compact_keep = self
+            .win
+            .last_frame
+            .as_ref()
+            .map_or(&[][..], |frame| frame.compact_hover_keep_rects.as_slice());
+        let compact_tick = self.win.compact.tick(
+            &mut self.win.ui,
+            compact_active,
+            pinned,
+            overlay_open,
+            compact_keep,
+            now,
+            prefers_reduced_motion(),
+        );
+        self.win.dirty |= compact_tick.dirty;
+        if self.win.toast_until.is_some_and(|t| now >= t) {
             self.win.toast_until = None;
             self.win.ui.toast = None;
             self.win.ui.dock_toast = false;
@@ -907,7 +1042,7 @@ impl<'a> WindowContext<'a> {
             self.win.window.request_redraw();
         }
         let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        if animating || self.win.pip_drag.is_some() {
+        let mut delay = if animating || compact_tick.animating || self.win.pip_drag.is_some() {
             self.win.frame_interval()
         } else if loading {
             TICK_LOADING
@@ -915,7 +1050,11 @@ impl<'a> WindowContext<'a> {
             TICK_ACTIVE
         } else {
             TICK_IDLE
+        };
+        if let Some(deadline) = compact_tick.next_deadline {
+            delay = delay.min(deadline.saturating_duration_since(now));
         }
+        delay
     }
 
     fn hibernate_background(&mut self) -> usize {
@@ -937,10 +1076,19 @@ impl<'a> WindowContext<'a> {
     }
 
     fn trim_gpu(&mut self) {
-        match self.win.overlay.as_mut() {
-            Some(o) => self.shared.gpu.trim_memory(&mut [&mut self.win.surface, &mut o.surface]),
-            None => self.shared.gpu.trim_memory(&mut [&mut self.win.surface]),
+        let mut surfaces = vec![&mut self.win.surface];
+        if let Some(o) = self.win.overlay.as_mut() {
+            surfaces.push(&mut o.surface);
         }
+        #[cfg(target_os = "macos")]
+        if let Some(f) = self.win.floating.as_mut() {
+            surfaces.push(&mut f.surface);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(f) = self.win.floating_overlay.as_mut() {
+            surfaces.push(&mut f.surface);
+        }
+        self.shared.gpu.trim_memory(&mut surfaces);
     }
 
     fn omnibox_refresh(&mut self) {
@@ -989,6 +1137,8 @@ impl<'a> WindowContext<'a> {
             WindowEvent::CloseRequested => self.command = Some(WindowCommand::Close),
             WindowEvent::Resized(size) => {
                 self.shared.gpu.resize_surface(&mut self.win.surface, size.width, size.height);
+                let scale = self.win.window.scale_factor();
+                self.win.resize_floating(size, scale, &self.shared.gpu);
                 if size.width == 0 || size.height == 0 {
                     self.trim_gpu();
                 }
@@ -998,7 +1148,11 @@ impl<'a> WindowContext<'a> {
                 self.win.apply_chrome_translucency();
                 self.win.dirty = true;
             }
-            WindowEvent::ScaleFactorChanged { .. } => self.win.dirty = true,
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                let size = self.win.window.inner_size();
+                self.win.resize_floating(size, scale_factor, &self.shared.gpu);
+                self.win.dirty = true;
+            }
             WindowEvent::Moved(_) => {
                 self.win.title_bar_click = None;
                 self.win.dirty |= self.win.overlay.is_some();
@@ -1018,11 +1172,15 @@ impl<'a> WindowContext<'a> {
                 if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
                     return;
                 }
+                self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
                 if self.win.ui.bookmark_drag.is_none() {
                     self.set_hover(self.hit_main(), false);
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.set_hover(None, false),
+            WindowEvent::CursorLeft { .. } => {
+                self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
+                self.set_hover(None, false);
+            }
             WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
                 self.on_left_press();
             }
@@ -1052,6 +1210,9 @@ impl<'a> WindowContext<'a> {
                         if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
                             t.scroll_y = y;
                         }
+                        if self.win.compact.update_reader_scroll(id, self.win.ui.reader_scroll_y) {
+                            self.sync_compact_active_tab();
+                        }
                     }
                     self.win.dirty = true;
                 } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Native) {
@@ -1077,7 +1238,54 @@ impl<'a> WindowContext<'a> {
     }
 
     fn hit_main(&self) -> Option<UiAction> {
-        self.win.last_frame.as_ref()?.hit_test_main(self.win.cursor.0, self.win.cursor.1)
+        let frame = self.win.last_frame.as_ref()?;
+        let (x, y) = self.win.cursor;
+        frame
+            .hit_test_floating(x, y)
+            .or_else(|| frame.hit_test_main(x, y))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn floating_overlay_event(&mut self, event: WindowEvent, other_windows: &[(u32, String)]) {
+        match event {
+            WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
+            WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = self
+                    .win
+                    .floating_overlay
+                    .as_ref()
+                    .map_or_else(|| self.win.window.scale_factor(), |f| f.scale);
+                let l = position.to_logical::<f64>(scale);
+                self.win.cursor = (l.x as f32, l.y as f32);
+                if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+                    return;
+                }
+                self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
+                let hover = self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| f.hit_test_floating(self.win.cursor.0, self.win.cursor.1));
+                self.set_hover(hover, false);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
+                self.set_hover(None, false);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.on_left_press();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+                self.win.title_bar_click = None;
+                self.on_right_click(other_windows);
+            }
+            WindowEvent::RedrawRequested | WindowEvent::Resized(_) => self.win.dirty = true,
+            _ => {}
+        }
+        if self.win.dirty {
+            self.win.window.request_redraw();
+        }
     }
 
     fn on_left_press(&mut self) {
@@ -1086,9 +1294,11 @@ impl<'a> WindowContext<'a> {
             return;
         }
         if self.win.overlay.is_some() {
-            let switch_folder = matches!(self.hit_main(), Some(UiAction::OpenBookmarkBarFolder { folder_id, .. })
+            let hit = self.hit_main();
+            let switch_folder = matches!(hit, Some(UiAction::OpenBookmarkBarFolder { folder_id, .. })
                 if self.win.ui.open_bookmark_folder.is_some_and(|(open, _)| open != folder_id));
-            if !switch_folder {
+            let switch_to_address = self.win.ui.omnibox_from_newtab && hit == Some(UiAction::OpenOmnibox);
+            if !switch_folder && !switch_to_address {
                 self.dismiss_popups();
                 return;
             }
@@ -1200,7 +1410,9 @@ impl<'a> WindowContext<'a> {
                 frame.hit_boxes.iter().rfind(|hit| contains(hit.rect, (x, y)))
                     .map(|hit| hit.action.clone())
             } else {
-                frame.hit_test_main(x, y)
+                frame
+                    .hit_test_floating(x, y)
+                    .or_else(|| frame.hit_test_main(x, y))
             }
         });
         if hit == Some(UiAction::CloseContextMenu) {
@@ -1245,7 +1457,9 @@ impl<'a> WindowContext<'a> {
             Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => {
                 ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
             }
-            Some(UiAction::OpenOmnibox | UiAction::DragCurrentUrl) => ctxmenu::omnibox_menu(&self.win.browser),
+            Some(UiAction::OpenOmnibox | UiAction::OpenNewTabSearch | UiAction::DragCurrentUrl | UiAction::ExpandCompactPill) => {
+                ctxmenu::omnibox_menu(&self.win.browser)
+            }
             Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.win.browser, &url),
             _ if manager && !selection.is_empty() => ctxmenu::bookmarks_selection_menu(selection.len()),
             _ => ctxmenu::page_menu(&self.win.browser),
@@ -1301,6 +1515,10 @@ impl<'a> WindowContext<'a> {
                 if let Some(o) = &self.win.overlay {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
+                if let Some(rect) = self.win.last_frame.as_ref().and_then(|f| f.overlay_rect) {
+                    let (x, y) = (rect.x + self.win.overlay_cursor.0, rect.y + self.win.overlay_cursor.1);
+                    self.update_compact_pointer(x, y, true);
+                }
                 let hover = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
                 self.set_hover(hover, true);
             }
@@ -1350,6 +1568,14 @@ impl<'a> WindowContext<'a> {
     }
 
     fn set_hover(&mut self, hover: Option<UiAction>, overlay: bool) {
+        let cursor = if hover == Some(UiAction::OpenNewTabSearch) { CursorIcon::Text } else { CursorIcon::Default };
+        if overlay {
+            if let Some(window) = &self.win.overlay {
+                window.window.set_cursor(cursor);
+            }
+        } else {
+            self.win.window.set_cursor(cursor);
+        }
         let mut point = self.win.cursor;
         let panel_id = self.win.last_frame.as_ref().and_then(|frame| {
             if overlay {
@@ -1405,6 +1631,9 @@ impl<'a> WindowContext<'a> {
 
     fn clear_internal_editors(&mut self) {
         let ui = &mut self.win.ui;
+        if ui.omnibox_from_newtab {
+            ui.close_omnibox();
+        }
         ui.history_search_focused = false;
         ui.settings_search_focused = false;
         ui.bookmarks_search_focused = false;
@@ -1530,6 +1759,13 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::Back => UiAction::GoBack,
             ShortcutCmd::Forward => UiAction::GoForward,
             ShortcutCmd::ToggleLayout => UiAction::ToggleLayout,
+            ShortcutCmd::ToggleCompactTabsPinned => {
+                if self.win.is_compact_mode() {
+                    UiAction::ToggleCompactTabsPinned
+                } else {
+                    return;
+                }
+            }
             ShortcutCmd::ToggleReader => UiAction::ToggleReaderMode,
             ShortcutCmd::TogglePip => UiAction::TogglePip,
             ShortcutCmd::OpenMemory => UiAction::OpenInternalPage(InternalPage::Memory),
@@ -1633,6 +1869,17 @@ impl<'a> WindowContext<'a> {
                     self.win.ui.page_scroll_y = 0.0;
                 } else if self.win.ui.history_search_focused {
                     self.win.ui.history_search_focused = false;
+                } else if self.win.is_compact_mode()
+                    && self.win.ui.compact_tabs_revealed
+                    && !self.win.browser.settings.compact_tabs_pinned
+                {
+                    let overlay_open = self.win.wants_overlay();
+                    self.win.compact.hide_tabs_immediately(
+                        &mut self.win.ui,
+                        overlay_open,
+                        Instant::now(),
+                        prefers_reduced_motion(),
+                    );
                 }
                 self.win.dirty = true;
                 return;
@@ -1898,12 +2145,14 @@ impl<'a> WindowContext<'a> {
                     self.win.pip_drag = None;
                 }
                 self.win.video_tabs.remove(&tab);
+                self.win.compact.reset_tab_reading(tab);
             }
             self.clear_internal_editors();
             self.win.ui.reader_scroll_y = 0.0;
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.find_results = None;
             self.shared.tabs.apply_navigation(&mut self.win.browser, &mut self.win.ui);
+            self.sync_compact_active_tab();
             if self.win.browser.active_tab_meta().is_some_and(|t| t.engine != EngineKind::Native) {
                 self.win.ui.load_progress = 0.12;
                 self.win.load_started_at = Some(Instant::now());
@@ -1931,6 +2180,7 @@ impl<'a> WindowContext<'a> {
             self.clear_internal_editors();
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.reader_scroll_y = self.win.browser.tab(id).map_or(0.0, |t| t.scroll_y as f32);
+            self.sync_compact_active_tab();
         }
     }
 
@@ -1939,6 +2189,8 @@ impl<'a> WindowContext<'a> {
         if matches!(
             action,
             UiAction::OpenOmnibox
+                | UiAction::OpenNewTabSearch
+                | UiAction::ExpandCompactPill
                 | UiAction::OpenFindInPage
                 | UiAction::FindNext
                 | UiAction::FindPrev
@@ -2084,6 +2336,13 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.open_omnibox(&initial);
                 self.omnibox_refresh();
             }
+            UiAction::OpenNewTabSearch => {
+                if !(self.win.ui.omnibox_open && self.win.ui.omnibox_from_newtab) {
+                    self.leave_fullscreen(true);
+                    self.win.ui.open_newtab_search();
+                    self.omnibox_refresh();
+                }
+            }
             UiAction::CloseOmnibox => self.win.ui.close_omnibox(),
             UiAction::SelectSuggestion(i) => {
                 if i < self.win.ui.omnibox_suggestions.len() {
@@ -2147,6 +2406,8 @@ impl<'a> WindowContext<'a> {
                     self.clear_tab_media(id);
                     self.shared.tabs.drop_tab(id);
                     self.win.ui.reader_scroll_y = 0.0;
+                    self.win.compact.reset_tab_reading(id);
+                    self.sync_compact_active_tab();
                 }
             }
             UiAction::TogglePip => {
@@ -2382,11 +2643,13 @@ impl<'a> WindowContext<'a> {
                 let closed = self.win.browser.close_other_tabs(id, now);
                 for c in closed {
                     self.win.video_tabs.remove(&c);
+                    self.win.compact.remove_tab(c);
                     self.shared.tabs.drop_tab(c);
                     self.shared.owner.remove(&c);
                 }
                 self.win.ui.reader_scroll_y = 0.0;
                 self.win.ui.page_scroll_y = 0.0;
+                self.sync_compact_active_tab();
             }
             UiAction::OpenUrlInNewTab(url) => {
                 self.open_url_in_new_tab(&url, now);
@@ -2623,6 +2886,32 @@ impl<'a> WindowContext<'a> {
                 self.dispatch_inner(UiAction::OpenInternalPage(InternalPage::Bookmarks));
                 self.select_bookmark_folder(id);
             }
+            UiAction::ToggleCompactTabsPinned => {
+                self.win.browser.settings.compact_tabs_pinned =
+                    !self.win.browser.settings.compact_tabs_pinned;
+                self.save_settings();
+            }
+            UiAction::ExpandCompactPill => {
+                self.win.ui.compact_pill_expanded = true;
+                let now = Instant::now();
+                let active = self.win.browser.active_tab_meta().map(|t| (t.id, t.engine));
+                let compact_active = self.win.is_compact_mode();
+                let pinned = self.win.browser.settings.compact_tabs_pinned;
+                self.win.compact.sync_active_tab(
+                    &mut self.win.ui,
+                    active,
+                    compact_active,
+                    pinned,
+                    true,
+                    now,
+                    prefers_reduced_motion(),
+                );
+                self.dispatch_inner(UiAction::OpenOmnibox);
+            }
+            UiAction::DismissCompactHint => {
+                self.win.browser.settings.compact_hint_dismissed = true;
+                self.save_settings();
+            }
         }
         self.win.dirty = true;
     }
@@ -2807,10 +3096,28 @@ impl<'a> WindowContext<'a> {
     // ---------- Rendu ----------
 
     fn build(&self, inline: bool, w: f32, h: f32) -> FrameOutput {
-        build_frame(&self.render_input(inline, w, h))
+        self.build_with_floating(inline, w, h, false, false)
     }
 
-    fn render_input(&self, inline: bool, w: f32, h: f32) -> RenderInput<'_> {
+    fn build_with_floating(
+        &self,
+        inline: bool,
+        w: f32,
+        h: f32,
+        floating_separate_layer: bool,
+        native_glass_active: bool,
+    ) -> FrameOutput {
+        build_frame(&self.render_input(inline, w, h, floating_separate_layer, native_glass_active))
+    }
+
+    fn render_input(
+        &self,
+        inline: bool,
+        w: f32,
+        h: f32,
+        floating_separate_layer: bool,
+        native_glass_active: bool,
+    ) -> RenderInput<'_> {
         RenderInput {
             browser: &self.win.browser,
             ui: &self.win.ui,
@@ -2826,6 +3133,8 @@ impl<'a> WindowContext<'a> {
             resize_inset: self.win.resize_inset(),
             inline_overlay: inline,
             overlay_opaque: self.win.overlay_opaque,
+            floating_separate_layer,
+            native_glass_active,
             data: imagine_ui::PageData {
                 active_bookmarked: self.win.active_bookmarked,
                 matching_passwords: &self.win.matching_passwords,
@@ -2850,6 +3159,7 @@ impl<'a> WindowContext<'a> {
             self.stop_current_pip();
         }
         self.win.sync_video_presence();
+        self.win.ui.reduce_transparency = prefers_reduced_transparency();
         let size = self.win.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -2857,9 +3167,16 @@ impl<'a> WindowContext<'a> {
         let scale = self.win.window.scale_factor();
         let (w, h) = ((f64::from(size.width) / scale) as f32, (f64::from(size.height) / scale) as f32);
 
-        if self.win.ui.omnibox_open {
-            let before = self.win.ui.omnibox_text_before_cursor().to_string();
-            self.win.ui.omnibox_cursor_x_px = self.shared.gpu.measure_text_width(&before, 15.0, FontWeight::Regular);
+        let ui = &mut self.win.ui;
+        if ui.omnibox_from_newtab && !self.win.browser.active_tab_meta().is_some_and(|tab| {
+            tab.engine == EngineKind::Native
+                && (tab.url.is_empty() || InternalPage::from_url(&tab.url) == Some(InternalPage::NewTab))
+        }) {
+            ui.close_omnibox();
+        }
+        if ui.omnibox_open {
+            let font = imagine_ui::layout::omnibox_input_font_size(&self.win.browser, ui);
+            ui.omnibox_cursor_x_px = self.shared.gpu.measure_text_width(ui.omnibox_text_before_cursor(), font, FontWeight::Regular);
         }
 
         // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
@@ -2873,12 +3190,73 @@ impl<'a> WindowContext<'a> {
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
         }
-        let mut input = self.render_input(false, w, h);
+
+        let compact_wanted = self.win.is_compact_mode();
+        {
+            let active = self.win.browser.active_tab_meta().map(|t| (t.id, t.engine));
+            self.win.compact.sync_active_tab(
+                &mut self.win.ui,
+                active,
+                compact_wanted,
+                self.win.browser.settings.compact_tabs_pinned,
+                wants_overlay,
+                Instant::now(),
+                prefers_reduced_motion(),
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        let mut floating_separate_layer = if compact_wanted {
+            if self.ensure_macos_floating(w, h, size, scale) {
+                true
+            } else {
+                if active_is_webview {
+                    self.win.ui.compact_force_classic = true;
+                }
+                false
+            }
+        } else {
+            false
+        };
+
+        #[cfg(target_os = "windows")]
+        let mut floating_separate_layer = if compact_wanted && active_is_webview {
+            if self.ensure_windows_floating(el, size, scale) {
+                true
+            } else {
+                self.win.ui.compact_force_classic = true;
+                false
+            }
+        } else {
+            false
+        };
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut floating_separate_layer = false;
+
+        let mut native_glass_active = cfg!(target_os = "macos") && floating_separate_layer;
+
+        let mut input = self.render_input(false, w, h, floating_separate_layer, native_glass_active);
         let pip_can_cover_overlay = overlay_requested && !active_is_webview && !self.win.overlay_failed
             && self.win.ui.pip_tab.is_some()
             && pip_target(&self.win.browser, &self.win.ui, imagine_ui::layout::content_bounds(&input)).is_some();
-        let use_window = use_overlay_window(overlay_requested, active_is_webview, pip_can_cover_overlay, self.win.overlay_failed);
+        let mac_floating_covers_overlay = cfg!(target_os = "macos")
+            && overlay_requested
+            && floating_separate_layer
+            && !self.win.overlay_failed;
+        let use_window = use_overlay_window(
+            overlay_requested,
+            active_is_webview,
+            pip_can_cover_overlay || mac_floating_covers_overlay,
+            self.win.overlay_failed,
+        );
         let mut inline = overlay_requested && !use_window;
+        if cfg!(target_os = "macos") && inline && floating_separate_layer {
+            floating_separate_layer = false;
+            native_glass_active = false;
+            input.floating_separate_layer = false;
+            input.native_glass_active = false;
+        }
         input.inline_overlay = inline;
         let mut out = build_frame(&input);
         if self.win.ui.pip_custom_rect.is_some()
@@ -2901,7 +3279,7 @@ impl<'a> WindowContext<'a> {
             });
             if ok && self.win.overlay_opaque != was_opaque {
                 // Surface non transparente détectée : recadre la fenêtre exactement sur le panneau.
-                out = self.build(inline, w, h);
+                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
                 ok = out.overlay_rect.is_some_and(|rect| {
                     self.ensure_overlay(el, rect, &out.overlay_panels, scale, drag_overlay)
                 });
@@ -2912,7 +3290,11 @@ impl<'a> WindowContext<'a> {
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
                 inline = true;
-                out = self.build(inline, w, h);
+                if cfg!(target_os = "macos") && floating_separate_layer {
+                    floating_separate_layer = false;
+                    native_glass_active = false;
+                }
+                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
             } else if !ok {
                 self.destroy_overlay();
             }
@@ -2941,14 +3323,91 @@ impl<'a> WindowContext<'a> {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        if out.compact_active && floating_separate_layer {
+            let dark = self.win.resolved_theme() == imagine_core::ResolvedTheme::Dark;
+            let backdrop_kind = if self.win.browser.settings.chrome_translucent
+                && !self.win.ui.reduce_transparency
+            {
+                imagine_platform::FloatingBackdrop::Glass
+            } else {
+                imagine_platform::FloatingBackdrop::None
+            };
+            if let Some(floating) = self.win.floating.as_mut() {
+                floating.layer.set_visible(true);
+                floating.visible = true;
+                floating.layer.bring_to_front();
+                let hit_regions = to_floating_regions(&out.floating_hit_regions);
+                floating.layer.set_hit_regions(&hit_regions);
+                let backdrop_regions = to_floating_regions(&out.floating_backdrop_regions);
+                floating
+                    .layer
+                    .set_backdrop_regions(&backdrop_regions, backdrop_kind, dark);
+            }
+        } else {
+            self.win.hide_floating_layer();
+        }
+
+        #[cfg(target_os = "windows")]
+        if out.compact_active && floating_separate_layer {
+            let mut regions = to_floating_regions(&out.floating_hit_regions);
+            if !out.compact_tabs_visible && !self.win.browser.settings.compact_tabs_pinned {
+                regions.push(FloatingRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: w,
+                    height: imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H,
+                    radius: 0.0,
+                });
+            }
+            if let Some(floating) = self.win.floating_overlay.as_mut() {
+                let scale_changed = (floating.scale - scale).abs() > 1e-4;
+                if scale_changed || floating.regions != regions {
+                    imagine_platform::set_floating_overlay_hit_regions(
+                        &floating.window,
+                        &regions,
+                        scale as f32,
+                    );
+                    floating.regions = regions;
+                    floating.scale = scale;
+                }
+                imagine_platform::bind_owner_floating_overlay(&self.win.window, Some(&floating.window));
+                if !floating.visible {
+                    floating.window.set_visible(true);
+                    floating.visible = true;
+                }
+            }
+        } else {
+            self.win.hide_floating_layer();
+        }
+
+        self.win.sync_window_buttons(out.compact_active, out.compact_tabs_visible);
+
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
+            .chain(out.floating_list.as_ref())
             .flat_map(|list| list.images.iter().chain(&list.overlay_images))
             .any(|image| image.id == ImageId::Mascot)
         {
             self.shared.ensure_mascot_texture()?;
         }
         let main_res = self.shared.gpu.render(&mut self.win.surface, &out.main_list, scale as f32);
+        #[cfg(target_os = "macos")]
+        if out.compact_active && floating_separate_layer {
+            if let (Some(floating), Some(list)) = (self.win.floating.as_mut(), out.floating_list.as_ref()) {
+                if let Err(e) = self.shared.gpu.render(&mut floating.surface, list, scale as f32) {
+                    tracing::warn!("rendu couche flottante : {e}");
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if out.compact_active && floating_separate_layer {
+            if let (Some(floating), Some(list)) = (self.win.floating_overlay.as_mut(), out.floating_list.as_ref()) {
+                if let Err(e) = self.shared.gpu.render(&mut floating.surface, list, scale as f32) {
+                    tracing::warn!("rendu overlay flottant : {e}");
+                }
+            }
+        }
         if let (Some(o), Some(list)) = (self.win.overlay.as_mut(), out.overlay_list.as_ref()) {
             if let Err(e) = self.shared.gpu.render(&mut o.surface, list, scale as f32) {
                 tracing::warn!("rendu overlay : {e}");
@@ -2963,12 +3422,166 @@ impl<'a> WindowContext<'a> {
         // Seule la géométrie interactive est relue. Libère aussi la capacité des listes.
         out.main_list = Default::default();
         out.overlay_list = None;
+        out.floating_list = None;
         self.win.last_frame = Some(out);
-        if self.win.bookmark_animation_active() {
+        if self.win.bookmark_animation_active() || self.win.compact.is_animating() {
             // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
             self.win.window.request_redraw();
         }
         main_res.map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_macos_floating(
+        &mut self,
+        w: f32,
+        h: f32,
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> bool {
+        if self.win.floating_failed {
+            return false;
+        }
+        let scale_f = scale as f32;
+        if let Some(floating) = self.win.floating.as_mut() {
+            if floating.surface.config.width != size.width
+                || floating.surface.config.height != size.height
+                || (floating.scale - scale_f).abs() > 1e-3
+                || (floating.logical_size.0 - w).abs() > 0.5
+                || (floating.logical_size.1 - h).abs() > 0.5
+            {
+                floating.layer.resize(w, h, scale_f);
+                self.shared
+                    .gpu
+                    .resize_surface(&mut floating.surface, size.width, size.height);
+                floating.logical_size = (w, h);
+                floating.scale = scale_f;
+            }
+            return true;
+        }
+        let Some(layer) = imagine_platform::FloatingLayer::new(&self.win.window) else {
+            tracing::warn!("création de FloatingLayer macOS impossible");
+            self.win.floating_failed = true;
+            return false;
+        };
+        layer.resize(w, h, scale_f);
+        let Some((raw_display, raw_window)) = layer.raw_handles() else {
+            tracing::warn!("handles Metal de FloatingLayer indisponibles");
+            self.win.floating_failed = true;
+            return false;
+        };
+        // SAFETY: `layer` est stocké dans `FloatingSurface` APRÈS `surface` (ordre de drop garanti)
+        // et `FloatingSurface` est détruit avant `self.win.window`.
+        let res = unsafe {
+            self.shared.gpu.create_surface_unsafe(
+                raw_display,
+                raw_window,
+                size.width.max(1),
+                size.height.max(1),
+                true,
+            )
+        };
+        match res {
+            Ok(surface) => {
+                self.win.floating = Some(FloatingSurface {
+                    surface,
+                    layer,
+                    logical_size: (w, h),
+                    scale: scale_f,
+                    visible: false,
+                });
+                true
+            }
+            Err(e) => {
+                tracing::warn!("surface GPU flottante macOS impossible : {e}");
+                self.win.floating_failed = true;
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_windows_floating(
+        &mut self,
+        el: &ActiveEventLoop,
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> bool {
+        if self.win.floating_failed {
+            return false;
+        }
+        let Ok(pos) = self.win.window.inner_position() else {
+            return false;
+        };
+        let size = PhysicalSize::new(size.width.max(1), size.height.max(1));
+        if let Some(floating) = self.win.floating_overlay.as_mut() {
+            if floating.size != size {
+                let _ = floating.window.request_inner_size(size);
+                self.shared
+                    .gpu
+                    .resize_surface(&mut floating.surface, size.width, size.height);
+                floating.size = size;
+            }
+            if floating.pos != pos {
+                floating.window.set_outer_position(Position::Physical(pos));
+                floating.pos = pos;
+            }
+            return true;
+        }
+        use winit::platform::windows::WindowAttributesExtWindows;
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        let Ok(handle) = self.win.window.window_handle() else {
+            self.win.floating_failed = true;
+            return false;
+        };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+            self.win.floating_failed = true;
+            return false;
+        };
+        let attrs = Window::default_attributes()
+            .with_title("")
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_active(false)
+            .with_visible(false)
+            .with_inner_size(size)
+            .with_position(Position::Physical(pos))
+            .with_skip_taskbar(true)
+            .with_owner_window(raw.hwnd.get())
+            .with_undecorated_shadow(false)
+            .with_no_redirection_bitmap(true);
+        let win = match el.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                tracing::warn!("fenêtre overlay flottante Windows : {e}");
+                self.win.floating_failed = true;
+                return false;
+            }
+        };
+        attach_overlay_window(&self.win.window, &win);
+        match self.shared.gpu.create_surface(Arc::clone(&win), true) {
+            Ok(surface) => {
+                imagine_platform::bind_owner_floating_overlay(&self.win.window, Some(&win));
+                self.win.floating_overlay = Some(FloatingOverlayWin {
+                    surface,
+                    window: win,
+                    pos,
+                    size,
+                    scale,
+                    regions: Vec::new(),
+                    visible: false,
+                });
+                true
+            }
+            Err(e) => {
+                tracing::warn!("surface overlay flottante Windows : {e}");
+                detach_overlay_window(&self.win.window, &win);
+                self.win.floating_failed = true;
+                false
+            }
+        }
     }
 
     fn ensure_overlay(
@@ -3117,6 +3730,131 @@ fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: boo
 }
 
 impl WinState {
+    fn is_compact_mode(&self) -> bool {
+        self.browser.settings.layout == LayoutMode::Compact
+            && !self.ui.compact_force_classic
+            && self.ui.onboarding.is_none()
+            && !self.ui.content_fullscreen
+    }
+
+    fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
+        let desired = !compact_active || tabs_visible;
+        if let Some(visible) = self.compact.take_window_buttons_update(desired) {
+            let animate = compact_active && !prefers_reduced_motion();
+            set_window_buttons_visible(&self.window, visible, animate);
+        }
+    }
+
+    fn bring_floating_to_front(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(floating) = &self.floating {
+            if floating.visible {
+                floating.layer.bring_to_front();
+            }
+        }
+    }
+
+    fn resize_floating(&mut self, size: PhysicalSize<u32>, scale: f64, gpu: &GpuContext) {
+        #[cfg(target_os = "macos")]
+        if let Some(floating) = self.floating.as_mut() {
+            if size.width > 0 && size.height > 0 {
+                let scale_f = scale as f32;
+                let lw = (f64::from(size.width) / scale) as f32;
+                let lh = (f64::from(size.height) / scale) as f32;
+                floating.layer.resize(lw, lh, scale_f);
+                gpu.resize_surface(&mut floating.surface, size.width, size.height);
+                floating.logical_size = (lw, lh);
+                floating.scale = scale_f;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(floating) = self.floating_overlay.as_mut() {
+            if size.width > 0 && size.height > 0 {
+                let _ = floating.window.request_inner_size(size);
+                gpu.resize_surface(&mut floating.surface, size.width, size.height);
+                floating.size = size;
+                floating.scale = scale;
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let _ = (size, scale, gpu);
+    }
+
+    fn hide_floating_layer(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(floating) = self.floating.as_mut() {
+            if floating.visible {
+                floating.layer.set_visible(false);
+                floating.visible = false;
+            }
+            floating.layer.set_hit_regions(&[]);
+            floating
+                .layer
+                .set_backdrop_regions(&[], imagine_platform::FloatingBackdrop::None, false);
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(floating) = self.floating_overlay.as_mut() {
+            if floating.visible {
+                floating.window.set_visible(false);
+                floating.visible = false;
+            }
+            imagine_platform::bind_owner_floating_overlay(&self.window, None);
+            if !floating.regions.is_empty() {
+                imagine_platform::set_floating_overlay_hit_regions(
+                    &floating.window,
+                    &[],
+                    floating.scale as f32,
+                );
+                floating.regions.clear();
+            }
+        }
+    }
+
+    fn destroy_floating(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.floating = None;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(floating) = self.floating_overlay.take() {
+            imagine_platform::bind_owner_floating_overlay(&self.window, None);
+            detach_overlay_window(&self.window, &floating.window);
+        }
+    }
+
+    fn sync_compact_after_layout_change(&mut self) {
+        let now = Instant::now();
+        if self.browser.settings.layout == LayoutMode::Compact && !self.floating_failed {
+            self.ui.compact_force_classic = false;
+        }
+        let compact_active = self.is_compact_mode();
+        let pinned = self.browser.settings.compact_tabs_pinned;
+        let overlay_open = self.wants_overlay();
+        let reduce_motion = prefers_reduced_motion();
+        self.compact.on_layout_changed(
+            &mut self.ui,
+            compact_active,
+            pinned,
+            overlay_open,
+            now,
+            reduce_motion,
+        );
+        let active = self.browser.active_tab_meta().map(|t| (t.id, t.engine));
+        self.compact.sync_active_tab(
+            &mut self.ui,
+            active,
+            compact_active,
+            pinned,
+            overlay_open,
+            now,
+            reduce_motion,
+        );
+        if !compact_active {
+            self.hide_floating_layer();
+            self.sync_window_buttons(false, true);
+        }
+    }
+
     fn sync_video_presence(&mut self) {
         self.video_tabs.retain(|&id| self.browser.tab(id).is_some_and(|t| {
             t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated
@@ -3411,6 +4149,19 @@ mod tests {
         let defaults = AppSettings { default_zoom: 125, ..AppSettings::default() };
         assert!(change_preferences(&mut settings, UiAction::ResetAppearanceDefaults));
         assert_eq!(settings, defaults);
+    }
+
+    #[test]
+    fn compact_preferences_toggle_pin_and_dismiss_hint() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.compact_tabs_pinned);
+        assert!(!settings.compact_hint_dismissed);
+        assert!(change_preferences(&mut settings, UiAction::ToggleCompactTabsPinned));
+        assert!(settings.compact_tabs_pinned);
+        assert!(change_preferences(&mut settings, UiAction::ToggleCompactTabsPinned));
+        assert!(!settings.compact_tabs_pinned);
+        assert!(change_preferences(&mut settings, UiAction::DismissCompactHint));
+        assert!(settings.compact_hint_dismissed);
     }
 
     #[test]

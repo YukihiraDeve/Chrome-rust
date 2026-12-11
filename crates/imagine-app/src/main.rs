@@ -5,6 +5,7 @@
 //! Imagine : navigateur léger (assemblage GPU + WebView + Reader + Omnibox).
 
 mod app;
+mod compact;
 mod ctxmenu;
 mod shortcuts;
 mod tabs;
@@ -103,14 +104,15 @@ fn main() {
     if !args.smoke_test {
         updater::cleanup_stale_staging_dirs();
     }
-    let event_loop = match EventLoop::new() {
+    let event_loop = match EventLoop::<app::UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
             eprintln!("impossible de créer la boucle d'événements : {e}");
             std::process::exit(1);
         }
     };
-    let mut app = app::App::new(args);
+    let proxy = event_loop.create_proxy();
+    let mut app = app::App::new(args, proxy);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("erreur de la boucle d'événements : {e}");
         std::process::exit(1);

@@ -4,6 +4,7 @@
 use imagine_core::ResolvedTheme;
 
 mod drag;
+pub mod floating;
 mod memory;
 mod os_vault;
 mod spellcheck;
@@ -15,6 +16,11 @@ mod macos;
 mod windows;
 
 pub use drag::{poll_url_drag_result, start_url_drag, UrlDragOutcome};
+pub use floating::{
+    bind_owner_floating_overlay, install_cursor_monitor, prefers_reduced_motion,
+    prefers_reduced_transparency, set_floating_overlay_hit_regions, set_window_buttons_visible,
+    window_native_id, CursorMonitor, FloatingBackdrop, FloatingLayer, FloatingRegion,
+};
 pub use memory::{detect_memory_pressure, sample_memory, MemorySnapshot};
 pub use spellcheck::spellcheck_word;
 pub use os_vault::{

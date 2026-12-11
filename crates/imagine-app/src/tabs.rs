@@ -62,6 +62,8 @@ pub enum TabSideEffect {
     },
     /// Chargement terminé : permet d'injecter les cookies importés du domaine.
     PageLoadFinished { tab: TabId, url: String },
+    /// État de défilement compact (hystérésis pastille URL).
+    ChromeScrollState { tab: TabId, reading: bool },
 }
 
 pub struct TabManager {
@@ -83,6 +85,7 @@ fn event_tab_id(event: &EngineEvent) -> Option<TabId> {
         | EngineEvent::FullscreenChanged { tab, .. }
         | EngineEvent::FormDirty { tab, .. }
         | EngineEvent::ScrollChanged { tab, .. }
+        | EngineEvent::ChromeScrollState { tab, .. }
         | EngineEvent::FindResults { tab, .. }
         | EngineEvent::Crashed { tab, .. }
         | EngineEvent::NewWindowRequested { tab, .. }
@@ -537,6 +540,10 @@ impl TabManager {
             EngineEvent::ScrollChanged { scroll_y, .. } => {
                 t.scroll_y = scroll_y;
                 return false;
+            }
+            EngineEvent::ChromeScrollState { reading, .. } => {
+                self.pending_effects.push(TabSideEffect::ChromeScrollState { tab: tab_id, reading });
+                return is_active;
             }
             EngineEvent::FindResults { current, total, .. } => {
                 if !is_active {

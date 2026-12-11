@@ -9,7 +9,7 @@ use imagine_gpu::{FontWeight, Quad, TextAlign};
 use crate::customize::draw_switch;
 use crate::draw::{approx_text_width, r, Painter};
 use crate::layout::RenderInput;
-use crate::menu::bookmarks_bar_shortcut;
+use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::pages::{
     append_page_view, bookmark_outline, fit_label, inset_x, page_painter, search_field, search_key,
     small_button, split_page, PAGE_NAV_BREAKPOINT,
@@ -284,6 +284,7 @@ fn heading(p: &mut Painter, col: Rect, y: &mut f32, title: &str, detail: &str) {
 
 enum Control<'a> {
     Switch(bool, UiAction),
+    SwitchEnabled(bool, bool, UiAction),
     Choice(Cow<'a, str>, UiAction),
     Button(&'static str, UiAction),
     Buttons([(&'static str, UiAction); 2]),
@@ -440,6 +441,19 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             Group::Themes,
             Group::Layouts,
             Group::Rows(vec![
+                Setting::new(
+                    "Toujours afficher les onglets",
+                    if s.layout == LayoutMode::Compact {
+                        format!("Raccourci : {}", compact_tabs_shortcut(input.platform))
+                    } else {
+                        "Disponible en disposition Compacte".to_string()
+                    },
+                    Control::SwitchEnabled(
+                        s.compact_tabs_pinned,
+                        s.layout == LayoutMode::Compact,
+                        UiAction::ToggleCompactTabsPinned,
+                    ),
+                ),
                 bookmarks_bar(),
                 chrome_translucency(),
                 row(
@@ -588,7 +602,7 @@ fn draw_section(
                 terms,
                 name,
                 "Disposition des onglets",
-                "Horizontale Verticale",
+                "Compacte Flottante Classique Horizontale Verticale",
             ),
             Group::Engines => SearchEngineId::ALL
                 .into_iter()
@@ -657,7 +671,7 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
     let row = inset_x(rc, 19.0);
     let compact = rc.height == STACKED_ROW_H;
     let wanted = match &setting.control {
-        Control::Switch(..) => 38.0,
+        Control::Switch(..) | Control::SwitchEnabled(..) => 38.0,
         Control::Choice(value, _) => (approx_text_width(value, 12.0) + 35.0).max(184.0),
         Control::Button("›", _) => 30.0,
         Control::Button(label, _) => approx_text_width(label, 12.0) + 29.0,
@@ -679,12 +693,16 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
         } else {
             9.0
         };
+    let enabled = match &setting.control {
+        Control::SwitchEnabled(_, enabled, _) => *enabled,
+        _ => true,
+    };
     let title = r(row.x, title_y, text_w, 22.0);
     p.text_ex(
         title,
         &fit_label(setting.title, title.width, 13.0),
         13.0,
-        pal.text_primary,
+        if enabled { pal.text_primary } else { pal.text_muted },
         FontWeight::SemiBold,
         TextAlign::Left,
     );
@@ -693,7 +711,7 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
         detail,
         &fit_label(&setting.detail, detail.width, 12.0),
         12.0,
-        pal.text_secondary,
+        if enabled { pal.text_secondary } else { pal.text_muted },
     );
 
     let control = r(
@@ -708,6 +726,14 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
                 draw_switch(p, r(control.x, control.y + 6.0, 38.0, 22.0), *on, true);
             }
             p.hit(control, action.clone());
+        }
+        Control::SwitchEnabled(on, enabled, action) => {
+            if control.width >= 38.0 {
+                draw_switch(p, r(control.x, control.y + 6.0, 38.0, 22.0), *on, *enabled);
+            }
+            if *enabled {
+                p.hit(control, action.clone());
+            }
         }
         Control::Choice(value, action) => {
             let fill = if p.is_hovered(action) {
@@ -829,10 +855,10 @@ fn draw_previews(p: &mut Painter, input: &RenderInput<'_>, col: Rect, y: &mut f3
         ]
     } else {
         group_title(p, col, y, "Disposition des onglets", 12.5);
-        vec![
-            ("Horizontale", Preview::Layout(LayoutMode::Horizontal)),
-            ("Verticale", Preview::Layout(LayoutMode::Vertical)),
-        ]
+        LayoutMode::ALL
+            .into_iter()
+            .map(|mode| (mode.label(), Preview::Layout(mode)))
+            .collect()
     };
     let gap = 12.0_f32.min(col.width / 12.0);
     let width = (col.width - 2.0 * gap) / 3.0;
@@ -927,27 +953,49 @@ fn preview_window(p: &mut Painter, rc: Rect, theme: ResolvedTheme, layout: Layou
     } else {
         pal.chrome_bg
     };
-    let chrome = match layout {
-        LayoutMode::Horizontal => r(rc.x, rc.y, rc.width, 12.0_f32.min(rc.height)),
-        LayoutMode::Vertical => r(rc.x, rc.y, 20.0_f32.min(rc.width / 4.0), rc.height),
-    };
     p.quad(rc, edge, 6.0);
-    p.quad(chrome, pal.border_strong, 5.0);
-    let content = match layout {
-        LayoutMode::Horizontal => r(
-            rc.x + 5.0,
-            rc.y + chrome.height + 4.0,
-            rc.width - 10.0,
-            rc.height - chrome.height - 9.0,
-        ),
-        LayoutMode::Vertical => r(
-            rc.x + chrome.width + 5.0,
-            rc.y + 5.0,
-            rc.width - chrome.width - 10.0,
-            rc.height - 10.0,
-        ),
-    };
-    p.quad(content, pal.content_bg, 3.0);
+    match layout {
+        LayoutMode::Compact => {
+            let content = r(rc.x + 3.0, rc.y + 3.0, (rc.width - 6.0).max(0.0), (rc.height - 6.0).max(0.0));
+            p.quad(content, pal.content_bg, 4.0);
+            let max_pill_w = (rc.width - 12.0).max(0.0);
+            let pill_w = (rc.width * 0.50).max(14.0_f32.min(max_pill_w)).min(max_pill_w);
+            let pill_h = 7.0_f32.min(rc.height * 0.25);
+            if pill_w >= 4.0 && pill_h >= 2.0 {
+                let px = rc.x + (rc.width - pill_w) * 0.5;
+                let py = rc.y + 6.0_f32.min((rc.height - pill_h).max(0.0));
+                p.bordered(r(px, py, pill_w, pill_h), pal.surface, pill_h * 0.5, pal.border_strong);
+                if rc.width >= 48.0 {
+                    let dot = 5.0_f32.min(pill_h);
+                    let dy = py + (pill_h - dot) * 0.5;
+                    p.quad(r(px - dot - 3.0, dy, dot, dot), pal.border_strong, dot * 0.5);
+                    p.quad(r(px + pill_w + 3.0, dy, dot, dot), pal.border_strong, dot * 0.5);
+                }
+            }
+        }
+        LayoutMode::Horizontal => {
+            let chrome = r(rc.x, rc.y, rc.width, 12.0_f32.min(rc.height));
+            p.quad(chrome, pal.border_strong, 5.0);
+            let content = r(
+                rc.x + 5.0,
+                rc.y + chrome.height + 4.0,
+                rc.width - 10.0,
+                rc.height - chrome.height - 9.0,
+            );
+            p.quad(content, pal.content_bg, 3.0);
+        }
+        LayoutMode::Vertical => {
+            let chrome = r(rc.x, rc.y, 20.0_f32.min(rc.width / 4.0), rc.height);
+            p.quad(chrome, pal.border_strong, 5.0);
+            let content = r(
+                rc.x + chrome.width + 5.0,
+                rc.y + 5.0,
+                rc.width - chrome.width - 10.0,
+                rc.height - 10.0,
+            );
+            p.quad(content, pal.content_bg, 3.0);
+        }
+    }
 }
 
 fn engine_matches(engine: SearchEngineId, section: &str, terms: &[&str]) -> bool {

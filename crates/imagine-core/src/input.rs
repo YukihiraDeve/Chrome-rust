@@ -7,6 +7,14 @@ pub enum InputIntent {
     Search { query: String, url: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayUrl {
+    pub is_https: bool,
+    pub is_internal: bool,
+    pub domain: String,
+    pub path: String,
+}
+
 fn is_local_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || parse_ipv4(host).is_some()
 }
@@ -116,6 +124,47 @@ pub fn extract_origin(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", host.to_ascii_lowercase()))
 }
 
+/// Sépare le domaine et le suffixe (chemin, requête, fragment) pour l'affichage.
+pub fn split_display_url(url: &str) -> DisplayUrl {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", ""));
+    let is_https = scheme.eq_ignore_ascii_case("https");
+    if is_https || scheme.eq_ignore_ascii_case("http") {
+        let (authority, path) = split_authority(rest);
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        let domain = match authority.split_once('.') {
+            Some((prefix, suffix)) if prefix.eq_ignore_ascii_case("www") => {
+                let host = suffix.split_once(':').map_or(suffix, |(host, _)| host);
+                if host.contains('.') {
+                    suffix
+                } else {
+                    authority
+                }
+            }
+            _ => authority,
+        };
+        let path = if path == "/" { "" } else { path };
+        return DisplayUrl {
+            is_https,
+            is_internal: false,
+            domain: domain.to_string(),
+            path: path.to_string(),
+        };
+    }
+
+    let is_internal = url.is_empty() || scheme.eq_ignore_ascii_case("imagine");
+    let domain = if is_internal && rest.eq_ignore_ascii_case("newtab") {
+        ""
+    } else {
+        url
+    };
+    DisplayUrl {
+        is_https: false,
+        is_internal,
+        domain: domain.to_string(),
+        path: String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +254,50 @@ mod tests {
         assert_eq!(extract_origin("about:blank"), None);
         assert_eq!(extract_origin("https://"), None);
         assert_eq!(extract_origin("nope"), None);
+    }
+
+    #[test]
+    fn splits_urls_for_display() {
+        for (url, is_https, is_internal, domain, path) in [
+            ("", false, true, "", ""),
+            ("imagine://newtab", false, true, "", ""),
+            ("imagine://settings", false, true, "imagine://settings", ""),
+            (
+                "https://carnet.exemple.fr/interface-sobre?a=1#top",
+                true,
+                false,
+                "carnet.exemple.fr",
+                "/interface-sobre?a=1#top",
+            ),
+            ("https://www.github.com/", true, false, "github.com", ""),
+            ("http://localhost:8080/api", false, false, "localhost:8080", "/api"),
+            ("file:///tmp/a.html", false, false, "file:///tmp/a.html", ""),
+            (
+                "http://www.localhost:8080/a.html",
+                false,
+                false,
+                "www.localhost:8080",
+                "/a.html",
+            ),
+            (
+                "HTTPS://user@WWW.example.com:8443/?a=1#top",
+                true,
+                false,
+                "example.com:8443",
+                "/?a=1#top",
+            ),
+        ] {
+            assert_eq!(
+                split_display_url(url),
+                DisplayUrl {
+                    is_https,
+                    is_internal,
+                    domain: domain.into(),
+                    path: path.into(),
+                },
+                "{url}",
+            );
+        }
     }
 
     #[test]

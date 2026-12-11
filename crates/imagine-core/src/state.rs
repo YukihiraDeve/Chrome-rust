@@ -10,7 +10,12 @@ use crate::types::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
     pub layout: LayoutMode,
+    #[serde(default)]
+    pub compact_tabs_pinned: bool,
+    #[serde(default)]
+    pub compact_hint_dismissed: bool,
     pub theme: ThemeMode,
     #[serde(default)]
     pub memory_policy: MemoryPolicy,
@@ -90,7 +95,9 @@ fn default_language() -> String {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            layout: LayoutMode::Horizontal,
+            layout: LayoutMode::Compact,
+            compact_tabs_pinned: false,
+            compact_hint_dismissed: false,
             theme: ThemeMode::System,
             memory_policy: MemoryPolicy::default(),
             google_suggestions_enabled: true,
@@ -128,6 +135,7 @@ impl AppSettings {
         self.theme = defaults.theme;
         self.accent = defaults.accent;
         self.layout = defaults.layout;
+        self.compact_tabs_pinned = defaults.compact_tabs_pinned;
         self.show_home_button = defaults.show_home_button;
         self.show_downloads_button = defaults.show_downloads_button;
         self.show_bookmarks_bar = defaults.show_bookmarks_bar;
@@ -430,8 +438,8 @@ impl BrowserState {
 
     pub fn toggle_layout(&mut self) -> LayoutMode {
         self.settings.layout = match self.settings.layout {
-            LayoutMode::Horizontal => LayoutMode::Vertical,
-            LayoutMode::Vertical => LayoutMode::Horizontal,
+            LayoutMode::Vertical => LayoutMode::Compact,
+            LayoutMode::Compact | LayoutMode::Horizontal => LayoutMode::Vertical,
         };
         self.settings.layout
     }
@@ -613,6 +621,9 @@ mod tests {
         assert_eq!(s.active_tab_meta().unwrap().url, "imagine://newtab");
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
         assert_eq!(s.settings.search_engine_name, "Google");
+        assert_eq!(s.settings.layout, LayoutMode::Compact);
+        assert!(!s.settings.compact_tabs_pinned);
+        assert!(!s.settings.compact_hint_dismissed);
         assert_eq!(s.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
         assert!(s.settings.chrome_translucent);
         assert_eq!(s.settings.chrome_opacity, 84);
@@ -634,6 +645,7 @@ mod tests {
     #[test]
     fn reset_appearance_restores_only_appearance_defaults() {
         let expected = AppSettings {
+            compact_hint_dismissed: true,
             search_engine: SearchEngineId::Qwant,
             default_zoom: 110,
             font_size: FontSizeSetting::Large,
@@ -646,6 +658,7 @@ mod tests {
             theme: ThemeMode::Dark,
             accent: AccentColor::Green,
             layout: LayoutMode::Vertical,
+            compact_tabs_pinned: true,
             show_home_button: true,
             show_downloads_button: true,
             show_bookmarks_bar: false,
@@ -843,7 +856,9 @@ mod tests {
     fn layout_and_theme_cycle() {
         let mut s = BrowserState::new_with_defaults(0);
         assert_eq!(s.toggle_layout(), LayoutMode::Vertical);
-        assert_eq!(s.toggle_layout(), LayoutMode::Horizontal);
+        assert_eq!(s.toggle_layout(), LayoutMode::Compact);
+        s.settings.layout = LayoutMode::Horizontal;
+        assert_eq!(s.toggle_layout(), LayoutMode::Vertical);
         assert_eq!(s.cycle_theme(), ThemeMode::Light);
         assert_eq!(s.cycle_theme(), ThemeMode::Dark);
         assert_eq!(s.cycle_theme(), ThemeMode::System);

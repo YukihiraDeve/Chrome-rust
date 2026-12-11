@@ -8,8 +8,9 @@ use imagine_core::{
     BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, ImageId, Quad, TextAlign};
+use imagine_gpu::{Color, FontWeight, ImageId, Quad, TextAlign, TextSpan};
 
+use crate::customize::draw_switch;
 use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
 use crate::layout::{BookmarkDropdownPanel, RenderInput};
 use crate::pages::{append_page_view, page_intersection, page_painter};
@@ -19,6 +20,7 @@ const MAIN_W: f32 = 288.0;
 const SUBMENU_W: f32 = 354.0;
 const SUBMENU_GAP: f32 = 6.0;
 const ROW_H: f32 = 34.0;
+const TOGGLE_H: f32 = 36.0;
 const ZOOM_H: f32 = 38.0;
 const PAD: f32 = 6.0;
 const SEP_H: f32 = 9.0;
@@ -45,6 +47,12 @@ enum Row<'a> {
     Heading(Cow<'a, str>),
     Separator,
     Zoom(f64),
+    Toggle {
+        label: Cow<'a, str>,
+        shortcut: &'static str,
+        value: bool,
+        action: UiAction,
+    },
 }
 
 impl Row<'_> {
@@ -54,6 +62,7 @@ impl Row<'_> {
             Self::Heading(_) => 22.0,
             Self::Separator => SEP_H,
             Self::Zoom(_) => ZOOM_H,
+            Self::Toggle { .. } => TOGGLE_H,
         }
     }
 }
@@ -224,6 +233,9 @@ fn draw_rows(
                 p.separator_h(rc.x, rc.y + (rc.height / 2.0).floor(), rc.width);
             }
             Row::Zoom(zoom) => draw_zoom(p, rc, *zoom),
+            Row::Toggle { label, shortcut, value, action } => {
+                draw_toggle(p, rc, label, shortcut, *value, action);
+            }
             _ => {}
         }
     }
@@ -382,6 +394,98 @@ pub(crate) fn bookmarks_bar_shortcut(platform: PlatformChrome) -> &'static str {
     shortcut(platform, "⇧⌘B", "Ctrl+Maj+B")
 }
 
+pub(crate) fn compact_tabs_shortcut(platform: PlatformChrome) -> &'static str {
+    shortcut(platform, "⇧⌘E", "Ctrl+Maj+E")
+}
+
+fn draw_toggle(
+    p: &mut Painter,
+    row: Rect,
+    label: &str,
+    shortcut_label: &str,
+    value: bool,
+    action: &UiAction,
+) {
+    let pal = p.pal;
+    if p.is_hovered(action) {
+        p.quad(row, pal.overlay_selected, 7.0);
+    }
+    p.hit(row, action.clone());
+    if row.height < 14.0 || row.width < 40.0 {
+        return;
+    }
+    let long_shortcut = shortcut_label.chars().count() >= 7;
+    let sc_font = (if long_shortcut { 10.5_f32 } else { 11.5_f32 }).min(row.height - 3.0);
+    let sc_pad = if long_shortcut { 4.0 } else { 8.0 };
+    let sc_w = if !shortcut_label.is_empty() && row.width >= 180.0 {
+        (approx_text_width(shortcut_label, sc_font) + sc_pad).min(row.width * 0.25)
+    } else {
+        0.0
+    };
+    let switch_w = if row.width >= 90.0 { 34.0 } else { 0.0 };
+    let switch_h = 20.0;
+    let right_margin = if long_shortcut { 6.0 } else { 8.0 };
+    let gap = if long_shortcut { 6.0 } else { 8.0 };
+    let right_x = row.x + row.width - right_margin;
+    if sc_w > 0.0 {
+        p.text_ex(
+            r(right_x - sc_w, row.y, sc_w, row.height),
+            shortcut_label,
+            sc_font,
+            pal.text_secondary,
+            FontWeight::Regular,
+            TextAlign::Right,
+        );
+    }
+    let switch_right = right_x - if sc_w > 0.0 { sc_w + gap } else { 0.0 };
+    if switch_w > 0.0 && row.height >= switch_h {
+        draw_switch(
+            p,
+            r(
+                switch_right - switch_w,
+                row.y + (row.height - switch_h) * 0.5,
+                switch_w,
+                switch_h,
+            ),
+            value,
+            true,
+        );
+    }
+    let label_x = row.x + if long_shortcut { 8.0 } else { 10.0 };
+    let label_w = (switch_right - switch_w - gap - label_x).max(0.0);
+    let base_font = if long_shortcut { 11.5_f32 } else { 12.5_f32 };
+    let font = base_font.min(row.height - 4.0);
+    if label_w >= font && font >= 8.0 {
+        let line_h = (font * 1.25).min(row.height * 0.5);
+        let two_lines = label_w < 130.0
+            && approx_text_width(label, font) > label_w
+            && row.height >= 2.0 * line_h + 4.0;
+        if two_lines {
+            let text_h = 2.0 * line_h;
+            let span = TextSpan::new(
+                label_x,
+                (row.y + (row.height - text_h) * 0.5).round(),
+                label_w,
+                text_h,
+                label,
+                font,
+                pal.text_primary,
+            )
+            .with_line_height(line_h)
+            .multiline();
+            p.list.push_text(span);
+        } else {
+            let char_factor = if long_shortcut { 0.45 } else { 0.48 };
+            p.label(
+                r(label_x, row.y, label_w, row.height),
+                &truncate(label, (label_w / (font * char_factor)) as usize),
+                font,
+                pal.text_primary,
+            );
+        }
+    }
+}
+
 fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
     use MainSubmenu::{Bookmarks, Help, History, MoreTools, Passwords};
     use UiAction::HoverMainSubmenu as hover;
@@ -442,6 +546,16 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
         ),
         item("⚒", "Plus d’outils", "›", hover(MoreTools)),
         Row::Separator,
+    ]);
+    if crate::layout::uses_compact_layout(input) {
+        rows.push(Row::Toggle {
+            label: "Toujours afficher les onglets".into(),
+            shortcut: compact_tabs_shortcut(input.platform),
+            value: input.browser.settings.compact_tabs_pinned,
+            action: UiAction::ToggleCompactTabsPinned,
+        });
+    }
+    rows.extend([
         item("◉", "Personnaliser Imagine", "", UiAction::OpenCustomize),
         item(
             "⚙",
@@ -899,7 +1013,7 @@ fn draw_folder_rows(
             }
             Row::Heading(label) => list.label(rc, label, 12.0, pal.text_secondary),
             Row::Separator => list.separator_h(rc.x, rc.y + height / 2.0, rc.width),
-            Row::Zoom(_) => {}
+            Row::Zoom(_) | Row::Toggle { .. } => {}
         }
     }
     append_page_view(p, list, view);

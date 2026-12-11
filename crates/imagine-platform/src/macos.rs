@@ -10,9 +10,10 @@ use objc2::{rc::Retained, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen, NSSpellChecker,
-    NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility,
+    NSTitlebarSeparatorStyle, NSToolbar, NSUserInterfaceItemIdentification, NSView,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSWindowToolbarStyle,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDictionary, NSNumber, NSObject, NSString, NSUserDefaults, NSURL,
@@ -337,7 +338,7 @@ pub fn write_clipboard_text(text: &str) -> bool {
     unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
 }
 
-fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+pub(crate) fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     MainThreadMarker::new()?;
     let handle = window.window_handle().ok()?;
     match handle.as_raw() {
@@ -351,12 +352,35 @@ fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     }
 }
 
+pub fn window_native_id(window: &Window) -> usize {
+    ns_window(window).map_or(0, |w| Retained::as_ptr(&w) as usize)
+}
+
 pub fn configure_main_window(window: &Window) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
     let Some(w) = ns_window(window) else { return };
+    NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
     w.setTitlebarAppearsTransparent(true);
     w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     let mask = w.styleMask() | NSWindowStyleMask::FullSizeContentView;
     w.setStyleMask(mask);
+
+    // Une NSToolbar vide en style UnifiedCompact agrandit nativement la zone de titre (~38-40 pt)
+    // pour espacer les feux tricolores de l'angle haut-gauche sans décaler `contentView`
+    // ni réinitialiser leur position lors des redimensionnements.
+    let toolbar = NSToolbar::initWithIdentifier(
+        NSToolbar::alloc(mtm),
+        &NSString::from_str("imagine.titlebar"),
+    );
+    toolbar.setAllowsUserCustomization(false);
+    #[allow(deprecated)]
+    toolbar.setShowsBaselineSeparator(false);
+    toolbar.setVisible(true);
+    w.setToolbar(Some(&toolbar));
+    w.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+    w.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
 }
 
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
@@ -445,7 +469,9 @@ pub fn attach_overlay(parent: &Window, overlay: &Window) {
     };
     o.setOpaque(false);
     o.setBackgroundColor(Some(&NSColor::clearColor()));
-    o.setHasShadow(true);
+    // L'ombre est déjà rendue par le shader SDF wgpu ; `setHasShadow(true)` sur une
+    // fenêtre transparente produit un contour/halo dédoublé sur macOS WindowServer.
+    o.setHasShadow(false);
     // SAFETY: les deux NSWindow sont valides, thread principal vérifié.
     unsafe { p.addChildWindow_ordered(&o, NSWindowOrderingMode::Above) };
 }

@@ -79,6 +79,7 @@ pub enum EngineEvent {
     VideoPresenceChanged(bool),
     FormDirty { tab: TabId, dirty: bool },
     ScrollChanged { tab: TabId, scroll_y: f64 },
+    ChromeScrollState { tab: TabId, reading: bool },
     FindResults { tab: TabId, current: usize, total: usize },
     NewWindowRequested { tab: TabId, url: String },
     SecureNavigationRequested { tab: TabId, url: String },

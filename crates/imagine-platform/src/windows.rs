@@ -1,8 +1,10 @@
 //! Implémentation Windows (Win32).
 
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::{Mutex, OnceLock};
 
 use imagine_core::{MemoryPressure, ResolvedTheme};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -14,20 +16,22 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HRGN, RGN_ERROR,
-    RGN_OR,
+    ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient,
+    SetWindowRgn, HRGN, RGN_ERROR, RGN_OR,
 };
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindowVisible, IsZoomed, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_NCDESTROY, WM_NCHITTEST, WM_STYLECHANGING, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindow, IsWindowVisible, IsZoomed,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT,
+    GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WM_NCHITTEST,
+    WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
@@ -54,6 +58,7 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use winit::window::{ResizeDirection, Window};
 
+use crate::floating::FloatingRegion;
 use crate::window::{win_nchittest_resize, WINDOWS_RESIZE_BORDER};
 
 pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>> {
@@ -148,6 +153,66 @@ pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>
 }
 
 const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
+
+fn floating_overlays() -> &'static Mutex<HashMap<isize, isize>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn sync_bound_floating_overlay(main_hwnd: HWND, overlay_hwnd: HWND) {
+    // SAFETY: `IsWindow` vérifie la validité du HWND overlay avant de le déplacer.
+    unsafe {
+        if !IsWindow(Some(overlay_hwnd)).as_bool() {
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if !ClientToScreen(main_hwnd, &mut origin).as_bool() {
+            return;
+        }
+        let _ = SetWindowPos(
+            overlay_hwnd,
+            None,
+            origin.x,
+            origin.y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+        );
+    }
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    let mut enabled: i32 = 1;
+    // SAFETY: `SPI_GETCLIENTAREAANIMATION` attend un pointeur vers un BOOL (i32) accessible en écriture.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && enabled == 0
+}
+
+pub fn prefers_reduced_transparency() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: chemins UTF-16 terminés par NUL et buffer de taille DWORD.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize").0,
+            w!("EnableTransparency").0,
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    status == ERROR_SUCCESS && size == size_of::<u32>() as u32 && value == 0
+}
 
 pub fn detect_theme() -> ResolvedTheme {
     let mut value = 1u32;
@@ -338,7 +403,19 @@ unsafe extern "system" fn frame_subclass_proc(
                 return hit;
             }
         }
+        if msg == WM_WINDOWPOSCHANGED {
+            let bound = floating_overlays()
+                .lock()
+                .ok()
+                .and_then(|map| map.get(&(hwnd.0 as isize)).copied());
+            if let Some(overlay_raw) = bound {
+                sync_bound_floating_overlay(hwnd, HWND(overlay_raw as _));
+            }
+        }
         if msg == WM_NCDESTROY {
+            if let Ok(mut map) = floating_overlays().lock() {
+                map.remove(&(hwnd.0 as isize));
+            }
             let _ = RemoveWindowSubclass(hwnd, Some(frame_subclass_proc), uid);
         }
         DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -617,6 +694,97 @@ fn window_hwnd(window: &Window) -> Option<HWND> {
     match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
         _ => None,
+    }
+}
+
+pub fn window_native_id(window: &Window) -> usize {
+    window_hwnd(window).map_or(0, |hwnd| hwnd.0 as usize)
+}
+
+pub fn bind_owner_floating_overlay(main: &Window, overlay: Option<&Window>) {
+    let Some(main_hwnd) = window_hwnd(main) else {
+        return;
+    };
+    let overlay_hwnd = overlay.and_then(window_hwnd);
+    if let Ok(mut map) = floating_overlays().lock() {
+        match overlay_hwnd {
+            Some(hwnd) => {
+                map.insert(main_hwnd.0 as isize, hwnd.0 as isize);
+            }
+            None => {
+                map.remove(&(main_hwnd.0 as isize));
+            }
+        }
+    }
+    if let Some(hwnd) = overlay_hwnd {
+        sync_bound_floating_overlay(main_hwnd, hwnd);
+    }
+}
+
+pub fn set_floating_overlay_hit_regions(
+    overlay: &Window,
+    regions: &[FloatingRegion],
+    scale: f32,
+) {
+    let Some(hwnd) = window_hwnd(overlay) else {
+        return;
+    };
+    let scale = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let to_physical = |value: f64| (value * scale).round() as i32;
+    // SAFETY: le HWND appartient à l'overlay. Les régions GDI restent à notre charge jusqu'à ce
+    // que `SetWindowRgn` réussisse et transfère la propriété à Windows.
+    unsafe {
+        let mut combined = HRGN::default();
+        for region in regions {
+            if region.width <= 0.0 || region.height <= 0.0 {
+                continue;
+            }
+            let x = f64::from(region.x);
+            let y = f64::from(region.y);
+            let x1 = to_physical(x);
+            let y1 = to_physical(y);
+            let x2 = to_physical(x + f64::from(region.width));
+            let y2 = to_physical(y + f64::from(region.height));
+            if x2 <= x1 || y2 <= y1 {
+                continue;
+            }
+            let max_dim = (x2 - x1).min(y2 - y1).max(0);
+            let diameter = to_physical(f64::from(region.radius.max(0.0)) * 2.0).clamp(0, max_dim);
+            let next = if diameter > 0 {
+                CreateRoundRectRgn(x1, y1, x2, y2, diameter, diameter)
+            } else {
+                CreateRectRgn(x1, y1, x2, y2)
+            };
+            if next.is_invalid() {
+                if !combined.is_invalid() {
+                    let _ = DeleteObject(combined.into());
+                }
+                return;
+            }
+            if combined.is_invalid() {
+                combined = next;
+            } else {
+                let result = CombineRgn(Some(combined), Some(combined), Some(next), RGN_OR);
+                let _ = DeleteObject(next.into());
+                if result == RGN_ERROR {
+                    let _ = DeleteObject(combined.into());
+                    return;
+                }
+            }
+        }
+        if combined.is_invalid() {
+            combined = CreateRectRgn(0, 0, 0, 0);
+            if combined.is_invalid() {
+                return;
+            }
+        }
+        if SetWindowRgn(hwnd, Some(combined), true) == 0 {
+            let _ = DeleteObject(combined.into());
+        }
     }
 }
 

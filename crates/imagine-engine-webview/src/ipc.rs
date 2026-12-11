@@ -25,6 +25,9 @@ pub enum IpcMessage {
     Scroll {
         y: f64,
     },
+    ChromeScroll {
+        reading: bool,
+    },
     Nav {
         can_back: bool,
         can_forward: bool,
@@ -117,6 +120,9 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
             y.is_finite()
                 .then_some(IpcMessage::Scroll { y: y.max(0.0) })
         }
+        "chrome_scroll" => Some(IpcMessage::ChromeScroll {
+            reading: flag("reading")?,
+        }),
         "nav" => Some(IpcMessage::Nav {
             can_back: flag("canBack")?,
             can_forward: flag("canForward")?,
@@ -194,6 +200,9 @@ impl IpcMessage {
                 total,
             },
             IpcMessage::Scroll { y } => EngineEvent::ScrollChanged { tab, scroll_y: y },
+            IpcMessage::ChromeScroll { reading } => {
+                EngineEvent::ChromeScrollState { tab, reading }
+            }
             IpcMessage::Nav {
                 can_back,
                 can_forward,
@@ -523,6 +532,28 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_and_converts_chrome_scroll() {
+        let tab = TabId(9);
+        for reading in [true, false] {
+            let body = format!(r#"{{"type":"chrome_scroll","reading":{reading}}}"#);
+            let message = parse_ipc_message(&body);
+            assert_eq!(message, Some(IpcMessage::ChromeScroll { reading }));
+            assert_eq!(
+                message.unwrap().into_event(tab),
+                EngineEvent::ChromeScrollState { tab, reading }
+            );
+        }
+        for invalid in [
+            r#"{"type":"chrome_scroll"}"#,
+            r#"{"type":"chrome_scroll","reading":"true"}"#,
+            r#"{"type":"chrome_scroll","reading":1}"#,
+            r#"{"type":"chrome_scroll","reading":null}"#,
+        ] {
+            assert_eq!(parse_ipc_message(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

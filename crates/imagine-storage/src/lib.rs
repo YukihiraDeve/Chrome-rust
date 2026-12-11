@@ -1681,10 +1681,15 @@ mod tests {
         assert!(s.load_session().is_none());
 
         let st = AppSettings {
+            layout: imagine_core::LayoutMode::Compact,
+            compact_tabs_pinned: true,
+            compact_hint_dismissed: true,
             adblock_enabled: !AppSettings::default().adblock_enabled,
             ..Default::default()
         };
         s.save_settings(&st).unwrap();
+        let saved: serde_json::Value = s.read_json("settings.json").unwrap();
+        assert_eq!(saved["layout"], "Compact");
         let sc = vec![Shortcut {
             id: "x".into(),
             title: "X".into(),
@@ -1752,6 +1757,47 @@ mod tests {
         .unwrap();
         assert_eq!(bookmark.folder_id, BOOKMARKS_BAR_FOLDER_ID);
         assert_eq!(bookmark.position, 0);
+    }
+
+    #[test]
+    fn saved_settings_with_legacy_missing_or_unknown_layout_keep_other_preferences() {
+        use imagine_core::{AccentColor, LayoutMode, ThemeMode};
+
+        let dir = tmpdir("saved-settings-layout");
+        let storage = Storage::open_at(&dir).unwrap();
+        for (layout, expected_layout) in [
+            (None, LayoutMode::Compact),
+            (Some("Horizontal"), LayoutMode::Horizontal),
+            (Some("FutureMode"), LayoutMode::Compact),
+        ] {
+            let mut json = serde_json::json!({
+                "theme": "Dark",
+                "accent": "Purple",
+                "google_suggestions_enabled": false,
+                "adblock_enabled": false,
+                "search_engine_name": "Google"
+            });
+            if let Some(layout) = layout {
+                json["layout"] = serde_json::json!(layout);
+            }
+            fs::write(dir.join("settings.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+            assert_eq!(
+                storage.load_settings(),
+                AppSettings {
+                    layout: expected_layout,
+                    compact_tabs_pinned: false,
+                    compact_hint_dismissed: false,
+                    theme: ThemeMode::Dark,
+                    accent: AccentColor::Purple,
+                    google_suggestions_enabled: false,
+                    adblock_enabled: false,
+                    ..AppSettings::default()
+                },
+                "{layout:?}",
+            );
+        }
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
