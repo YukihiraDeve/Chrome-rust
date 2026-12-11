@@ -9,7 +9,7 @@ use imagine_core::{MemoryPressure, ResolvedTheme};
 use objc2::{rc::Retained, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAutoresizingMaskOptions, NSColor, NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen,
+    NSAutoresizingMaskOptions, NSColor, NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen, NSSpellChecker,
     NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
     NSWindowTitleVisibility,
@@ -19,6 +19,60 @@ use objc2_foundation::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
+
+pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>> {
+    objc2::rc::autoreleasepool(|_| {
+        let checker = NSSpellChecker::sharedSpellChecker();
+        let text = NSString::from_str(word);
+        let available = checker.availableLanguages();
+        let french = NSString::from_str("fr");
+        let english = NSString::from_str("en");
+        // Le paramètre nil suit la langue système. Vérifie aussi le français et l'anglais
+        // lorsqu'ils sont disponibles, car un seul mot offre peu de contexte linguistique.
+        let mut languages = Vec::new();
+        if available.containsObject(&french) {
+            languages.push(Some(&*french));
+        }
+        languages.push(None);
+        if available.containsObject(&english) {
+            languages.push(Some(&*english));
+        }
+        let mut errors = Vec::new();
+        for language in languages {
+            // SAFETY: aucun compteur de mots n'est demandé, le pointeur peut être nul.
+            let range = unsafe {
+                checker.checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount(
+                    &text, 0, language, false, 0, std::ptr::null_mut(),
+                )
+            };
+            if range.length == 0 {
+                return None;
+            }
+            errors.push((range, language));
+        }
+
+        let units: Vec<_> = word.encode_utf16().collect();
+        let mut suggestions = Vec::new();
+        for (range, language) in errors {
+            let Some(end) = range.location.checked_add(range.length).filter(|&end| end <= units.len()) else {
+                continue;
+            };
+            let guesses = checker.guessesForWordRange_inString_language_inSpellDocumentWithTag(range, &text, language, 0);
+            for guess in guesses.iter().flat_map(|guesses| guesses.iter()) {
+                if suggestions.len() == max_suggestions {
+                    return Some(suggestions);
+                }
+                let mut candidate = units[..range.location].to_vec();
+                candidate.extend(guess.to_string().encode_utf16());
+                candidate.extend_from_slice(&units[end..]);
+                if let Ok(candidate) = String::from_utf16(&candidate) {
+                    crate::spellcheck::push_suggestion(&mut suggestions, candidate, word);
+                }
+            }
+        }
+        Some(suggestions)
+    })
+}
 
 pub fn global_cursor_position() -> Option<(f64, f64)> {
     let mtm = MainThreadMarker::new()?;

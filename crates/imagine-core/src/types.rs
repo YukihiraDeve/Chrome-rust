@@ -1,6 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentSearch {
+    pub query: String,
+    pub search_count: u32,
+    pub last_used_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableUpdate {
     pub version: String,
     pub tag: String,

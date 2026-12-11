@@ -8,7 +8,7 @@ use imagine_core::{
     BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+use imagine_gpu::{Color, FontWeight, ImageId, Quad, TextAlign};
 
 use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
 use crate::layout::{BookmarkDropdownPanel, RenderInput};
@@ -30,6 +30,7 @@ const FOLDER_PAD_X: f32 = 12.0;
 
 enum Icon {
     Glyph(&'static str),
+    Mascot,
     Folder,
     Bookmark(String),
 }
@@ -274,6 +275,11 @@ fn draw_item(
                 FontWeight::Medium,
             ),
             Icon::Folder => folder_icon(p, icon_rect, pal.text_secondary),
+            Icon::Mascot if row.height >= 16.0 => p.image(
+                r(icon_rect.x + 2.0, row.y + (row.height - 16.0) / 2.0, 16.0, 16.0),
+                ImageId::Mascot,
+            ),
+            Icon::Mascot => {}
             Icon::Bookmark(monogram) => p.monogram(
                 r(
                     icon_rect.x + 2.0,
@@ -604,12 +610,12 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
                 UpdateStatus::Available(update) => install_update_item(update),
                 _ => item("↑", "Rechercher une mise à jour", "", UiAction::CheckForUpdates),
             },
-            item(
-                "ⓘ",
-                "À propos d’Imagine",
-                "",
-                UiAction::OpenSettingsSection(SettingsSection::About),
-            ),
+            Row::Item {
+                icon: Icon::Mascot,
+                label: "À propos d’Imagine".into(),
+                end: "",
+                action: UiAction::OpenSettingsSection(SettingsSection::About),
+            },
         ],
     }
 }

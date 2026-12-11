@@ -585,6 +585,11 @@ impl App {
             self.persist_state();
         }
         self.destroy_windows();
+        if let Some(shared) = &self.shared {
+            if let Err(e) = shared.storage.checkpoint() {
+                tracing::warn!("checkpoint à la fermeture : {e}");
+            }
+        }
         self.shared = None;
     }
 
@@ -645,7 +650,11 @@ impl App {
             return;
         };
         let needed = self.windows.iter().any(|win| {
-            mascot_needed(win.ui.onboarding.is_some(), &win.browser)
+            mascot_needed(
+                win.ui.onboarding.is_some(),
+                win.wants_overlay() || win.ui.bookmark_drag.is_some(),
+                &win.browser,
+            )
         });
         if needed {
             if let Err(e) = shared.ensure_mascot_texture() {
@@ -653,14 +662,6 @@ impl App {
             }
         } else if shared.gpu.has_image(ImageId::Mascot) {
             shared.gpu.unload_image(ImageId::Mascot);
-            let mut surfaces = Vec::new();
-            for win in &mut self.windows {
-                surfaces.push(&mut win.surface);
-                if let Some(overlay) = &mut win.overlay {
-                    surfaces.push(&mut overlay.surface);
-                }
-            }
-            shared.gpu.trim_memory(&mut surfaces);
         }
     }
 
@@ -682,14 +683,11 @@ impl App {
                 let engine = win.browser.settings.search_engine;
                 win.ui.omnibox_suggestions = update.suggestions;
                 for suggestion in &mut win.ui.omnibox_suggestions {
-                    use imagine_search::SuggestionKind;
-                    match suggestion.kind {
-                        SuggestionKind::SearchGoogle => {
-                            suggestion.target_url = engine.search_url(&suggestion.primary);
-                            suggestion.secondary = Some(format!("Recherche {}", engine.label()));
-                        }
-                        SuggestionKind::Autocomplete => suggestion.target_url = engine.search_url(&suggestion.primary),
-                        _ => {}
+                    if let Some(query) = suggestion.search_query() {
+                        suggestion.target_url = engine.search_url(query);
+                    }
+                    if suggestion.kind == imagine_search::SuggestionKind::SearchGoogle {
+                        suggestion.secondary = Some(format!("Recherche {}", engine.label()));
                     }
                 }
                 win.dirty = true;
@@ -809,6 +807,26 @@ impl App {
         }
     }
 
+    fn run_memory_governor(shared: &mut Shared, windows: &mut [WinState], pressure: MemoryPressure) {
+        let actions = shared.tabs.memory_actions(
+            windows.iter_mut().map(|win| &mut win.browser),
+            now_ms(),
+            pressure,
+            shared.memory.web_subprocesses_bytes,
+            &shared.settings.memory_policy,
+        );
+        for action in actions {
+            let tab = match action {
+                MemoryAction::Throttle(tab) | MemoryAction::Hibernate(tab) => tab,
+            };
+            if let Some(win) = shared.owner.get(&tab)
+                .and_then(|key| windows.iter_mut().find(|win| win.key == *key))
+            {
+                win.dirty |= shared.tabs.apply_memory_action(&mut win.browser, action);
+            }
+        }
+    }
+
     fn tick(&mut self, el: &ActiveEventLoop) {
         self.poll_page_tools();
         self.route_engine_events(el);
@@ -836,25 +854,7 @@ impl App {
             shared.last_memory = Instant::now();
             let memory = sample_memory();
             shared.memory = memory;
-            let actions = shared.tabs.memory_actions(
-                self.windows.iter_mut().map(|win| &mut win.browser),
-                now_ms(),
-                memory.pressure,
-                memory.web_subprocesses_bytes,
-                &shared.settings.memory_policy,
-            );
-            for action in actions {
-                let tab = match action {
-                    MemoryAction::Throttle(tab) | MemoryAction::Hibernate(tab) => tab,
-                };
-                if let Some(win) = shared
-                    .owner
-                    .get(&tab)
-                    .and_then(|key| self.windows.iter_mut().find(|win| win.key == *key))
-                {
-                    win.dirty |= shared.tabs.apply_memory_action(&mut win.browser, action);
-                }
-            }
+            Self::run_memory_governor(shared, &mut self.windows, memory.pressure);
             for win in &mut self.windows {
                 win.dirty |= win
                     .browser
@@ -1384,6 +1384,7 @@ impl ApplicationHandler for App {
             cx.overlay_event(event);
         }
         let command = cx.command;
+        let created_webview = cx.created_webview;
         let local = |(x, y): (f32, f32), window: &Window| {
             let scale = window.scale_factor();
             PhysicalPosition::new(f64::from(x) * scale, f64::from(y) * scale)
@@ -1411,6 +1412,10 @@ impl ApplicationHandler for App {
                 })
         });
 
+        if created_webview && shared.tabs.live_webview_count() > shared.settings.memory_policy.max_live_webviews {
+            // Le dépassement du budget respecte la grâce, indépendamment de la pression OS.
+            Self::run_memory_governor(shared, &mut self.windows, MemoryPressure::Normal);
+        }
         if focused || left_pressed {
             self.bring_to_front(index);
         }
@@ -1497,15 +1502,8 @@ fn apply_update_event(
     toast
 }
 
-fn mascot_needed(onboarding: bool, browser: &BrowserState) -> bool {
-    onboarding || browser.active_tab_meta().is_some_and(|tab| {
-        // Les pages natives sans écran dédié utilisent aussi le rendu du Nouvel onglet.
-        tab.engine == EngineKind::Native
-            && matches!(
-                InternalPage::from_url(&tab.url),
-                None | Some(InternalPage::NewTab | InternalPage::Welcome)
-            )
-    })
+fn mascot_needed(onboarding: bool, overlay_open: bool, browser: &BrowserState) -> bool {
+    onboarding || overlay_open || browser.tabs.iter().any(|tab| tab.engine == EngineKind::Native)
 }
 
 fn persistent_windows<'a>(
@@ -1804,22 +1802,23 @@ mod tests {
     }
 
     #[test]
-    fn mascot_texture_is_needed_only_for_onboarding_or_the_active_new_tab() {
+    fn mascot_texture_is_needed_for_onboarding_native_tabs_and_overlays() {
         let mut browser = BrowserState::new_with_defaults(0);
         let new_tab = browser.active_tab.unwrap();
-        assert!(mascot_needed(false, &browser));
+        assert!(mascot_needed(false, false, &browser));
 
         let web_tab = browser.open_url_in_new_tab("https://example.org/", 1);
-        assert!(!mascot_needed(false, &browser));
+        assert!(mascot_needed(false, false, &browser));
 
         browser.activate_tab(new_tab, 2);
-        assert!(mascot_needed(false, &browser));
+        assert!(mascot_needed(false, false, &browser));
         browser.activate_tab(web_tab, 3);
         assert!(browser.close_tab(new_tab, 4));
-        assert!(!mascot_needed(false, &browser));
-        assert!(mascot_needed(true, &browser));
+        assert!(!mascot_needed(false, false, &browser));
+        assert!(mascot_needed(true, false, &browser));
+        assert!(mascot_needed(false, true, &browser));
         browser.navigate_active(InternalPage::Settings.url(), 5);
-        assert!(!mascot_needed(false, &browser));
+        assert!(mascot_needed(false, false, &browser));
     }
 
     #[test]

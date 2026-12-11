@@ -270,6 +270,62 @@ pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
     input.browser.settings.layout == LayoutMode::Vertical && input.width >= 640.0 && input.height >= 360.0
 }
 
+struct ChromeLayout {
+    content: Rect,
+    bookmarks: Option<Rect>,
+    find: Option<Rect>,
+    password: Option<Rect>,
+    toast_dock: Option<Rect>,
+    customize: Option<Rect>,
+}
+
+fn chrome_layout(input: &RenderInput<'_>, w: f32, h: f32, inset: f32, vertical: bool) -> ChromeLayout {
+    let mut content = if vertical {
+        r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0 - inset, h - 16.0 - inset)
+    } else {
+        r(inset, TAB_BAR_H + TOOLBAR_H, w - 2.0 * inset, h - TAB_BAR_H - TOOLBAR_H - inset)
+    };
+    let active_tab = input.browser.active_tab_meta();
+    let active_is_newtab = active_tab.is_some_and(|tab| tab.url == InternalPage::NewTab.url());
+    // Les bandeaux réduisent la zone de la WebView pour rester visibles.
+    let bookmarks_visible = !vertical && input.browser.settings.bookmarks_bar_mode.is_visible(active_is_newtab)
+        && content.height >= BOOKMARKS_BAR_H + 40.0;
+    let mut dock_top = |visible: bool, height: f32| visible.then(|| {
+        let rect = r(content.x, content.y, content.width, height);
+        content.y += height;
+        content.height = (content.height - height).max(0.0);
+        rect
+    });
+    let bookmarks = dock_top(bookmarks_visible, BOOKMARKS_BAR_H);
+    let find = dock_top(input.ui.find_open, FIND_BAR_H);
+    let password = dock_top(input.ui.pending_password.is_some(), PASSWORD_BAR_H);
+
+    let toast_dock_h = if content.width < 450.0 { 54.0 } else { 38.0 };
+    let toast_dock = (input.ui.dock_toast && input.ui.toast.is_some() && content.height >= toast_dock_h
+        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView)).then(|| {
+        content.height -= toast_dock_h;
+        r(content.x, content.y + content.height, content.width, toast_dock_h)
+    });
+    let customize = (input.ui.customize_open && content.width > 0.0 && content.height > 0.0).then(|| {
+        let width = customize::CUSTOMIZE_PANEL_W.min((w - 16.0).max(200.0)).min(content.width);
+        content.width -= width;
+        r(content.x + content.width, content.y, width, content.height)
+    });
+    ChromeLayout { content, bookmarks, find, password, toast_dock, customize }
+}
+
+/// Calcule la place disponible pour le contenu et le PiP sans construire la scène.
+pub fn content_bounds(input: &RenderInput<'_>) -> Rect {
+    let (w, h) = (input.width.max(1.0), input.height.max(1.0));
+    if input.ui.onboarding.is_some() {
+        Rect::default()
+    } else if input.ui.content_fullscreen {
+        r(0.0, 0.0, w, h)
+    } else {
+        chrome_layout(input, w, h, input.resize_inset.max(0.0), uses_vertical_layout(input)).content
+    }
+}
+
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let settings = &input.browser.settings;
     let pal = ThemePalette::for_theme_and_accent(input.theme, settings.accent)
@@ -324,11 +380,10 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let inset = input.resize_inset.max(0.0);
     let vertical = uses_vertical_layout(input);
 
-    let (mut cr, anchor) = if vertical {
-        let cr = r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0 - inset, h - 16.0 - inset);
+    let anchor = if vertical {
         p.quad(r(SIDEBAR_W, 0.0, w - SIDEBAR_W, h), pal.chrome_bg, 0.0);
         out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out.tab_rects);
-        (cr, Anchor::Vertical)
+        Anchor::Vertical
     } else {
         out.tab_bar_rect = draw_tab_bar(&mut p, input, w, h, &mut out.tab_rects);
         let bar = draw_toolbar(&mut p, input, w);
@@ -336,47 +391,29 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         p.quad(r(0.0, y, inset, h - y), pal.chrome_bg, 0.0);
         p.quad(r(w - inset, y, inset, h - y), pal.chrome_bg, 0.0);
         p.quad(r(inset, h - inset, w - 2.0 * inset, inset), pal.chrome_bg, 0.0);
-        (r(inset, TAB_BAR_H + TOOLBAR_H, w - 2.0 * inset, h - TAB_BAR_H - TOOLBAR_H - inset), Anchor::Horizontal(bar))
+        Anchor::Horizontal(bar)
     };
 
-    // Bandeaux dockés dans la chrome : ils réduisent la zone de la WebView au lieu de la recouvrir.
-    let active_tab = input.browser.active_tab_meta();
-    let active_is_newtab = active_tab.is_some_and(|tab| tab.url == InternalPage::NewTab.url());
-    if !vertical && settings.bookmarks_bar_mode.is_visible(active_is_newtab)
-        && cr.height >= BOOKMARKS_BAR_H + 40.0
-    {
-        draw_bookmarks_bar(&mut p, input, r(cr.x, cr.y, cr.width, BOOKMARKS_BAR_H), &mut out);
-        cr.y += BOOKMARKS_BAR_H;
-        cr.height = (cr.height - BOOKMARKS_BAR_H).max(0.0);
+    let chrome = chrome_layout(input, w, h, inset, vertical);
+    if let Some(rect) = chrome.bookmarks {
+        draw_bookmarks_bar(&mut p, input, rect, &mut out);
     }
-    if input.ui.find_open {
-        draw_find_bar(&mut p, input, r(cr.x, cr.y, cr.width, FIND_BAR_H));
-        cr.y += FIND_BAR_H;
-        cr.height = (cr.height - FIND_BAR_H).max(0.0);
+    if let Some(rect) = chrome.find {
+        draw_find_bar(&mut p, input, rect);
     }
-    if let Some(pending) = &input.ui.pending_password {
-        draw_pending_password(&mut p, pending, r(cr.x, cr.y, cr.width, PASSWORD_BAR_H));
-        cr.y += PASSWORD_BAR_H;
-        cr.height = (cr.height - PASSWORD_BAR_H).max(0.0);
+    if let (Some(pending), Some(rect)) = (&input.ui.pending_password, chrome.password) {
+        draw_pending_password(&mut p, pending, rect);
     }
-    let mut toast_area = r(0.0, h - 64.0, w, 32.0);
-    // Une WebView native recouvre la couche GPU. Place le message dans la chrome.
-    let toast_dock_h = if cr.width < 450.0 { 54.0 } else { 38.0 };
-    if input.ui.dock_toast && input.ui.toast.is_some() && cr.height >= toast_dock_h
-        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView)
-    {
-        cr.height -= toast_dock_h;
-        p.quad(r(cr.x, cr.y + cr.height, cr.width, toast_dock_h), pal.chrome_bg, 0.0);
-        toast_area = r(cr.x, cr.y + cr.height + 3.0, cr.width, toast_dock_h - 6.0);
-    }
-    if input.ui.customize_open && cr.width > 0.0 && cr.height > 0.0 {
-        let width = customize::CUSTOMIZE_PANEL_W.min((w - 16.0).max(200.0)).min(cr.width);
-        cr.width -= width;
-        out.customize_panel_rect = Some(r(cr.x + cr.width, cr.y, width, cr.height));
-    }
-    out.content_rect = cr;
-    if cr.width > 0.0 && cr.height > 0.0 {
-        draw_content(&mut p, input, cr, vertical, &mut out);
+    let toast_area = if let Some(rect) = chrome.toast_dock {
+        p.quad(rect, pal.chrome_bg, 0.0);
+        r(rect.x, rect.y + 3.0, rect.width, rect.height - 6.0)
+    } else {
+        r(0.0, h - 64.0, w, 32.0)
+    };
+    out.content_rect = chrome.content;
+    out.customize_panel_rect = chrome.customize;
+    if chrome.content.width > 0.0 && chrome.content.height > 0.0 {
+        draw_content(&mut p, input, chrome.content, vertical, &mut out);
     }
 
     if let Some(panel) = out.customize_panel_rect {
@@ -653,7 +690,7 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
             }
         };
         let panel = r(x.clamp(0.0, w - width), y.clamp(0.0, h - height), width, height);
-        omnibox::draw_omnibox(&mut op, input, panel);
+        draw_omnibox_suggestions(&mut op, input, panel);
         panels.push((panel, 14.0));
         (panel, panel, UiAction::CloseOmnibox)
     } else if let Some(popover) = &input.ui.bookmark_popover {
@@ -704,6 +741,44 @@ fn build_overlay(input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, vie
     let x1 = (bounds.x + bounds.width + pad).min(w);
     let y1 = (bounds.y + bounds.height + pad).min(h);
     Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
+}
+
+fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
+    let ui = input.ui;
+    let selected = ui.omnibox_selected.min(ui.omnibox_suggestions.len().saturating_sub(1));
+    let first = selected.saturating_sub(omnibox::MAX_SUGGESTIONS - 1);
+    if first == 0 {
+        omnibox::draw_omnibox(p, input, panel);
+    } else {
+        // Fait défiler les résultats au clavier lorsque la sélection dépasse les lignes visibles.
+        let local = UiState {
+            omnibox_input: ui.omnibox_input.clone(),
+            omnibox_all_selected: ui.omnibox_all_selected,
+            omnibox_cursor_x_px: ui.omnibox_cursor_x_px,
+            omnibox_selected: selected - first,
+            omnibox_suggestions: ui.omnibox_suggestions[first..].to_vec(),
+            ..Default::default()
+        };
+        let hovered = ui.hovered_action.as_ref().and_then(|action| match action {
+            UiAction::SelectSuggestion(index) => index.checked_sub(first).map(UiAction::SelectSuggestion),
+            _ => None,
+        });
+        *p = Painter::new(p.list.clear_color, p.pal, hovered);
+        omnibox::draw_omnibox(p, &RenderInput { ui: &local, ..*input }, panel);
+    }
+    for hit in &mut p.hits {
+        if let UiAction::SelectSuggestion(index) = &mut hit.action {
+            *index += first;
+            if ui.omnibox_suggestions[*index].recent_search {
+                // Remplace le pictogramme d'historique de cette ligne locale.
+                if let Some(icon) = p.list.texts.iter_mut().find(|text| {
+                    text.text == "◷" && text.align == TextAlign::Center && contains(&hit.rect, text.x, text.y)
+                }) {
+                    icon.text = "↺".into();
+                }
+            }
+        }
+    }
 }
 
 const FIND_BAR_H: f32 = 38.0;
@@ -879,7 +954,7 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
 
 fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
     if tab.engine == EngineKind::Native {
-        p.logo(rc, 4.0, 8.0);
+        p.image(rc, imagine_gpu::ImageId::Mascot);
     } else {
         let m = if tab.monogram.is_empty() { "?" } else { tab.monogram.as_str() };
         p.monogram(rc, m, 9.5);

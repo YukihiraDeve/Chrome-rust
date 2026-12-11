@@ -1082,6 +1082,12 @@ impl TabRenderer for WebViewTabRenderer {
         self.eval(&build_paste_script(text))
     }
 
+    fn replace_spell_word(&mut self, replacement: &str) -> EngineResult<()> {
+        let replacement = serde_json::to_string(replacement).map_err(other)?;
+        self.webview.focus().map_err(other)?;
+        self.eval(&format!("window.__imagineReplaceSpellWord?.({replacement});"))
+    }
+
     fn inject_cookies(&mut self, cookies: &[imagine_core::ImportedCookie]) -> EngineResult<()> {
         let js = build_inject_cookies_script(cookies);
         if js.is_empty() {

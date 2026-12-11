@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use imagine_core::{
-    AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind, ImportReport,
-    InternalPage, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
+    classify_input, AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind,
+    ImportReport, InputIntent, InternalPage, Lifecycle, PasswordMeta, PipDragMode, Shortcut, StartupBehavior, TabId, UpdateStatus,
 };
 use imagine_engine::{PipAction, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
@@ -251,7 +251,6 @@ struct OverlayWin {
     // La surface doit être détruite avant la fenêtre.
     surface: GpuSurface,
     window: Arc<Window>,
-    rect: Rect,
     pos: PhysicalPosition<i32>,
     scale: f64,
     clip_panels: Vec<(f32, f32, f32, f32, f32)>,
@@ -374,11 +373,12 @@ struct WindowContext<'a> {
     win: &'a mut WinState,
     shared: &'a mut Shared,
     command: Option<WindowCommand>,
+    created_webview: bool,
 }
 
 impl<'a> WindowContext<'a> {
     fn new(win: &'a mut WinState, shared: &'a mut Shared) -> Self {
-        Self { win, shared, command: None }
+        Self { win, shared, command: None, created_webview: false }
     }
 
     // ---------- Données de pages et toasts ----------
@@ -532,20 +532,25 @@ impl<'a> WindowContext<'a> {
                         self.run_shortcut(cmd);
                     }
                 }
-                TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable } => {
+                TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable, spell_word } => {
                     if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                         continue;
                     }
                     let content = self.win.last_frame.as_ref().map(|f| f.content_rect);
                     let (cx, cy) = content.map_or((0.0, 0.0), |c| (c.x, c.y));
+                    let spelling = spell_word.as_deref().filter(|_| is_editable)
+                        .and_then(|word| imagine_platform::spellcheck_word(word, 5));
                     let items = ctxmenu::web_menu(
                         &self.win.browser,
                         self.win.active_bookmarked,
                         self.win.ui.active_tab_has_video,
-                        link_url.as_deref(),
-                        selection_text.as_deref(),
-                        image_url.as_deref(),
-                        is_editable,
+                        ctxmenu::WebMenuTarget {
+                            link_url: link_url.as_deref(),
+                            selection: selection_text.as_deref(),
+                            image_url: image_url.as_deref(),
+                            editable: is_editable,
+                            spelling: spelling.as_deref(),
+                        },
                     );
                     imagine_platform::focus_chrome(&self.win.window);
                     self.win.ui.open_context_menu(ContextMenuState { x: cx + x, y: cy + y, items });
@@ -605,7 +610,7 @@ impl<'a> WindowContext<'a> {
     fn run_smoke(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         self.redraw(el)?;
         self.win.ui.open_omnibox("rust ownership");
-        self.win.ui.omnibox_suggestions = imagine_search::rank_suggestions("rust ownership", &[], &[], 8);
+        self.win.ui.omnibox_suggestions = imagine_search::rank_suggestions("rust ownership", &[], &[], &[], 8);
         self.redraw(el)?;
         let m = sample_memory();
         println!(
@@ -920,14 +925,34 @@ impl<'a> WindowContext<'a> {
     fn omnibox_refresh(&mut self) {
         let q = self.win.ui.omnibox_input.clone();
         let settings = &self.win.browser.settings;
+        let recent = if self.win.is_private {
+            Vec::new()
+        } else {
+            self.shared.storage.search_recent_queries(&q, 6).unwrap_or_default()
+        };
         let hits = if self.win.is_private || !settings.autocomplete_urls {
             Vec::new()
         } else if q.trim().is_empty() {
-            self.shared.storage.recent_history(8).unwrap_or_default()
+            self.shared.storage.recent_history(16).unwrap_or_default()
         } else {
-            self.shared.storage.search_history(&q, 8).unwrap_or_default()
+            let mut hits = self.shared.storage.search_history(&q, 16).unwrap_or_default();
+            for bookmark in self.shared.storage.search_bookmarks(&q, 8).unwrap_or_default() {
+                if !hits.iter().any(|entry| entry.url == bookmark.url) {
+                    hits.push(HistoryEntry {
+                        id: bookmark.id,
+                        url: bookmark.url,
+                        title: bookmark.title,
+                        visit_count: 0,
+                        last_visited_ms: bookmark.created_at_ms,
+                    });
+                }
+            }
+            hits
         };
-        let id = self.shared.omnibox.request(q, hits, settings.google_suggestions_enabled && !self.win.is_private);
+        let id = self.shared.omnibox.request(q, hits, recent, settings.google_suggestions_enabled && !self.win.is_private);
+        // Une validation avant la livraison du worker doit utiliser la saisie courante.
+        self.win.ui.omnibox_suggestions.clear();
+        self.win.ui.omnibox_selected = 0;
         self.win.omnibox_request = Some(id);
     }
 
@@ -1809,10 +1834,34 @@ impl<'a> WindowContext<'a> {
     // ---------- Actions ----------
 
     fn submit_omnibox(&mut self) {
-        let raw = self.win.ui.omnibox_selected_target().unwrap_or_else(|| self.win.ui.omnibox_input.clone());
+        self.navigate_omnibox(self.win.ui.omnibox_selected);
+    }
+
+    fn navigate_omnibox(&mut self, index: usize) {
+        let (raw, search_query) = if let Some(suggestion) = self.win.ui.omnibox_suggestions.get(index) {
+            (suggestion.target_url.clone(), suggestion.search_query().map(str::to_owned))
+        } else {
+            let input = self.win.ui.omnibox_input.clone();
+            let query = match classify_input(&input) {
+                InputIntent::Search { query, .. } => Some(query),
+                _ => None,
+            };
+            (input, query)
+        };
         self.win.ui.close_omnibox();
+        if let Some(query) = search_query {
+            self.record_omnibox_search(&query);
+        }
         if !raw.trim().is_empty() {
             self.navigate_active(&raw);
+        }
+    }
+
+    fn record_omnibox_search(&self, query: &str) {
+        if !self.win.is_private {
+            if let Err(error) = self.shared.storage.record_search_query(query, now_ms()) {
+                tracing::warn!("impossible d’enregistrer la recherche Omnibox : {error}");
+            }
         }
     }
 
@@ -2016,12 +2065,10 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::CloseOmnibox => self.win.ui.close_omnibox(),
             UiAction::SelectSuggestion(i) => {
-                let target = self.win.ui.omnibox_suggestions.get(i).map(|s| s.target_url.clone());
-                self.win.ui.close_omnibox();
-                self.destroy_overlay();
-                if let Some(t) = target.filter(|t| !t.trim().is_empty()) {
-                    self.navigate_active(&t);
+                if i < self.win.ui.omnibox_suggestions.len() {
+                    self.navigate_omnibox(i);
                 }
+                self.destroy_overlay();
                 self.win.dirty = true;
                 self.win.window.request_redraw();
             }
@@ -2344,6 +2391,9 @@ impl<'a> WindowContext<'a> {
                 if text.is_empty() {
                     self.show_toast("Presse-papiers vide");
                 } else {
+                    if let InputIntent::Search { query, .. } = classify_input(&text) {
+                        self.record_omnibox_search(&query);
+                    }
                     self.navigate_active(&text);
                 }
             }
@@ -2353,6 +2403,11 @@ impl<'a> WindowContext<'a> {
                 }
                 None => self.show_toast("Presse-papiers vide"),
             },
+            UiAction::ReplaceMisspelledWord(replacement) => {
+                if let Some(tab) = self.win.browser.active_tab {
+                    self.shared.tabs.replace_spell_word(tab, &replacement);
+                }
+            }
             UiAction::CloseContextMenu => self.win.ui.close_context_menu(),
             UiAction::ImportBrowserProfile(idx) => match self.win.detected_browsers.get(idx).cloned() {
                 Some(b) => {
@@ -2696,6 +2751,9 @@ impl<'a> WindowContext<'a> {
                     .iter()
                     .filter(|(origin, user, pass)| self.shared.storage.save_password(origin, user, pass, now).is_ok())
                     .count();
+                if let Err(e) = self.shared.storage.checkpoint() {
+                    tracing::warn!("checkpoint après import du trousseau : {e}");
+                }
                 self.shared.last_import_report = Some(ImportReport {
                     source_label: name.to_string(),
                     history_imported: 0,
@@ -2728,7 +2786,11 @@ impl<'a> WindowContext<'a> {
     // ---------- Rendu ----------
 
     fn build(&self, inline: bool, w: f32, h: f32) -> FrameOutput {
-        let input = RenderInput {
+        build_frame(&self.render_input(inline, w, h))
+    }
+
+    fn render_input(&self, inline: bool, w: f32, h: f32) -> RenderInput<'_> {
+        RenderInput {
             browser: &self.win.browser,
             ui: &self.win.ui,
             theme: self.win.resolved_theme(),
@@ -2756,8 +2818,7 @@ impl<'a> WindowContext<'a> {
                 imported_cookies_count: self.shared.imported_cookies_count,
                 os_vault_name: imagine_platform::os_vault_name(),
             },
-        };
-        build_frame(&input)
+        }
     }
 
     fn redraw(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -2791,7 +2852,14 @@ impl<'a> WindowContext<'a> {
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
         }
-        let mut out = self.build(false, w, h);
+        let mut input = self.render_input(false, w, h);
+        let pip_can_cover_overlay = overlay_requested && !active_is_webview && !self.win.overlay_failed
+            && self.win.ui.pip_tab.is_some()
+            && pip_target(&self.win.browser, &self.win.ui, imagine_ui::layout::content_bounds(&input)).is_some();
+        let use_window = use_overlay_window(overlay_requested, active_is_webview, pip_can_cover_overlay, self.win.overlay_failed);
+        let mut inline = overlay_requested && !use_window;
+        input.inline_overlay = inline;
+        let mut out = build_frame(&input);
         if self.win.ui.pip_custom_rect.is_some()
             && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
         {
@@ -2802,11 +2870,6 @@ impl<'a> WindowContext<'a> {
         }
         let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
         let pip_visible = pip_target.is_some();
-        let use_window = use_overlay_window(overlay_requested, active_is_webview, pip_visible, self.win.overlay_failed);
-        let mut inline = !use_window;
-        if inline && overlay_requested {
-            out = self.build(true, w, h);
-        }
 
         if use_window {
             let was_opaque = self.win.overlay_opaque;
@@ -2843,7 +2906,7 @@ impl<'a> WindowContext<'a> {
             self.win.pip_drag = None;
         }
         if !onboarding {
-            self.shared.tabs.sync_active(
+            self.created_webview = self.shared.tabs.sync_active(
                 &mut self.win.browser, &self.win.window, out.content_rect, pip_target, hide, self.win.is_private,
             );
         }
@@ -2857,7 +2920,8 @@ impl<'a> WindowContext<'a> {
 
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
-            .any(|list| list.images.iter().any(|image| image.id == ImageId::Mascot))
+            .flat_map(|list| list.images.iter().chain(&list.overlay_images))
+            .any(|image| image.id == ImageId::Mascot)
         {
             self.shared.ensure_mascot_texture()?;
         }
@@ -2873,6 +2937,9 @@ impl<'a> WindowContext<'a> {
         if !onboarding && self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
             self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
         }
+        // Seule la géométrie interactive est relue. Libère aussi la capacité des listes.
+        out.main_list = Default::default();
+        out.overlay_list = None;
         self.win.last_frame = Some(out);
         if self.win.bookmark_animation_active() {
             // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
@@ -2891,13 +2958,13 @@ impl<'a> WindowContext<'a> {
             ip.y + (f64::from(rect.y) * scale).round() as i32,
         );
         let size = PhysicalSize::new(
-            (f64::from(rect.width) * scale).ceil() as u32,
-            (f64::from(rect.height) * scale).ceil() as u32,
+            ((f64::from(rect.width) * scale).ceil() as u32).max(1),
+            ((f64::from(rect.height) * scale).ceil() as u32).max(1),
         );
         let clip_panels = || panels.iter().map(|(r, radius)| (r.x, r.y, r.width, r.height, *radius)).collect::<Vec<_>>();
         if let Some(o) = self.win.overlay.as_mut() {
             let scale_changed = o.scale != scale;
-            if o.rect.width != rect.width || o.rect.height != rect.height || scale_changed {
+            if o.surface.config.width != size.width || o.surface.config.height != size.height {
                 let _ = o.window.request_inner_size(size);
                 self.shared.gpu.resize_surface(&mut o.surface, size.width, size.height);
             }
@@ -2913,7 +2980,6 @@ impl<'a> WindowContext<'a> {
                 let _ = o.window.set_cursor_hittest(!pointer_passthrough);
                 o.pointer_passthrough = pointer_passthrough;
             }
-            o.rect = rect;
             o.scale = scale;
             if o.pos != pos {
                 o.window.set_outer_position(Position::Physical(pos));
@@ -2966,7 +3032,7 @@ impl<'a> WindowContext<'a> {
                     Vec::new()
                 };
                 self.win.overlay = Some(OverlayWin {
-                    surface, window: win, rect, pos, scale, clip_panels: panels,
+                    surface, window: win, pos, scale, clip_panels: panels,
                     #[cfg(not(target_os = "windows"))]
                     pointer_passthrough,
                 });

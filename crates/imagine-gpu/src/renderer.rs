@@ -349,9 +349,11 @@ impl GpuContext {
         })
     }
 
-    /// Redimensionne (ignore 0×0, par ex. fenêtre minimisée).
+    /// Redimensionne uniquement lorsque la taille physique change, en ignorant les tailles nulles.
     pub fn resize_surface(&self, surface: &mut GpuSurface, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0
+            || (width == surface.config.width && height == surface.config.height)
+        {
             return;
         }
         surface.config.width = width;
@@ -386,12 +388,8 @@ impl GpuContext {
     }
 
     pub fn unload_image(&mut self, id: ImageId) {
-        if self
-            .image_pipeline
-            .as_mut()
-            .is_some_and(|pipeline| !pipeline.remove(id))
-        {
-            self.image_pipeline = None;
+        if let Some(pipeline) = self.image_pipeline.as_mut() {
+            pipeline.remove(id);
         }
     }
 
@@ -630,7 +628,20 @@ impl GpuContext {
                 }
             }
         }
-        if overlay_count > 0 || overlay_texts {
+        let overlay_images = !list.overlay_images.is_empty() && self.image_pipeline.is_some();
+        if overlay_images {
+            if !list.images.is_empty() {
+                // Soumet la couche de base avant de réécrire le buffer d'instances partagé.
+                self.queue.submit(Some(encoder.finish()));
+                encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("imagine overlay frame"),
+                });
+            }
+            if let Some(pipeline) = self.image_pipeline.as_deref_mut() {
+                pipeline.prepare(&self.device, &self.queue, &list.overlay_images, scale, [w, h]);
+            }
+        }
+        if overlay_count > 0 || overlay_images || overlay_texts {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("imagine overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -655,6 +666,9 @@ impl GpuContext {
                         base_count..base_count + overlay_count,
                     );
                 }
+            }
+            if let Some(pipeline) = self.image_pipeline.as_deref().filter(|_| overlay_images) {
+                pipeline.draw(&mut pass, &list.overlay_images);
             }
             if overlay_texts {
                 if let Err(e) = surface.overlay_text_renderer.render(

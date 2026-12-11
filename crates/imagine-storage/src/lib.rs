@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use imagine_core::password_site::PasswordSite;
 use imagine_core::{
-    default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder, DetectedBrowser,
-    EngineKind, ImportReport, ImportedCookie, PasswordMeta, Shortcut, BOOKMARKS_BAR_FOLDER_ID,
+    classify_input, default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder,
+    DetectedBrowser, EngineKind, ImportReport, ImportedCookie, InputIntent, PasswordMeta,
+    RecentSearch, Shortcut, BOOKMARKS_BAR_FOLDER_ID,
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -18,9 +19,8 @@ use serde::{Deserialize, Serialize};
 pub mod import;
 pub mod vault;
 pub use import::{
-    detect_installed_browsers, import_browser_profile, import_chromium_bookmarks,
-    import_chromium_history, import_cookies_content, import_passwords_csv, import_safari_history,
-    ImportSelection,
+    detect_installed_browsers, import_chromium_bookmarks, import_chromium_history,
+    import_safari_history, ImportSelection,
 };
 pub use vault::VaultKey;
 
@@ -110,6 +110,15 @@ CREATE TRIGGER IF NOT EXISTS history_au AFTER UPDATE ON history BEGIN
     INSERT INTO history_fts(history_fts, rowid, url, title) VALUES ('delete', old.id, old.url, old.title);
     INSERT INTO history_fts(rowid, url, title) VALUES (new.id, new.url, new.title);
 END;
+CREATE TABLE IF NOT EXISTS recent_searches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    query TEXT NOT NULL UNIQUE,
+    query_norm TEXT NOT NULL,
+    search_count INTEGER NOT NULL DEFAULT 1,
+    last_used_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recent_searches_last ON recent_searches(last_used_ms DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_recent_searches_norm ON recent_searches(query_norm);
 CREATE TABLE IF NOT EXISTS bookmark_folders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id INTEGER REFERENCES bookmark_folders(id) ON DELETE CASCADE,
@@ -224,6 +233,129 @@ pub fn is_recordable_url(url: &str) -> bool {
 }
 
 const COLS: &str = "h.id, h.url, h.title, h.visit_count, h.last_visited_ms";
+const MAX_RECENT_SEARCHES: i64 = 500;
+
+pub fn normalize_search_query(query: &str) -> String {
+    let mut norm = String::new();
+    let mut space = false;
+    for ch in query.chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            space = !norm.is_empty();
+            continue;
+        }
+        if matches!(ch, '\u{0300}'..='\u{036f}') {
+            continue;
+        }
+        if space {
+            norm.push(' ');
+            space = false;
+        }
+        let folded = match ch {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => "a",
+            'ç' => "c",
+            'è' | 'é' | 'ê' | 'ë' => "e",
+            'ì' | 'í' | 'î' | 'ï' => "i",
+            'ñ' => "n",
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => "o",
+            'ù' | 'ú' | 'û' | 'ü' => "u",
+            'ý' | 'ÿ' => "y",
+            'œ' => "oe",
+            'æ' => "ae",
+            _ => {
+                norm.push(ch);
+                continue;
+            }
+        };
+        norm.push_str(folded);
+    }
+    norm
+}
+
+fn is_search_query(query: &str) -> bool {
+    !query.is_empty()
+        && query.chars().count() <= 200
+        && !query.to_ascii_lowercase().starts_with("imagine://")
+        && matches!(classify_input(query.trim_end_matches('.')), InputIntent::Search { .. })
+}
+
+/// Extrait la requête d'une page de résultats reconnue.
+pub fn extract_search_query_from_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+        return None;
+    }
+    let (address, params) = rest.split('#').next()?.split_once('?')?;
+    let (host, path) = address.split_once('/').unwrap_or((address, ""));
+    let path = path.trim_end_matches('/');
+    let host = host.to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    let supported = match host {
+        "bing.com" | "ecosia.org" => path == "search",
+        "duckduckgo.com" | "start.duckduckgo.com" | "html.duckduckgo.com" =>
+            matches!(path, "" | "html"),
+        "qwant.com" => matches!(path, "" | "search"),
+        _ => path == "search" && host.strip_prefix("google.").is_some_and(|suffix| {
+            suffix == "com" || is_country_code(suffix)
+                || suffix.strip_prefix("co.").or_else(|| suffix.strip_prefix("com."))
+                    .is_some_and(is_country_code)
+        }),
+    };
+    if !supported {
+        return None;
+    }
+    let (_, value) = params.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == "q")?;
+    let mut bytes = value.bytes();
+    let mut decoded = Vec::with_capacity(value.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'+' => b' ',
+            b'%' => {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                (high * 16 + low) as u8
+            }
+            _ => byte,
+        });
+    }
+    let decoded = String::from_utf8(decoded).ok()?;
+    let query = decoded.trim();
+    (!query.is_empty()).then(|| query.to_owned())
+}
+
+fn is_country_code(suffix: &str) -> bool {
+    suffix.len() == 2 && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+fn seed_recent_searches(tx: &Transaction<'_>) -> StorageResult<()> {
+    let mut read = tx.prepare(
+        "SELECT url, visit_count, last_visited_ms FROM history ORDER BY last_visited_ms DESC, id DESC",
+    )?;
+    let mut rows = read.query([])?;
+    // L'ordre de lecture donne la casse et les accents de la visite la plus récente.
+    let mut write = tx.prepare(
+        "INSERT INTO recent_searches(query, query_norm, search_count, last_used_ms)
+         VALUES (?1, ?2, MAX(1, MIN(?3, 4294967295)), MAX(0, ?4))
+         ON CONFLICT(query_norm) DO UPDATE SET
+            search_count = MIN(search_count + excluded.search_count, 4294967295)",
+    )?;
+    let mut seen = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let url: String = row.get(0)?;
+        let Some(query) = extract_search_query_from_url(&url).filter(|q| is_search_query(q)) else {
+            continue;
+        };
+        let norm = normalize_search_query(&query);
+        if norm.is_empty() {
+            continue;
+        }
+        seen.insert(norm.clone());
+        write.execute(params![query, norm, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?])?;
+        if seen.len() == MAX_RECENT_SEARCHES as usize {
+            break;
+        }
+    }
+    Ok(())
+}
 
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
@@ -469,8 +601,16 @@ impl Storage {
              PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;",
         )?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let migrate_searches: bool = tx.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'recent_searches')",
+            [],
+            |r| r.get(0),
+        )?;
         tx.execute_batch(SCHEMA)?;
         migrate_bookmark_folders(&tx)?;
+        if migrate_searches {
+            seed_recent_searches(&tx)?;
+        }
         tx.commit()?;
         let vault = vault::load_or_create_key(dir.as_deref())?;
         let storage = Self { conn, dir, vault };
@@ -480,20 +620,52 @@ impl Storage {
 
     /// Supprime de l'historique les URLs non mémorisables (le trigger met l'index FTS à jour).
     pub fn purge_unrecordable_history(&self) -> StorageResult<usize> {
-        let mut stmt = self.conn.prepare("SELECT id, url FROM history")?;
-        let bad: Vec<i64> = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .filter(|(_, u)| !is_recordable_url(u))
-            .map(|(id, _)| id)
-            .collect();
-        drop(stmt);
-        for id in &bad {
-            self.conn
-                .execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        let mut last_id = None;
+        let mut invalid_ids = Vec::new();
+        let mut removed = 0;
+        loop {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            let mut end_id = None;
+            {
+                let mut stmt = tx.prepare_cached(if last_id.is_some() {
+                    "SELECT id, url FROM history WHERE id > ?1 ORDER BY id ASC LIMIT 1000"
+                } else {
+                    "SELECT id, url FROM history WHERE id >= ?1 ORDER BY id ASC LIMIT 1000"
+                })?;
+                let mut rows = stmt.query([last_id.unwrap_or(i64::MIN)])?;
+                while let Some(row) = rows.next()? {
+                    let id = row.get(0)?;
+                    let url: String = row.get(1)?;
+                    if !is_recordable_url(&url) {
+                        invalid_ids.push(id);
+                    }
+                    end_id = Some(id);
+                }
+            }
+            if !invalid_ids.is_empty() {
+                let mut delete = tx.prepare_cached("DELETE FROM history WHERE id = ?1")?;
+                for id in invalid_ids.drain(..) {
+                    removed += delete.execute([id])?;
+                }
+            }
+            tx.commit()?;
+            if end_id.is_none() {
+                return Ok(removed);
+            }
+            last_id = end_id;
         }
-        Ok(bad.len())
+    }
+
+    /// Rejoue les pages disponibles du WAL sans attendre les lecteurs concurrents.
+    pub fn checkpoint(&self) -> StorageResult<()> {
+        Ok(self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?)
+    }
+
+    fn checkpoint_after_write(&self) {
+        if self.dir.is_some() {
+            // Une écriture déjà validée reste dans le WAL si le checkpoint échoue.
+            let _ = self.checkpoint();
+        }
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
@@ -588,8 +760,68 @@ impl Storage {
     }
 
     pub fn clear_history(&self) -> StorageResult<()> {
-        self.conn.execute("DELETE FROM history", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM recent_searches", [])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn record_search_query(&self, query: &str, now_ms: u64) -> StorageResult<()> {
+        let query = query.trim();
+        if !is_search_query(query) {
+            return Ok(());
+        }
+        let norm = normalize_search_query(query);
+        if norm.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO recent_searches(query, query_norm, last_used_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(query_norm) DO UPDATE SET
+                query = excluded.query,
+                search_count = MIN(search_count + 1, 4294967295),
+                last_used_ms = excluded.last_used_ms",
+            params![query, norm, now_ms.min(i64::MAX as u64) as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM recent_searches WHERE id IN (
+                SELECT id FROM recent_searches ORDER BY last_used_ms DESC, id DESC LIMIT -1 OFFSET ?1
+            )",
+            [MAX_RECENT_SEARCHES],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn search_recent_queries(&self, prefix: &str, limit: usize) -> StorageResult<Vec<RecentSearch>> {
+        let norm = normalize_search_query(prefix);
+        let limit = limit.min(MAX_RECENT_SEARCHES as usize) as i64;
+        let order = if norm.is_empty() {
+            "ORDER BY"
+        } else {
+            // Classe de correspondance, puis bonus de récence (30 jours) et de fréquence.
+            "WHERE instr(query_norm, ?1) > 0
+             ORDER BY CASE
+                WHEN instr(query_norm, ?1) = 1 THEN 3
+                WHEN instr(query_norm, ' ' || ?1) > 0 THEN 2
+                ELSE 1
+             END DESC,
+             12.0 / (1.0 + ((SELECT MAX(last_used_ms) FROM recent_searches) - last_used_ms) / 2592000000.0)
+                 + MIN(search_count, 20) DESC,"
+        };
+        let sql = format!(
+            "SELECT query, search_count, last_used_ms FROM recent_searches {order}
+             last_used_ms DESC, id DESC LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![norm, limit], |r| Ok(RecentSearch {
+            query: r.get(0)?,
+            search_count: r.get(1)?,
+            last_used_ms: r.get::<_, i64>(2)?.max(0) as u64,
+        }))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     pub fn delete_history_entry(&self, id: i64) -> StorageResult<bool> {
@@ -1117,16 +1349,15 @@ impl Storage {
         browser: &DetectedBrowser,
         selection: ImportSelection,
     ) -> StorageResult<ImportReport> {
-        Ok(import::import_profile(
-            self,
-            browser,
-            selection,
-            import::now_ms(),
-        ))
+        let report = import::import_profile(self, browser, selection, import::now_ms());
+        self.checkpoint_after_write();
+        Ok(report)
     }
 
     pub fn import_bookmarks_html(&self, html: &str) -> StorageResult<ImportReport> {
-        import::import_bookmarks_html(self, html)
+        let report = import::import_bookmarks_html(self, html);
+        self.checkpoint_after_write();
+        report
     }
 
     pub fn load_shortcuts(&self) -> Vec<Shortcut> {
@@ -1161,6 +1392,25 @@ impl Storage {
                 })
             })
     }
+}
+
+/// Importe le profil détecté et consolide les écritures disponibles du journal WAL.
+pub fn import_browser_profile(storage: &Storage, browser: &DetectedBrowser, now_ms: u64) -> ImportReport {
+    let report = import::import_browser_profile(storage, browser, now_ms);
+    storage.checkpoint_after_write();
+    report
+}
+
+pub fn import_passwords_csv(storage: &Storage, content: &str, now_ms: u64) -> StorageResult<usize> {
+    let result = import::import_passwords_csv(storage, content, now_ms);
+    storage.checkpoint_after_write();
+    result
+}
+
+pub fn import_cookies_content(storage: &Storage, content: &str) -> StorageResult<usize> {
+    let result = import::import_cookies_content(storage, content);
+    storage.checkpoint_after_write();
+    result
 }
 
 #[cfg(test)]
@@ -1236,6 +1486,42 @@ mod tests {
     }
 
     #[test]
+    fn purge_removes_invalid_history_across_batches() {
+        let storage = Storage::open_in_memory().unwrap();
+        let tx = storage.conn.unchecked_transaction().unwrap();
+        let mut valid = Vec::new();
+        let mut invalid_count = 0;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO history(id, url, title, visit_count, last_visited_ms)
+                 VALUES (?1, ?2, ?3, 1, 0)",
+            ).unwrap();
+            for id in std::iter::once(i64::MIN).chain(1..=2105).chain([i64::MAX]) {
+                let keep = id % 2 == 0 && id != i64::MIN;
+                let (url, title) = if keep {
+                    valid.push(id);
+                    (format!("https://example.org/{id}"), "Conserver")
+                } else {
+                    invalid_count += 1;
+                    (format!("about:blank#{id}"), "Pollution")
+                };
+                insert.execute(params![id, url, title]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        assert_eq!(storage.purge_unrecordable_history().unwrap(), invalid_count);
+        assert_eq!(storage.purge_unrecordable_history().unwrap(), 0);
+        let mut remaining: Vec<_> = storage.recent_history(2200).unwrap().into_iter()
+            .map(|entry| entry.id).collect();
+        remaining.sort_unstable();
+        assert_eq!(remaining, valid);
+        assert!(storage.search_history("Pollution", 10).unwrap().is_empty());
+        assert_eq!(storage.search_history("Conserver", 1).unwrap().len(), 1);
+        storage.checkpoint().unwrap();
+    }
+
+    #[test]
     fn upsert_and_ignore_internal() {
         let s = Storage::open_in_memory().unwrap();
         s.record_visit("imagine://newtab", "Nouvel onglet", 1)
@@ -1286,9 +1572,103 @@ mod tests {
     fn clear_history_empties_fts() {
         let s = Storage::open_in_memory().unwrap();
         s.record_visit("https://github.com", "GitHub", 1).unwrap();
+        s.record_search_query("rust lang", 1).unwrap();
         s.clear_history().unwrap();
         assert!(s.recent_history(5).unwrap().is_empty());
         assert!(s.search_history("github", 5).unwrap().is_empty());
+        assert!(s.search_recent_queries("", 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_searches_normalize_and_keep_the_latest_form() {
+        let s = Storage::open_in_memory().unwrap();
+        for (i, query) in ["meteo  PARIS", " Météo Paris ", "méte\u{301}o\tParis", "météo paris"].into_iter().enumerate() {
+            s.record_search_query(query, i as u64 + 1).unwrap();
+        }
+        for query in ["", " ", "https://example.com", "http://example.fr", "example.fr", "IMAGINE://settings", &"é".repeat(201)] {
+            s.record_search_query(query, 100).unwrap();
+        }
+        assert_eq!(normalize_search_query(" Œuf À CÔTÉ\tdu jardin "), "oeuf a cote du jardin");
+        assert_eq!(s.search_recent_queries("", 10).unwrap().len(), 1);
+        assert_eq!(s.search_recent_queries("meteo", 6).unwrap(), [RecentSearch {
+            query: "météo paris".into(), search_count: 4, last_used_ms: 4,
+        }]);
+        assert!(s.search_recent_queries("meteo%", 6).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recent_searches_rank_by_match_then_frecency() {
+        let s = Storage::open_in_memory().unwrap();
+        let latest = 2592000000 * 20;
+        for (query, count, time) in [
+            ("météo fréquente", 6, latest - 1),
+            ("météo récente", 1, latest),
+            ("météo ancienne", 10, 1),
+            ("la météo", 25, latest),
+            ("thermométéo", 30, latest),
+        ] {
+            for _ in 0..count {
+                s.record_search_query(query, time).unwrap();
+            }
+        }
+        let queries = |prefix| s.search_recent_queries(prefix, 6).unwrap().into_iter()
+            .map(|entry| entry.query).collect::<Vec<_>>();
+        assert_eq!(queries("meteo"), [
+            "météo fréquente", "météo récente", "météo ancienne", "la météo", "thermométéo",
+        ]);
+        assert_eq!(queries("  ")[0], "thermométéo");
+    }
+
+    #[test]
+    fn recent_searches_keep_only_the_latest_500() {
+        let s = Storage::open_in_memory().unwrap();
+        for i in 0..501 {
+            s.record_search_query(&format!("requête {i}"), i).unwrap();
+        }
+        let recent = s.search_recent_queries("", 1_000).unwrap();
+        assert_eq!(recent.len(), 500);
+        assert_eq!(recent[0].query, "requête 500");
+        assert_eq!(recent[499].query, "requête 1");
+    }
+
+    #[test]
+    fn extracts_queries_from_supported_search_engines_only() {
+        for engine in imagine_core::SearchEngineId::ALL {
+            let query = "météo + soleil & ciel";
+            assert_eq!(extract_search_query_from_url(&engine.search_url(query)).as_deref(), Some(query));
+        }
+        assert_eq!(
+            extract_search_query_from_url("https://www.google.co.uk/search?hl=fr&q=rust+wgpu#extra").as_deref(),
+            Some("rust wgpu")
+        );
+        for url in [
+            "https://google.com.evil.example/search?q=wrong",
+            "https://google.com@evil.example/search?q=wrong",
+            "https://www.google.com/maps?q=wrong",
+            "https://www.google.com/search?q=%xz",
+            "https://bing.com/search?q=++",
+            "https://duckduckgo.com/#?q=fragment",
+        ] {
+            assert_eq!(extract_search_query_from_url(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn migrates_existing_searches_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history(id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
+                visit_count INTEGER NOT NULL, last_visited_ms INTEGER NOT NULL);
+             INSERT INTO history(url, title, visit_count, last_visited_ms) VALUES
+                ('https://www.google.fr/search?q=M%C3%A9t%C3%A9o', '', 3, 10),
+                ('https://www.bing.com/search?q=meteo', '', 1, 5),
+                ('https://example.com/?q=météo', '', 2, 20);",
+        ).unwrap();
+        let storage = Storage::init(conn, None).unwrap();
+        let expected = [RecentSearch { query: "Météo".into(), search_count: 4, last_used_ms: 10 }];
+        assert_eq!(storage.search_recent_queries("", 6).unwrap(), expected);
+        let storage = Storage::init(storage.conn, None).unwrap();
+        assert_eq!(storage.search_recent_queries("", 6).unwrap(), expected);
     }
 
     #[test]

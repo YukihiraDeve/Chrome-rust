@@ -34,7 +34,7 @@ const SECTIONS: [(SettingsSection, &str, &str, &str); 8] = [
     ),
     (Downloads, "Téléchargements", "Téléchargements", "↓"),
     (Languages, "Langues", "Langues", "◎"),
-    (About, "À propos d'Imagine", "À propos", "ⓘ"),
+    (About, "À propos d'Imagine", "À propos", ""),
 ];
 const ROW_H: f32 = 60.0;
 const STACKED_ROW_H: f32 = 84.0;
@@ -60,7 +60,7 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let (nav, view) = split_page(rc, nav_height);
     let mut sidebar = page_painter(p, input);
     draw_navigation(&mut sidebar, input, nav, compact, columns);
-    append_page_view(p, sidebar, nav);
+    append_settings_view(p, sidebar, nav);
     if view.height < 12.0 {
         return;
     }
@@ -97,6 +97,15 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     }
     let limit = (y + 6.0 - view.y - view.height).max(0.0);
     content.translate(0.0, -input.ui.page_scroll_y.clamp(0.0, limit));
+    append_settings_view(p, content, view);
+}
+
+fn append_settings_view(p: &mut Painter, mut content: Painter, view: Rect) {
+    // Les images ne sont pas redimensionnées aux bords de la zone de défilement.
+    p.list.images.extend(std::mem::take(&mut content.list.images).into_iter().filter(|image| {
+        image.x >= view.x && image.x + image.w <= view.x + view.width
+            && image.y >= view.y && image.y + image.h <= view.y + view.height
+    }));
     append_page_view(p, content, view);
 }
 
@@ -217,6 +226,10 @@ fn section_icon(
                 color,
             ),
             Bookmarks => bookmark_outline(p, rc, color),
+            About if rc.height >= 16.0 => p.image(
+                r(rc.x + (rc.width - 16.0) / 2.0, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
+                imagine_gpu::ImageId::Mascot,
+            ),
             _ => p.centered(rc, glyph, 15.0, color, FontWeight::Medium),
         }
     }
@@ -1091,7 +1104,7 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
         pal.border,
     );
     let logo_w = 48.0_f32.min(card.width);
-    p.logo(r(card.x, card.y + 12.0, logo_w, logo_w), 12.0, 18.0);
+    p.image(r(card.x, card.y + 12.0, logo_w, logo_w), imagine_gpu::ImageId::Mascot);
     let text = r(
         card.x + logo_w + 12.0,
         card.y + 10.0,

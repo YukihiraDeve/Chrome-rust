@@ -83,6 +83,7 @@ pub enum EngineEvent {
         selection_text: Option<String>,
         image_url: Option<String>,
         is_editable: bool,
+        spell_word: Option<String>,
     },
 }
 
@@ -172,6 +173,9 @@ pub trait TabRenderer {
     }
     fn paste_text(&mut self, _text: &str) -> EngineResult<()> {
         Err(EngineError::Unsupported("paste_text"))
+    }
+    fn replace_spell_word(&mut self, _replacement: &str) -> EngineResult<()> {
+        Err(EngineError::Unsupported("replace_spell_word"))
     }
     fn inject_cookies(&mut self, _cookies: &[imagine_core::ImportedCookie]) -> EngineResult<()> {
         Ok(())

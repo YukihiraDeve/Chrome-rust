@@ -305,7 +305,6 @@ if (window === window.top) {
         };
         const playback = addButton('▶', 'Lecture', togglePlayback);
         const volume = addButton('🔊', 'Couper le son', () => { video.muted = !video.muted; });
-        addButton('↻', 'Changer de coin', () => pipAction('corner'));
         addButton('↗', 'Retour à l’onglet', () => pipAction('focus-tab'));
         addButton('×', 'Fermer PiP', () => pipAction('close'));
         shadow.appendChild(controlsStyle);
@@ -666,12 +665,102 @@ else if(l==='m')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
 if(x&&(l==='l'||l==='k'||l==='t')){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}catch(_){}}
 P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})}catch(x){}},true);
-window.addEventListener('pointerdown',function(){P({type:'shortcut',key:'DismissPopups'})},true);
-window.addEventListener('contextmenu',function(e){try{if(e.shiftKey)return;e.preventDefault();var t=e.target,a=t&&t.closest?t.closest('a[href]'):null,lk=a&&a.href?a.href:null,
-sl=window.getSelection?window.getSelection().toString().trim().slice(0,500):'',
-im=t&&t.tagName==='IMG'&&t.src?t.src:null,
-ed=!!(t&&(t.isContentEditable||t.tagName==='INPUT'||t.tagName==='TEXTAREA'));
-P({type:'contextmenu',x:e.clientX||0,y:e.clientY||0,link:lk,selection:sl||null,image:im,editable:ed})}catch(x){}},true);
+function spellWordAt(text, offset) {
+    const left = text.slice(Math.max(0, offset - 130), offset).match(/[\p{L}\p{M}'’-]+$/u)?.[0] || '';
+    const right = text.slice(offset, offset + 130).match(/^[\p{L}\p{M}'’-]+/u)?.[0] || '';
+    const word = left + right;
+    if (!/\p{L}/u.test(word) || [...word].length > 64) return null;
+    return {start: offset - left.length, end: offset + right.length, word};
+}
+
+function spellTargetAt(target, x, y) {
+    if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
+        if (target.type === 'password' || target.readOnly || target.disabled) return null;
+        const start = target.selectionStart;
+        // Les champs email exposent select(), sans exposer de caret ou de sélection partielle.
+        if (target.type === 'email') {
+            const word = spellWordAt(target.value, 0);
+            return word?.end === target.value.length ? {...word, target, whole: true} : null;
+        }
+        if (start == null) return null;
+        const word = spellWordAt(target.value, start);
+        if (!word) return null;
+        if (start !== target.selectionEnd &&
+            (word.start !== start || word.end !== target.selectionEnd)) return null;
+        return {...word, target};
+    }
+    if (!target.isContentEditable) return null;
+    const caret = document.caretPositionFromPoint?.(x, y);
+    const range = caret ? null : document.caretRangeFromPoint?.(x, y);
+    const node = caret?.offsetNode ?? range?.startContainer;
+    if (node?.nodeType !== Node.TEXT_NODE || !target.contains(node)) return null;
+    const word = spellWordAt(node.data, caret?.offset ?? range.startOffset);
+    if (!word) return null;
+    let editor = node.parentElement;
+    if (!editor.isContentEditable) return null;
+    while (editor.parentElement?.isContentEditable) editor = editor.parentElement;
+    const selection = document.createRange();
+    selection.setStart(node, word.start);
+    selection.setEnd(node, word.end);
+    return {...word, target: editor, node, range: selection};
+}
+
+window.__imagineSpellTarget = null;
+window.__imagineReplaceSpellWord = function(replacement) {
+    const saved = window.__imagineSpellTarget;
+    window.__imagineSpellTarget = null;
+    if (!saved || typeof replacement !== 'string' || !replacement) return;
+    const {target, node, range, start, end, word, whole} = saved;
+    const valid = () => target.isConnected && (node
+        ? target.isContentEditable && target.contains(node) && node.data.slice(start, end) === word
+        : target.type !== 'password' && !target.readOnly && !target.disabled &&
+          (whole ? target.type === 'email' && target.value === word
+                 : target.selectionStart != null && target.value.slice(start, end) === word));
+    const selection = node ? window.getSelection() : null;
+    if (!valid() || (node && !selection)) return;
+    target.focus();
+    if (!valid() || !target.matches(':focus')) return;
+    if (node) {
+        range.setStart(node, start);
+        range.setEnd(node, end);
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else if (whole) {
+        target.select();
+    } else {
+        target.setSelectionRange(start, end);
+    }
+    // L'édition native déclenche input et conserve l'entrée dans la pile d'annulation.
+    try { if (document.execCommand('insertText', false, replacement)) return; } catch (_) {}
+    if (!valid()) return;
+    if (node) {
+        node.replaceData(start, end - start, replacement);
+        selection.collapse(node, start + replacement.length);
+    } else if (whole) {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(target, replacement);
+    } else {
+        target.setRangeText(replacement, start, end, 'end');
+    }
+    target.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+};
+
+window.addEventListener('pointerdown',function(){
+    window.__imagineSpellTarget = null;
+    P({type:'shortcut',key:'DismissPopups'});
+},true);
+window.addEventListener('contextmenu',function(e){
+    window.__imagineSpellTarget = null;
+    if (e.shiftKey) return;
+    e.preventDefault();
+    const t = e.composedPath()[0];
+    const link = t?.closest?.('a[href]')?.href || null;
+    const selection = window.getSelection()?.toString().trim().slice(0,500) || null;
+    const image = t?.tagName === 'IMG' ? t.src || null : null;
+    const editable = !!(t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'));
+    const spellTarget = editable ? spellTargetAt(t, e.clientX, e.clientY) : null;
+    window.__imagineSpellTarget = spellTarget;
+    P({type:'contextmenu',x:e.clientX||0,y:e.clientY||0,link,selection,image,editable,spellWord:spellTarget?.word});
+},true);
 })();"#;
 
 const ADBLOCK_SCRIPT: &str = r#"(function(){
@@ -846,6 +935,7 @@ mod tests {
             assert!(overlay.contains(feature), "{feature}");
         }
         assert!(!BASE_SCRIPT.contains("innerHTML"));
+        assert!(!BASE_SCRIPT.contains("Changer de coin"));
     }
 
     #[test]
@@ -918,7 +1008,7 @@ mod tests {
         assert!(off.contains("'credentials'"));
         assert!(off.contains("'shortcut'") && off.contains("'keydown'"));
         assert!(off.contains("'contextmenu'") && off.contains("shiftKey"));
-        // Le pont PiP et ses styles s'ajoutent au script chargé par page.
-        assert!(on.len() < 28 * 1024, "script trop gros : {}", on.len());
+        // Le script chargé par page inclut les contrôles PiP et l'édition orthographique.
+        assert!(on.len() < 32 * 1024, "script trop gros : {}", on.len());
     }
 }

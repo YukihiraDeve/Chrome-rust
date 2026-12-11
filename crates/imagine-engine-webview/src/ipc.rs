@@ -48,6 +48,7 @@ pub enum IpcMessage {
         selection_text: Option<String>,
         image_url: Option<String>,
         is_editable: bool,
+        spell_word: Option<String>,
     },
 }
 
@@ -156,13 +157,15 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
                     0.0
                 }
             };
+            let is_editable = flag("editable").unwrap_or(false);
             Some(IpcMessage::ContextMenu {
                 x: coord("x"),
                 y: coord("y"),
                 link_url: text("link"),
                 selection_text: text("selection"),
                 image_url: text("image"),
-                is_editable: flag("editable").unwrap_or(false),
+                is_editable,
+                spell_word: text("spellWord").filter(|word| is_editable && word.chars().count() <= 64),
             })
         }
         _ => None,
@@ -222,6 +225,7 @@ impl IpcMessage {
                 selection_text,
                 image_url,
                 is_editable,
+                spell_word,
             } => EngineEvent::ContextMenuRequested {
                 tab,
                 x,
@@ -230,6 +234,7 @@ impl IpcMessage {
                 selection_text,
                 image_url,
                 is_editable,
+                spell_word,
             },
         }
     }
@@ -461,7 +466,7 @@ mod tests {
     #[test]
     fn parses_context_menu() {
         let m = parse_ipc_message(
-            r#"{"type":"contextmenu","x":10.5,"y":20,"link":"https://a.com","selection":"hi","image":null,"editable":true}"#,
+            r#"{"type":"contextmenu","x":10.5,"y":20,"link":"https://a.com","selection":"hi","image":null,"editable":true,"spellWord":"bonjouur"}"#,
         );
         assert_eq!(
             m,
@@ -471,7 +476,8 @@ mod tests {
                 link_url: Some("https://a.com".into()),
                 selection_text: Some("hi".into()),
                 image_url: None,
-                is_editable: true
+                is_editable: true,
+                spell_word: Some("bonjouur".into()),
             })
         );
         let e = m.unwrap().into_event(TabId(4));
@@ -480,8 +486,9 @@ mod tests {
             EngineEvent::ContextMenuRequested {
                 tab: TabId(4),
                 is_editable: true,
+                spell_word: Some(word),
                 ..
-            }
+            } if word == "bonjouur"
         ));
         let min = parse_ipc_message(r#"{"type":"contextmenu"}"#).unwrap();
         assert!(matches!(
@@ -489,6 +496,7 @@ mod tests {
             IpcMessage::ContextMenu {
                 is_editable: false,
                 link_url: None,
+                spell_word: None,
                 ..
             }
         ));

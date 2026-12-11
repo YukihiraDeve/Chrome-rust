@@ -56,6 +56,97 @@ use winit::window::{ResizeDirection, Window};
 
 use crate::window::{win_nchittest_resize, WINDOWS_RESIZE_BORDER};
 
+pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE};
+    use windows::Win32::Globalization::{GetUserDefaultLocaleName, ISpellCheckerFactory, SpellCheckerFactory};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            // SAFETY: chaque garde correspond à une initialisation COM réussie sur ce thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    // SAFETY: les chaînes transmises à COM sont terminées par NUL et les pointeurs de
+    // sortie sont valides. Les interfaces sont relâchées avant l'appartement COM.
+    unsafe {
+        let status = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _com = if status.is_ok() {
+            Some(ComGuard)
+        } else if status == RPC_E_CHANGED_MODE {
+            None
+        } else {
+            return None;
+        };
+        let factory: ISpellCheckerFactory =
+            CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let word_utf16: Vec<_> = word.encode_utf16().chain([0]).collect();
+        let text = PCWSTR(word_utf16.as_ptr());
+        let mut user_locale = [0; 85];
+        let locale_len = GetUserDefaultLocaleName(&mut user_locale) as usize;
+        let mut languages = vec!["fr-FR".to_owned(), "fr".to_owned()];
+        if locale_len > 1 {
+            languages.push(String::from_utf16_lossy(&user_locale[..locale_len - 1]));
+        }
+        languages.push("en-US".to_owned());
+        let mut seen_languages = std::collections::HashSet::new();
+        let mut checkers = Vec::new();
+        for language in languages {
+            if !seen_languages.insert(language.to_ascii_lowercase()) {
+                continue;
+            }
+            let lang: Vec<_> = language.encode_utf16().chain([0]).collect();
+            let lang = PCWSTR(lang.as_ptr());
+            if !factory.IsSupported(lang).is_ok_and(|supported| supported.as_bool()) {
+                continue;
+            }
+            let Ok(checker) = factory.CreateSpellChecker(lang) else { continue };
+            let Ok(errors) = checker.Check(text) else { continue };
+            let mut error = None;
+            let status = errors.Next(&mut error);
+            if status == S_FALSE || (status.is_ok() && error.is_none()) {
+                return None;
+            }
+            if status.is_ok() {
+                checkers.push(checker);
+            }
+        }
+        if checkers.is_empty() {
+            return None;
+        }
+        let mut suggestions = Vec::new();
+        for checker in checkers {
+            if suggestions.len() == max_suggestions {
+                break;
+            }
+            let Ok(guesses) = checker.Suggest(text) else { continue };
+            while suggestions.len() < max_suggestions {
+                let mut next = [PWSTR::null()];
+                let status = guesses.Next(&mut next, None);
+                let guess = next[0];
+                if guess.is_null() {
+                    break;
+                }
+                let candidate = guess.to_string();
+                CoTaskMemFree(Some(guess.0.cast()));
+                if status != windows::Win32::Foundation::S_OK {
+                    break;
+                }
+                if let Ok(candidate) = candidate {
+                    crate::spellcheck::push_suggestion(&mut suggestions, candidate, word);
+                }
+            }
+        }
+        Some(suggestions)
+    }
+}
+
 const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
 
 pub fn detect_theme() -> ResolvedTheme {

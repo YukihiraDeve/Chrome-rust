@@ -58,6 +58,7 @@ pub enum TabSideEffect {
         selection_text: Option<String>,
         image_url: Option<String>,
         is_editable: bool,
+        spell_word: Option<String>,
     },
     /// Chargement terminé : permet d'injecter les cookies importés du domaine.
     PageLoadFinished { tab: TabId, url: String },
@@ -231,6 +232,10 @@ impl TabManager {
         true
     }
 
+    pub fn replace_spell_word(&mut self, tab: TabId, replacement: &str) {
+        self.with_tab(tab, |renderer| renderer.replace_spell_word(replacement));
+    }
+
     pub fn active_webview(&self, browser: &BrowserState) -> Option<&WebViewTabRenderer> {
         match self.live.get(&browser.active_tab?)? {
             LiveTab::WebView(view) => Some(view),
@@ -345,7 +350,7 @@ impl TabManager {
         }
     }
 
-    /// Synchronise les vues de la fenêtre, puis remonte l'incrustation au premier plan.
+    /// Synchronise les vues et indique si une WebView vient d'être créée.
     pub fn sync_active(
         &mut self,
         b: &mut BrowserState,
@@ -354,7 +359,7 @@ impl TabManager {
         pip: Option<(TabId, Rect)>,
         hide: bool,
         private: bool,
-    ) {
+    ) -> bool {
         let active = b.active_tab;
         let pip = pip.filter(|(id, _)| !hide && Some(*id) != active);
         let floating = pip.map(|(id, _)| id);
@@ -366,9 +371,10 @@ impl TabManager {
                 }
             }
         }
-        let Some(meta) = b.active_tab_meta().cloned() else { return };
+        let Some(meta) = b.active_tab_meta().cloned() else { return false };
         let id = meta.id;
         let hibernated = meta.lifecycle == Lifecycle::Hibernated;
+        let mut created_webview = false;
         match meta.engine {
             EngineKind::Native => {}
             EngineKind::WebView => {
@@ -393,6 +399,7 @@ impl TabManager {
                             self.live.insert(id, LiveTab::WebView(w));
                             self.webview_events.insert(id, rx);
                             b.mark_tab_live(id);
+                            created_webview = true;
                         }
                         Err(e) => {
                             tracing::error!("création WebView impossible : {e}");
@@ -427,7 +434,7 @@ impl TabManager {
         if let Some((pip_id, rect)) = pip {
             if let Some(LiveTab::WebView(w)) = self.live.get_mut(&pip_id) {
                 if !resume_pip_view(w) {
-                    return;
+                    return created_webview;
                 }
                 b.mark_tab_live(pip_id);
                 let _ = w.set_bounds(rect);
@@ -436,6 +443,7 @@ impl TabManager {
                 w.raise_to_top();
             }
         }
+        created_webview
     }
 
     /// Intègre un événement moteur ; `true` si l'interface doit être redessinée.
@@ -550,11 +558,11 @@ impl TabManager {
                 }
                 self.pending_effects.push(TabSideEffect::Shortcut { key, meta, ctrl, shift, alt });
             }
-            EngineEvent::ContextMenuRequested { x, y, link_url, selection_text, image_url, is_editable, .. } => {
+            EngineEvent::ContextMenuRequested { x, y, link_url, selection_text, image_url, is_editable, spell_word, .. } => {
                 if !is_active {
                     return false;
                 }
-                self.pending_effects.push(TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable });
+                self.pending_effects.push(TabSideEffect::ContextMenu { x, y, link_url, selection_text, image_url, is_editable, spell_word });
             }
             EngineEvent::SecureNavigationRequested { url, .. } => {
                 if t.url != url {
@@ -568,6 +576,10 @@ impl TabManager {
         true
     }
 
+    pub fn live_webview_count(&self) -> usize {
+        self.live.values().filter(|tab| matches!(tab, LiveTab::WebView(_))).count()
+    }
+
     /// Évalue le budget global en protégeant les onglets actifs de toutes les fenêtres.
     pub fn memory_actions<'a>(
         &self,
@@ -577,7 +589,7 @@ impl TabManager {
         web_bytes: u64,
         policy: &MemoryPolicy,
     ) -> Vec<MemoryAction> {
-        let webviews = self.live.values().filter(|t| matches!(t, LiveTab::WebView(_))).count().max(1) as u64;
+        let webviews = self.live_webview_count().max(1) as u64;
         let mut tabs = Vec::new();
         for b in browsers {
             for t in &mut b.tabs {
@@ -793,11 +805,13 @@ mod tests {
             selection_text: None,
             image_url: None,
             is_editable: true,
+            spell_word: Some("bonjouur".into()),
         };
         assert!(m.handle_event(&mut b, &st, (id, ev), 1, true));
         assert!(matches!(
             &m.pending_effects[0],
-            TabSideEffect::ContextMenu { x, y, link_url: Some(l), is_editable: true, .. } if *x == 10.0 && *y == 20.0 && l == "https://l.com"
+            TabSideEffect::ContextMenu { x, y, link_url: Some(l), is_editable: true, spell_word: Some(word), .. }
+                if *x == 10.0 && *y == 20.0 && l == "https://l.com" && word == "bonjouur"
         ));
         m.pending_effects.clear();
         let url = b.tab(id).unwrap().url.clone();

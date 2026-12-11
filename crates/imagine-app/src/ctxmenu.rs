@@ -173,14 +173,20 @@ pub fn page_menu(b: &BrowserState) -> Vec<ContextMenuItem> {
 }
 
 /// Menu d'une page web (clic droit dans la WebView).
+#[derive(Default)]
+pub struct WebMenuTarget<'a> {
+    pub link_url: Option<&'a str>,
+    pub selection: Option<&'a str>,
+    pub image_url: Option<&'a str>,
+    pub editable: bool,
+    pub spelling: Option<&'a [String]>,
+}
+
 pub fn web_menu(
     b: &BrowserState,
     bookmarked: bool,
     active_tab_has_video: bool,
-    link_url: Option<&str>,
-    selection: Option<&str>,
-    image_url: Option<&str>,
-    editable: bool,
+    target: WebMenuTarget<'_>,
 ) -> Vec<ContextMenuItem> {
     let mut v: Vec<ContextMenuItem> = Vec::new();
     let push_group = |v: &mut Vec<ContextMenuItem>, group: Vec<ContextMenuItem>| {
@@ -190,7 +196,14 @@ pub fn web_menu(
             v.extend(group);
         }
     };
-    if let Some(l) = link_url.filter(|l| !l.is_empty()) {
+    if let Some(words) = target.spelling.filter(|_| target.editable) {
+        if words.is_empty() {
+            v.push(disabled_if(item("Aucune suggestion d'orthographe", None, UiAction::NoOp), true));
+        } else {
+            v.extend(words.iter().map(|word| item(word, None, UiAction::ReplaceMisspelledWord(word.clone()))));
+        }
+    }
+    if let Some(l) = target.link_url.filter(|l| !l.is_empty()) {
         push_group(
             &mut v,
             vec![
@@ -200,7 +213,7 @@ pub fn web_menu(
             ],
         );
     }
-    if let Some(s) = selection.filter(|s| !s.trim().is_empty()) {
+    if let Some(s) = target.selection.filter(|s| !s.trim().is_empty()) {
         push_group(
             &mut v,
             vec![
@@ -209,7 +222,7 @@ pub fn web_menu(
             ],
         );
     }
-    if let Some(i) = image_url.filter(|i| !i.is_empty()) {
+    if let Some(i) = target.image_url.filter(|i| !i.is_empty()) {
         push_group(
             &mut v,
             vec![
@@ -218,7 +231,7 @@ pub fn web_menu(
             ],
         );
     }
-    if editable {
+    if target.editable {
         push_group(&mut v, vec![item("Coller", Some(key("V")), UiAction::PasteIntoPage)]);
     }
     let tab = b.active_tab_meta();
@@ -309,7 +322,10 @@ mod tests {
         let mut b = BrowserState::new_with_defaults(0);
         b.open_url_in_new_tab("https://a.com/p", 1);
         let long = "un très long texte sélectionné qui dépasse largement";
-        let m = web_menu(&b, true, false, Some("https://l.com"), Some(long), Some("https://i.com/x.png"), true);
+        let m = web_menu(&b, true, false, WebMenuTarget {
+            link_url: Some("https://l.com"), selection: Some(long), image_url: Some("https://i.com/x.png"),
+            editable: true, spelling: None,
+        });
         let acts = actions(&m);
         assert!(acts.contains(&UiAction::OpenUrlInNewTab("https://l.com".into())));
         assert!(acts.contains(&UiAction::OpenUrlInNewWindow("https://l.com".into())));
@@ -322,7 +338,7 @@ mod tests {
         let g = m.iter().find(|i| matches!(i.action, UiAction::SearchGoogleInNewTab(_))).unwrap();
         assert!(g.label.starts_with("Rechercher « ") && g.label.chars().count() <= 52);
         // Les outils restent accessibles sans lien ni sélection.
-        let m = web_menu(&b, false, false, None, None, None, false);
+        let m = web_menu(&b, false, false, WebMenuTarget::default());
         assert!(!actions(&m).contains(&UiAction::PasteIntoPage));
         assert!(!actions(&m).iter().any(|a| matches!(a, UiAction::OpenUrlInNewWindow(_))));
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
@@ -334,6 +350,26 @@ mod tests {
     }
 
     #[test]
+    fn web_menu_starts_with_spelling_suggestions() {
+        let browser = BrowserState::new_with_defaults(0);
+        let words = ["bonjour".to_owned(), "bonsoir".to_owned()];
+        let menu = web_menu(&browser, false, false, WebMenuTarget {
+            editable: true, spelling: Some(&words), ..Default::default()
+        });
+        assert_eq!(menu[0].action, UiAction::ReplaceMisspelledWord("bonjour".into()));
+        assert_eq!(menu[1].action, UiAction::ReplaceMisspelledWord("bonsoir".into()));
+        assert!(!menu[0].disabled && !menu[0].separator_before && !menu[1].separator_before);
+        assert_eq!(menu[2].action, UiAction::PasteIntoPage);
+        assert!(menu[2].separator_before);
+
+        let menu = web_menu(&browser, false, false, WebMenuTarget {
+            editable: true, spelling: Some(&[]), ..Default::default()
+        });
+        assert_eq!(menu[0].label, "Aucune suggestion d'orthographe");
+        assert!(menu[0].disabled && menu[1].separator_before);
+    }
+
+    #[test]
     fn pip_items_follow_video_audio_and_pip_state() {
         let mut b = BrowserState::new_with_defaults(0);
         let native = b.active_tab.unwrap();
@@ -342,7 +378,7 @@ mod tests {
         let empty = HashSet::new();
         let tab_label = |b: &BrowserState, id, video: &HashSet<TabId>| tab_menu(b, id, &[], video).into_iter()
             .find(|it| it.action == UiAction::ToggleTabPip(id)).map(|it| it.label);
-        let web_label = |b: &BrowserState, video| web_menu(b, false, video, None, None, None, false).into_iter()
+        let web_label = |b: &BrowserState, video| web_menu(b, false, video, WebMenuTarget::default()).into_iter()
             .find(|it| it.action == UiAction::TogglePip).map(|it| it.label);
 
         assert_eq!(tab_label(&b, native, &video), None);

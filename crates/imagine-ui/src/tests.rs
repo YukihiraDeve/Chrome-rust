@@ -66,6 +66,28 @@ fn center(r: &imagine_engine::Rect) -> (f32, f32) {
     (r.x + r.width / 2.0, r.y + r.height / 2.0)
 }
 
+#[test]
+fn native_tab_icons_are_mascots_in_both_layouts() {
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+        let mut b = browser(layout);
+        let web = b.open_url_in_new_tab("https://example.org", 1);
+        let settings = b.open_url_in_new_tab(InternalPage::Settings.url(), 2);
+        let ui = UiState::default();
+        let f = build_frame(&test_input(&b, &ui));
+        for (id, tab) in &f.tab_rects {
+            let mascot = f.main_list.images.iter().any(|image| {
+                image.id == ImageId::Mascot && image.w == 16.0 && image.h == 16.0
+                    && contains(tab, image.x + 8.0, image.y + 8.0)
+                    && image.y + 8.0 == tab.y + tab.height / 2.0
+            });
+            assert_eq!(mascot, *id != web, "{layout:?}, {id:?}");
+        }
+        assert_eq!(f.tab_rects.len(), 3);
+        assert!(f.tab_rects.iter().any(|(id, _)| *id == settings));
+        assert!(f.main_list.texts.iter().all(|text| text.text != "Im"));
+    }
+}
+
 fn find(f: &FrameOutput, a: &UiAction) -> imagine_engine::Rect {
     f.hit_boxes.iter().rev().find(|h| &h.action == a).unwrap_or_else(|| panic!("hitbox {a:?} absente")).rect
 }
@@ -73,6 +95,7 @@ fn find(f: &FrameOutput, a: &UiAction) -> imagine_engine::Rect {
 fn sugg(p: &str, c: &str) -> Suggestion {
     Suggestion {
         kind: SuggestionKind::Autocomplete,
+        recent_search: false,
         primary: p.into(),
         secondary: Some("google.com".into()),
         target_url: format!("https://x/{p}"),
@@ -645,6 +668,30 @@ fn omnibox_geometry_matches_spec() {
 }
 
 #[test]
+fn omnibox_draws_recent_searches_and_scrolls_to_all_results() {
+    let b = browser(LayoutMode::Horizontal);
+    let mut ui = UiState::default();
+    ui.open_omnibox("");
+    ui.omnibox_suggestions = (0..8).map(|i| sugg(&format!("résultat {i}"), "texte")).collect();
+    ui.omnibox_suggestions[0] = Suggestion {
+        kind: SuggestionKind::History,
+        recent_search: true,
+        secondary: Some("Recherche récente".into()),
+        ..sugg("météo paris", "météo paris")
+    };
+    let f = build_frame(&test_input(&b, &ui));
+    let texts = &f.overlay_list.as_ref().unwrap().texts;
+    assert!(texts.iter().any(|text| text.text == "↺"));
+    assert!(texts.iter().any(|text| text.text == "Recherche récente"));
+
+    ui.omnibox_select_prev();
+    assert_eq!(ui.omnibox_selected, 7);
+    let f = build_frame(&test_input(&b, &ui));
+    let last = f.overlay_hit_boxes.iter().find(|hit| hit.action == UiAction::SelectSuggestion(7)).unwrap();
+    assert_eq!(f.hit_test_overlay(last.rect.x + 1.0, last.rect.y + 1.0), Some(UiAction::SelectSuggestion(7)));
+}
+
+#[test]
 fn omnibox_utf8_editing() {
     let mut ui = UiState::default();
     ui.open_omnibox("été");
@@ -806,7 +853,9 @@ fn settings_sections_expose_their_controls() {
             assert!(f.main_list.texts.iter().any(|t| t.text == b.settings.language));
         }
         if settings_section == SettingsSection::About {
-            assert!(f.main_list.texts.iter().any(|t| t.text == "Im" && t.x > nav_border));
+            assert!(f.main_list.images.iter().any(|image| {
+                image.id == ImageId::Mascot && image.w == 48.0 && image.h == 48.0 && image.x > nav_border
+            }));
         }
         if settings_section == SettingsSection::Appearance {
             let pal = ThemePalette::for_theme(ResolvedTheme::Light);
@@ -1029,6 +1078,35 @@ fn inline_overlay_goes_to_overlay_layer() {
     // Un clic dans le panneau hors d'une ligne ne fait rien (NoOp).
     let panel = f.hit_boxes.iter().rev().find(|h| h.action == UiAction::NoOp).unwrap().rect;
     assert_eq!(f.hit_test_main(panel.x + 4.0, panel.y + 4.0), Some(UiAction::NoOp));
+}
+
+#[test]
+fn help_menu_about_icon_is_drawn_inline_and_in_its_own_surface() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active("https://example.org", 1);
+    let ui = UiState {
+        menu_open: true,
+        active_submenu: Some(MainSubmenu::Help),
+        ..UiState::default()
+    };
+    let action = UiAction::OpenSettingsSection(SettingsSection::About);
+    for inline_overlay in [true, false] {
+        let f = build_frame(&RenderInput { inline_overlay, ..test_input(&b, &ui) });
+        let (row, images, x, y) = if inline_overlay {
+            assert!(f.overlay_list.is_none());
+            (find(&f, &action), &f.main_list.overlay_images, 0.0, 0.0)
+        } else {
+            let rect = f.overlay_rect.unwrap();
+            let list = f.overlay_list.as_ref().unwrap();
+            assert!(list.overlay_images.is_empty());
+            (assert_overlay_click(&f, &action), &list.images, rect.x, rect.y)
+        };
+        assert!(f.main_list.images.is_empty());
+        assert!(images.iter().any(|image| {
+            image.id == ImageId::Mascot && image.w == 16.0 && image.h == 16.0
+                && contains(&row, x + image.x + 8.0, y + image.y + 8.0)
+        }));
+    }
 }
 
 #[test]
@@ -1260,6 +1338,29 @@ fn internal_page_navigation_adapts_at_the_620_pixel_breakpoint() {
     let other = UiAction::SelectBookmarkFolder(OTHER_BOOKMARKS_FOLDER_ID);
     assert!(find(&frame_at(&b, 619.0), &other).x > 230.0);
     assert!(find(&frame_at(&b, 620.0), &other).x < 230.0);
+}
+
+#[test]
+fn bookmarks_manager_draws_only_visible_rows_without_shortening_the_scroll() {
+    let mut b = browser(LayoutMode::Horizontal);
+    b.navigate_active(InternalPage::Bookmarks.url(), 1);
+    let bookmarks: Vec<_> = (1..=200).map(|id| {
+        bookmark(id, &format!("Site {id}"), BOOKMARKS_BAR_FOLDER_ID)
+    }).collect();
+    let data = PageData { bookmarks: &bookmarks, ..PageData::default() };
+    let mut ui = UiState::default();
+    let top = frame_data(&b, &ui, true, data);
+    assert!(has(&top, &UiAction::ToggleSelectBookmark(1)));
+    assert!(!has(&top, &UiAction::ToggleSelectBookmark(200)));
+    assert!(!top.main_list.texts.iter().any(|text| text.text == "Site 200"));
+
+    ui.page_scroll_y = f32::MAX;
+    let bottom = frame_data(&b, &ui, true, data);
+    assert!(has(&bottom, &UiAction::ToggleSelectBookmark(200)));
+    assert!(!has(&bottom, &UiAction::ToggleSelectBookmark(1)));
+    assert!(!bottom.main_list.texts.iter().any(|text| text.text == "Site 1"));
+    assert_eq!(top.manager_bookmark_rects.len(), bookmarks.len());
+    assert_eq!(bottom.manager_bookmark_rects.len(), bookmarks.len());
 }
 
 #[test]
@@ -1896,13 +1997,14 @@ fn new_tab_centers_the_mascot_above_search() {
                     let bar = find(&f, &UiAction::OpenOmnibox);
                     assert!(bar.y >= content.y && bar.y + bar.height <= content.y + content.height);
                     assert!(!f.main_list.texts.iter().any(|t| t.text == "Im" && t.y >= content.y && t.x >= content.x));
+                    let mut page_images = f.main_list.images.iter()
+                        .filter(|image| contains(&content, image.x, image.y));
                     if height == 180.0 {
-                        assert!(f.main_list.images.is_empty());
+                        assert!(page_images.next().is_none());
                         continue;
                     }
-                    let [mascot] = f.main_list.images.as_slice() else {
-                        panic!("Une mascotte doit être dessinée dans le Nouvel onglet");
-                    };
+                    let mascot = page_images.next().expect("Une mascotte doit être dessinée dans le Nouvel onglet");
+                    assert!(page_images.next().is_none());
                     assert_eq!((mascot.id, mascot.opacity), (ImageId::Mascot, 1.0));
                     assert_eq!(mascot.w, mascot.h);
                     if height == 800.0 {

@@ -183,6 +183,7 @@ pub enum UiAction {
     PasteIntoOmnibox,
     PasteAndGo,
     PasteIntoPage,
+    ReplaceMisspelledWord(String),
     CloseContextMenu,
     /// Importe le profil du navigateur détecté à l'index donné.
     ImportBrowserProfile(usize),

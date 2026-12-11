@@ -1027,16 +1027,34 @@ fn draw_table(
     let top = top + model.folders.len() as f32 * ROW_H;
     let clip = page_intersection(clip, r(rc.x, top, rc.width, clip.y + clip.height - top));
     out.manager_bookmark_drop_rect = clip;
+    // Les positions au repos servent au calcul de l'index de dépôt, y compris hors écran.
+    let positions = &mut out.manager_bookmark_rects;
+    positions.extend(model.bookmarks.iter().enumerate().map(|(i, bookmark)| {
+        (bookmark.id, r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0))
+    }));
+    if clip.width == 0.0 || clip.height == 0.0 {
+        return;
+    }
+    let bottom = clip.y + clip.height;
+    let visible = if input.ui.bookmark_anim_surface == Some(BookmarkDragSurface::Manager)
+        && !input.ui.bookmark_anim_offsets.is_empty()
+    {
+        // Une ligne animée peut entrer dans le viewport depuis une position hors écran.
+        0..positions.len()
+    } else {
+        positions.partition_point(|(_, row)| row.y + row.height <= clip.y)
+            ..positions.partition_point(|(_, row)| row.y < bottom)
+    };
     let drag = input.ui.bookmark_drag.as_ref().filter(|drag| drag.surface == BookmarkDragSurface::Manager);
     let mut rows = page_painter(p, input);
-    for (i, bookmark) in model.bookmarks.iter().enumerate() {
-        let rest = r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0);
-        out.manager_bookmark_rects.push((bookmark.id, rest));
+    for (bookmark, &(_, rest)) in model.bookmarks[visible.clone()].iter().zip(&positions[visible]) {
         if drag.is_some_and(|drag| drag.bookmark_id == bookmark.id) {
             continue;
         }
         let row = animated_bookmark_rect(input.ui, BookmarkDragSurface::Manager, bookmark.id, rest);
-        if page_intersection(row, clip).height == 0.0 {
+        if row.y + row.height <= clip.y || row.y >= bottom
+            || row.x + row.width <= clip.x || row.x >= clip.x + clip.width
+        {
             continue;
         }
         let selected = model.selected.contains(&bookmark.id);

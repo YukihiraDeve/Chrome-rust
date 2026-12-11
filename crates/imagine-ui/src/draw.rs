@@ -1,7 +1,7 @@
 //! Primitives de dessin partagées : `Painter` accumule quads, textes et zones de clic.
 
 use imagine_engine::Rect;
-use imagine_gpu::{Color, DrawList, FontWeight, Quad, TextAlign, TextSpan};
+use imagine_gpu::{Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
 
 use crate::state::{HitBox, UiAction};
 use crate::theme::ThemePalette;
@@ -104,11 +104,16 @@ impl Painter {
         self.quad(r(x, y, w, 1.0), c, 0.0);
     }
 
-    /// Carré orange `Im`.
-    pub fn logo(&mut self, rc: Rect, radius: f32, text_size: f32) {
-        let (a, on) = (self.pal.accent, self.pal.on_accent);
-        self.quad(rc, a, radius);
-        self.centered(rc, "Im", text_size, on, FontWeight::Bold);
+    /// Dessine une image dans un slot, avec des coordonnées logiques.
+    pub fn image(&mut self, rc: Rect, id: ImageId) {
+        self.list.images.push(ImageQuad {
+            id,
+            x: rc.x,
+            y: rc.y,
+            w: rc.width,
+            h: rc.height,
+            opacity: 1.0,
+        });
     }
 
     /// Monogramme dans un cercle.
@@ -148,11 +153,12 @@ impl Painter {
     /// Ajoute `other` dans la couche overlay (dessinée au-dessus de tous les textes).
     pub fn append_as_overlay(&mut self, other: Painter) {
         self.list.overlay_quads.extend(other.list.quads);
+        self.list.overlay_images.extend(other.list.images);
         self.list.overlay_texts.extend(other.list.texts);
         self.hits.extend(other.hits);
     }
 
-    /// Décale quads, textes et zones de clic.
+    /// Décale quads, images, textes et zones de clic.
     pub fn translate(&mut self, dx: f32, dy: f32) {
         for q in &mut self.list.quads {
             q.x += dx;
@@ -162,7 +168,7 @@ impl Painter {
             t.x += dx;
             t.y += dy;
         }
-        for image in &mut self.list.images {
+        for image in self.list.images.iter_mut().chain(&mut self.list.overlay_images) {
             image.x += dx;
             image.y += dy;
         }

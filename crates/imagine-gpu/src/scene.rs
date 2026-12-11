@@ -258,7 +258,9 @@ pub struct DrawList {
     pub texts: Vec<TextSpan>,
     /// Couche 1 : quads dessinés par-dessus tout le contenu de la couche 0.
     pub overlay_quads: Vec<Quad>,
-    /// Couche 1 : textes dessinés par-dessus `overlay_quads`.
+    /// Couche 1 : images dessinées entre les quads et les textes.
+    pub overlay_images: Vec<ImageQuad>,
+    /// Couche 1 : textes dessinés par-dessus les quads et les images.
     pub overlay_texts: Vec<TextSpan>,
 }
 
@@ -287,7 +289,7 @@ impl DrawList {
     }
 
     pub fn has_overlay(&self) -> bool {
-        !self.overlay_quads.is_empty() || !self.overlay_texts.is_empty()
+        !self.overlay_quads.is_empty() || !self.overlay_images.is_empty() || !self.overlay_texts.is_empty()
     }
 
     /// Vide la liste en conservant les capacités allouées.
@@ -297,12 +299,13 @@ impl DrawList {
         self.images.clear();
         self.texts.clear();
         self.overlay_quads.clear();
+        self.overlay_images.clear();
         self.overlay_texts.clear();
     }
 
     pub fn estimated_bytes(&self) -> usize {
         self.quads.capacity() * std::mem::size_of::<Quad>()
-            + self.images.capacity() * std::mem::size_of::<ImageQuad>()
+            + (self.images.capacity() + self.overlay_images.capacity()) * std::mem::size_of::<ImageQuad>()
             + self.texts.capacity() * std::mem::size_of::<TextSpan>()
             + self.overlay_quads.capacity() * std::mem::size_of::<Quad>()
             + self.overlay_texts.capacity() * std::mem::size_of::<TextSpan>()
@@ -412,6 +415,28 @@ mod tests {
         assert!(bytes >= std::mem::size_of::<ImageQuad>());
         list.clear(Color::TRANSPARENT);
         assert!(list.images.is_empty());
+        assert_eq!(list.estimated_bytes(), bytes);
+    }
+
+    #[test]
+    fn draw_list_overlay_images_use_the_overlay_layer_and_are_cleared() {
+        let mut list = DrawList::new(Color::TRANSPARENT);
+        assert!(list.overlay_images.is_empty());
+        list.overlay_images.push(ImageQuad {
+            id: ImageId::Mascot,
+            x: 2.0,
+            y: 3.0,
+            w: 16.0,
+            h: 16.0,
+            opacity: 1.0,
+        });
+        assert!(list.has_overlay());
+        assert!(list.images.is_empty());
+        let bytes = list.estimated_bytes();
+        assert!(bytes >= std::mem::size_of::<ImageQuad>());
+        list.clear(Color::TRANSPARENT);
+        assert!(!list.has_overlay());
+        assert!(list.overlay_images.is_empty());
         assert_eq!(list.estimated_bytes(), bytes);
     }
 

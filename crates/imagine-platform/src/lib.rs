@@ -6,6 +6,7 @@ use imagine_core::ResolvedTheme;
 mod drag;
 mod memory;
 mod os_vault;
+mod spellcheck;
 mod window;
 
 #[cfg(target_os = "macos")]
@@ -15,6 +16,7 @@ mod windows;
 
 pub use drag::{poll_url_drag_result, start_url_drag, UrlDragOutcome};
 pub use memory::{detect_memory_pressure, sample_memory, MemorySnapshot};
+pub use spellcheck::spellcheck_word;
 pub use os_vault::{
     extract_host, os_vault_list_all, os_vault_lookup, os_vault_name, os_vault_save,
     parse_security_output, pick_file_dialog,

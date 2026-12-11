@@ -1,100 +1,155 @@
 # Imagine
 
-Navigateur web desktop écrit en Rust pour **macOS ARM64 (Apple Silicon)** et **Windows**, conçu autour d'un objectif prioritaire : **consommer le moins de RAM possible** tout en conservant le confort d'un navigateur quotidien (Google par défaut, YouTube, X/Twitter, Three.js / WebGL, onglets horizontaux et verticaux, thèmes clair et sombre).
+Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
+
+Version du workspace et des paquets documentés **0.1.6**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
-Téléchargez l’artefact correspondant à votre système. Les fichiers `.sha256` et `SHA256SUMS.txt` permettent de vérifier les téléchargements. [Release v0.1.5](https://github.com/YukihiraDeve/Chrome-rust/releases/tag/v0.1.5)
+Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur (Apple Silicon)**. Ouvrez `Imagine-0.1.5-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez Imagine depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture et que vous avez vérifié l’empreinte du téléchargement, exécutez `xattr -cr /Applications/Imagine.app`, puis relancez Imagine.
-- **Windows x64**. Lancez directement `Imagine-0.1.5-windows-x64.exe`, ou extrayez `Imagine-0.1.5-windows-x64.zip` et lancez `Imagine.exe` depuis le dossier extrait.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.1.6-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.1.6-windows-x64.exe` directement ou extrayez `Imagine-0.1.6-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
-L’icône officielle s’affiche dans le Finder grâce à `assets/Imagine.icns` et dans l’Explorateur Windows grâce à `assets/imagine.ico`, intégrée à l’exécutable avec ses métadonnées de version.
+## Fonctionnalités
 
-## Première utilisation
+- **Premier lancement local.** L’assistant guide l’import, le choix du thème et du moteur de recherche, puis propose d’ouvrir les réglages du navigateur par défaut. Il reste accessible via `imagine://welcome` ou l’option `--onboarding`.
+- **Fenêtres et onglets.** Dispositions horizontale et verticale, glisser-déposer entre fenêtres, onglets épinglés, fenêtres privées, réouverture des onglets fermés et restauration de session. Le thème suit le système ou se règle manuellement. L’accent et la barre d’outils sont personnalisables.
+- **Omnibox.** La barre d’adresse combine les URL, l’historique, les recherches récentes locales et les suggestions Google lorsqu’elles sont activées. Google est le moteur par défaut. Bing, DuckDuckGo, Qwant et Ecosia sont aussi disponibles. Les recherches récentes et les suggestions réseau sont désactivées en fenêtre privée.
+- **Navigation et vidéo.** WebView système pour les sites et les applications Web, recherche dans la page, zoom, impression, outils de développement et mode Lecture pour les articles. L’incrustation vidéo PiP reste visible en changeant d’onglet. Elle se déplace en glissant la vidéo et se redimensionne par les bords ou les coins.
+- **Orthographe.** Le clic droit sur un mot mal orthographié dans un champ Web affiche les suggestions du correcteur du système quand la langue est disponible. Un clic sur une suggestion remplace le mot dans le champ.
+- **Vie privée.** Le bloqueur léger de traceurs et de publicités est activé par défaut. Les paramètres proposent aussi HTTPS, Do Not Track, le blocage des cookies tiers et l’effacement des données de navigation. Les fenêtres privées utilisent le mode privé de la WebView et leurs visites sont exclues de l’historique et de la sauvegarde de session.
+- **Gestionnaires intégrés.** Favoris avec dossiers, recherche et réorganisation, historique SQLite avec recherche plein texte, téléchargements et coffre local chiffré avec ChaCha20-Poly1305. L’import accepte des profils détectés, des favoris HTML, des mots de passe CSV et des fichiers de cookies. Les types de données importables varient selon la source.
+- **Mises à jour.** Imagine vérifie les versions au démarrage et depuis **Aide → À propos d’Imagine**. À la demande de l’utilisateur, il récupère le paquet adapté sur les hôtes GitHub autorisés via HTTPS, vérifie son SHA-256 avant la préparation de l’installation et relance l’application après remplacement. Le bundle macOS ou le dossier de l’exécutable Windows doit être accessible en écriture.
 
-L’assistant 100 % local s’ouvre au premier lancement. Il permet de choisir ses préférences, d’importer des données et d’accéder aux réglages du navigateur par défaut. Pour le rouvrir, saisissez `imagine://welcome` dans la barre d’adresse ou lancez Imagine avec `--onboarding`.
+## Pages internes
 
-## Architecture hybride (« Mix B + C »)
+| Adresse | Utilisation |
+| --- | --- |
+| `imagine://newtab` | Rechercher, saisir une URL et gérer les raccourcis de la page d’accueil |
+| `imagine://settings` | Régler l’apparence, la recherche, la confidentialité et la mémoire, ou consulter **À propos d’Imagine** |
+| `imagine://bookmarks` | Rechercher, organiser et déplacer les favoris et leurs dossiers |
+| `imagine://history` | Consulter et rechercher les visites, supprimer des entrées |
+| `imagine://passwords` | Gérer le coffre local et importer des mots de passe |
+| `imagine://downloads` | Suivre les téléchargements et ouvrir les fichiers ou leurs dossiers |
+| `imagine://import` | Transférer les données depuis un navigateur détecté ou un fichier |
+| `imagine://memory` | Inspecter la mémoire et le cycle de vie des onglets, les protéger ou les hiberner |
+| `imagine://welcome` | Rouvrir l’assistant de bienvenue |
 
-| Couche | Implémentation | Empreinte |
-|---|---|---|
-| **Coque UI & pages internes** (`imagine://newtab`, `imagine://history`, `imagine://bookmarks`, `imagine://passwords`, `imagine://downloads`, `imagine://import`, `imagine://memory`, `imagine://settings`) | Rendu GPU natif : `winit 0.30` + `wgpu 30` (Metal / DX12, `PowerPreference::LowPower`) + shaders WGSL SDF (2 passes anti-superposition) + `glyphon 0.12` (HiDPI) + menu clic droit natif/web | **0 WebView** (~16 Mo total au démarrage) |
-| **Web complet (Option C)** | `wry 0.58` (`WKWebView` macOS / `WebView2` Windows) derrière `imagine-engine::TabRenderer`, environnement partagé unique, IPC audio/formulaires/scroll, bloqueur de traqueurs léger | Piloté par le gouverneur RAM |
-| **Mode Lecture (Option B)** | Moteur Rust pur (`html5ever` + extraction d'article + rendu GPU natif) | 0 WebView, 0 JS (< 1 Mo par onglet) |
-| **Recherche & stockage** | Suggestions Google en temps réel (`ureq`, thread worker debouncé) + historique SQLite FTS5 (`rusqlite` bundled, cache borné à 2 Mo) | Minimal |
+`imagine://parametres` et `imagine://favoris` sont aussi reconnus.
 
-## Optimisation RAM
+## Architecture du workspace
 
-- **Zéro allocation inutile** : page Nouvel onglet 100 % native GPU, restauration de session paresseuse (`Lifecycle::Lazy` pour tous les onglets inactifs au démarrage).
-- **Cycle de vie strict** (`imagine-core::evaluate_memory_policy`) :
-  - `Lazy` → `Live` → `Throttled` (30 s d'inactivité) → `Hibernated` (**destruction réelle de la WebView**, libération de la RAM, conservation de l'URL, du titre et de la position de scroll).
-  - Plafond par défaut de **4 WebViews vivantes** (LRU, configurable dans `imagine://settings`).
-  - Réaction automatique à la **pression mémoire OS** (`kern.memorystatus_vm_pressure_level` sur macOS, `GlobalMemoryStatusEx` sur Windows) + `gpu.trim_memory()`.
-- **Protections de confort** : un onglet avec audio/vidéo en cours (YouTube…), capture média, téléchargement, formulaire en cours de saisie ou épinglé n'est jamais hiberné intempestivement.
-- **Moniteur intégré** : tapez `imagine://memory` (ou `Cmd/Ctrl + Shift + M`) pour inspecter la RAM en direct (`phys_footprint` sur macOS, `PrivateUsage` sur Windows) et épingler ou hiberner un onglet en un clic.
+La fenêtre et la boucle d’événements reposent sur winit. La coque et les pages internes utilisent wgpu avec Metal ou DirectX 12, des quads WGSL et le moteur de texte glyphon. Le rendu peut composer un menu dans une seconde passe GPU ou l’afficher dans une fenêtre au-dessus de la WebView. Le même logo étoile sert aux onglets internes, aux réglages et à **À propos d’Imagine**.
+
+| Crate | Responsabilité |
+| --- | --- |
+| `imagine-app` | Exécutable, coordination des fenêtres et des onglets, routage des événements, raccourcis et mises à jour |
+| `imagine-core` | État du navigateur, paramètres, types partagés, classification des URL et politique mémoire |
+| `imagine-engine` | Interface `TabRenderer`, navigation, événements, géométrie et modèle de document Lecture |
+| `imagine-engine-webview` | Intégration de wry, WKWebView sur macOS et WebView2 sur Windows, avec IPC et filtrage |
+| `imagine-engine-reader` | Chargement et extraction d’articles en Rust avec html5ever pour le mode Lecture |
+| `imagine-gpu` | Surfaces wgpu, pipelines de quads, textures et texte, gestion des caches de rendu |
+| `imagine-platform` | Fenêtrage et services du système, mesure mémoire, presse-papiers, coffre OS et orthographe |
+| `imagine-search` | Suggestions et classement de l’Omnibox dans un worker avec temporisation |
+| `imagine-storage` | SQLite et FTS5, recherches récentes, favoris, coffre, paramètres, session et imports |
+| `imagine-ui` | Mise en page, menus, pages internes, listes de dessin et zones interactives testables sans fenêtre |
+| `xtask` | Mesure de la RAM, bundle macOS et empaquetage des distributions |
+
+Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS et `%LOCALAPPDATA%\Imagine` sur Windows. Il contient notamment `history.sqlite3`, les réglages, la session et la clé locale du coffre.
+
+## Stratégie mémoire
+
+- Les pages internes et le mode Lecture fonctionnent sans WebView. La restauration de session crée les vues Web à la demande lorsque les onglets deviennent actifs.
+- Le gouverneur maintient un budget global réglable de **deux WebViews vivantes par défaut**. Il réévalue le budget dès qu’une création le dépasse et choisit en priorité les onglets éligibles les moins récemment actifs. Cette passe respecte la grâce de **10 secondes**, les onglets actifs de chaque fenêtre, le PiP, l’audio, la capture et les téléchargements. Un formulaire modifié ou un onglet épinglé est aussi protégé en pression normale.
+- Un onglet inactif peut être bridé au prochain passage du gouverneur. Il devient éligible à l’hibernation temporelle après **120 secondes** par défaut. L’hibernation détruit la WebView et conserve les informations nécessaires pour rouvrir l’onglet, dont l’URL, le titre et le défilement. La passe périodique vérifie aussi la pression mémoire du système toutes les cinq secondes.
+- Le moniteur intégré affiche la mémoire de l’application et de ses sous-processus Web. Il utilise `phys_footprint` sur macOS et `PrivateUsage` sur Windows. La mémoire affichée par onglet est une estimation à partir de la mémoire Web totale.
+- SQLite utilise un cache d’environ 2 Mio. La purge de l’historique au démarrage parcourt les lignes par lots de 1 000, en gardant seulement les identifiants à supprimer du lot. Un checkpoint passif consolide le journal WAL après les imports et à la fermeture.
+- Le rendu crée les éléments graphiques et interactifs des lignes de favoris visibles, tout en conservant la hauteur du défilement et l’ordre de dépôt. La fenêtre choisit le mode d’overlay avant la construction normale de la scène, libère les listes de dessin après soumission et redimensionne les surfaces quand leur taille physique change. Le retrait de la texture étoile se fait indépendamment des caches de texte et du pipeline GPU.
 
 ## Raccourcis clavier
 
-| Raccourci | Action |
-|---|---|
-| `Cmd/Ctrl + L`, `Cmd/Ctrl + K` ou `F6` | Ouvrir l'Omnibox (URL pré-sélectionnée) |
-| `Cmd/Ctrl + T` / `Cmd/Ctrl + Shift + T` | Nouvel onglet / Rouvrir le dernier onglet fermé |
-| `Cmd/Ctrl + W` | Fermer l'onglet actif |
-| `Ctrl + Tab` / `Ctrl + Shift + Tab` (ou `Cmd + ⌥ + →` / `←`) | Onglet suivant / précédent |
-| `Cmd/Ctrl + 1..8` / `Cmd/Ctrl + 9` | Onglet 1..8 / Dernier onglet |
-| `Cmd/Ctrl + R` ou `F5` | Recharger |
-| `Cmd + ←` / `→`, `Cmd/Ctrl + [` / `]` ou `Alt + ←` / `→` | Précédent / Suivant |
-| `Cmd/Ctrl + F` (ou `Ctrl + F` sur macOS) | Rechercher dans la page |
-| `Cmd/Ctrl + G` / `Cmd/Ctrl + Shift + G` (ou `↵` / `Shift+↵`) | Résultat suivant / précédent |
-| `Cmd/Ctrl + D` | Ajouter / retirer des favoris (`☆` / `★`) |
-| `Cmd + Y` (macOS) / `Ctrl + H` ou `Ctrl + Y` (Windows) | Ouvrir l'historique (`imagine://history`) |
-| `Cmd/Ctrl + Shift + B` | Ouvrir les favoris (`imagine://bookmarks`) |
-| `Cmd/Ctrl + Shift + P` | Ouvrir les mots de passe (`imagine://passwords`) |
-| `Cmd/Ctrl + Shift + J` | Ouvrir les téléchargements (`imagine://downloads`) |
-| `Cmd/Ctrl + ,` | Ouvrir les réglages (`imagine://settings`) |
-| `Cmd/Ctrl + +` / `-` / `0` | Zoomer / dézoomer / réinitialiser à 100 % |
-| `Cmd/Ctrl + B` ou `Cmd/Ctrl + Shift + S` | Basculer onglets horizontaux ↔ verticaux |
-| `Cmd/Ctrl + Shift + R` | Basculer WebView ↔ Mode Lecture (Rust pur) |
-| `Alt + P` | Activer / fermer l'incrustation vidéo (Picture-in-Picture) |
-| `Cmd/Ctrl + Shift + M` | Ouvrir `imagine://memory` |
-| `Cmd/Ctrl + A` / `C` / `X` / `V`, `⌥/Ctrl + ⌫` | Tout sélectionner, copier, couper, coller, effacer un mot |
-| `Cmd + Q` (macOS) | Quitter proprement (sauvegarde session) |
-| `↑` `↓` / `Tab` / `↵` / `Esc` | Naviguer, compléter, valider ou fermer |
+`Mod` désigne `Cmd` sur macOS et `Ctrl` sur Windows. `Maj` désigne la touche Shift.
 
-## Compilation & exécution
+| Raccourci | Action |
+| --- | --- |
+| `Mod+L`, `Mod+K` ou `F6` | Ouvrir l’Omnibox et sélectionner l’adresse |
+| `Mod+T` / `Mod+Maj+T` | Créer un onglet / rouvrir le dernier onglet fermé |
+| `Mod+N` / `Mod+Maj+N` | Ouvrir une fenêtre / une fenêtre privée |
+| `Mod+W` | Fermer l’onglet actif |
+| `Ctrl+Tab` / `Ctrl+Maj+Tab`, ou `Cmd+Option+→` / `←` sur macOS | Passer à l’onglet suivant / précédent |
+| `Mod+1` à `Mod+8`, `Mod+9` | Activer l’onglet numéroté / le dernier onglet |
+| `Mod+R` ou `F5` | Recharger la page |
+| `Mod+[` / `Mod+]`, `Alt+←` / `→`, ou `Cmd+←` / `→` sur macOS | Page précédente / suivante |
+| `Mod+F` ou `Ctrl+F` sur macOS | Rechercher dans la page |
+| `Mod+G` / `Mod+Maj+G`, ou `Entrée` / `Maj+Entrée` dans la recherche | Occurrence suivante / précédente |
+| `Mod++` ou `Mod+=`, `Mod+-`, `Mod+0` | Agrandir, réduire ou réinitialiser le zoom |
+| `Mod+B`, ou `Ctrl+Maj+S` sur Windows | Basculer entre onglets horizontaux et verticaux |
+| `Mod+Maj+R` | Basculer en mode Lecture ou revenir au Web |
+| `Alt+P` | Activer ou fermer l’incrustation vidéo |
+| `Mod+D` / `Mod+Maj+D` | Ajouter ou gérer le favori de la page / ajouter tous les onglets aux favoris |
+| `Mod+Maj+B` | Changer le mode d’affichage de la barre des favoris |
+| `Cmd+Option+B` sur macOS, `Ctrl+Maj+O` sur Windows | Ouvrir le gestionnaire de favoris |
+| `Mod+Y` ou `Ctrl+H` sur Windows | Ouvrir l’historique |
+| `Cmd+Maj+J` sur macOS, `Ctrl+J` sur Windows | Ouvrir les téléchargements |
+| `Mod+Maj+P` | Ouvrir le gestionnaire de mots de passe |
+| `Mod+,` | Ouvrir les paramètres |
+| `Mod+Maj+M` / `Mod+Maj+K` | Ouvrir le moniteur mémoire / hiberner les onglets d’arrière-plan éligibles |
+| `Mod+Maj+Retour arrière` ou `Mod+Maj+Suppr` | Ouvrir la commande d’effacement des données de navigation |
+| `Mod+P` / `Mod+S` | Imprimer / enregistrer la page |
+| `Cmd+Maj+S` sur macOS | Capturer la page |
+| `F12`, `Cmd+Option+I/J/C` sur macOS ou `Ctrl+Maj+I/J/C` sur Windows | Basculer les outils de développement |
+| `Cmd+Option+U` sur macOS, `Ctrl+U` sur Windows | Afficher le code source |
+| `Alt+Maj+I` | Signaler un problème |
+| `Cmd+Q` sur macOS | Quitter Imagine |
+| `↑` / `↓`, `Tab`, `Entrée`, `Échap` | Parcourir les suggestions, compléter, valider ou fermer selon le contexte |
+| `Mod+A` / `C` / `X` / `V` | Sélectionner tout, copier, couper ou coller dans les champs |
+| `←` / `→`, `Début` / `Fin`, `Retour arrière` / `Suppr` | Déplacer le curseur ou supprimer du texte dans les champs |
+| `Option+Retour arrière` sur macOS, `Ctrl+Retour arrière` sur Windows | Effacer le mot précédent |
+
+## Compiler et tester
+
+Installez Rust stable avec Cargo et Clippy. Sur macOS, installez les outils en ligne de commande de Xcode. Sur Windows x64, utilisez la chaîne MSVC avec les outils C++ et le SDK Windows.
 
 ```bash
-# Vérifier & tester tout le workspace
+cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-
-# Lancer Imagine en release (optimisé LTO + strip)
-cargo run --release -p imagine-app
-
-# Ouvrir directement une URL
-cargo run --release -p imagine-app -- --url https://www.google.com
-
-# Smoke-test GPU + mesure RAM au démarrage
+cargo build --release -p imagine-app
+cargo run --release -p imagine-app -- --url https://example.org
 cargo run --release -p imagine-app -- --smoke-test
+```
 
-# Benchmark RAM (comparatif Chrome si lancé)
+Le test de démarrage `--smoke-test` ouvre une fenêtre, initialise le rendu et affiche un relevé mémoire. Le profil de compilation release active la LTO fine et retire les symboles. Avec le sysroot, le compilateur C et le SDK MSVC configurés sur la machine hôte, le contrôle Windows x64 en compilation croisée s’exécute ainsi.
+
+```bash
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+```
+
+### Mesurer la mémoire
+
+```bash
 cargo run --release -p xtask -- bench-ram
+cargo run --release -p xtask -- bench-ram --csv ram.csv
+cargo run --release -p xtask -- bench-ram --launch-imagine --duration-secs 15 --csv demarrage.csv
+```
 
-# Créer et signer Imagine.app sur macOS
+Le mode comparatif affiche le relevé de `xtask` et agrège les processus Imagine et Chrome détectés par `ps`. Le lancement instrumenté requiert `ps` et un binaire `imagine-app` déjà compilé. Il rapporte le dernier échantillon et le pic RSS du processus principal. Pour la mémoire des sous-processus Web sur les deux plateformes, utilisez le moniteur intégré.
+
+### Empaqueter une version
+
+```bash
+# macOS ARM64
 cargo run --release -p xtask -- bundle-macos
-
-# Créer le DMG et son empreinte sur macOS ARM64
 cargo run --release -p xtask -- package-macos
 
-# Créer l’EXE, le ZIP et leurs empreintes sous Windows x64
+# Windows x64
 cargo run --release -p xtask -- package-windows
 ```
 
-Les commandes d’empaquetage réutilisent le binaire release présent dans `target/release/` ou le compilent s’il manque. Après une modification du navigateur, exécutez `cargo build --release -p imagine-app` avant de refaire le paquet. Les paquets et leurs fichiers `.sha256` sont générés dans `target/release/`.
+Les commandes réutilisent le binaire release de `target/release/` ou le compilent s’il manque sur la plateforme cible. Après un changement de code, exécutez `cargo build --release -p imagine-app` avant de réempaqueter. `bundle-macos` crée et signe ad hoc `Imagine.app`, `package-macos` crée le DMG et `package-windows` produit l’EXE autonome et le ZIP. Les artefacts et leurs empreintes sont déposés dans `target/release/`. Les ressources `assets/Imagine.icns` et `assets/imagine.ico` fournissent les icônes du Finder et de l’Explorateur.
 
-## CI multi-plateforme (macOS ARM64 & Windows x64)
+## CI et publications
 
-Le workflow CI exécute `cargo check --workspace`, `cargo test --workspace` et `cargo clippy --workspace --all-targets -- -D warnings` sur `macos-latest` et `windows-latest`. Il dépose les binaires de compilation dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
-
-Le workflow de release teste les deux plateformes et produit le DMG, l’EXE, le ZIP et leurs empreintes. Il publie la GitHub Release sur un tag `v*` correspondant à la version du workspace. Un lancement manuel sur une branche produit les artefacts téléchargeables depuis l’exécution du workflow. [Workflow de release](.github/workflows/release.yml)
+- **CI.** Les pushes sur `main` et les pull requests lancent `cargo check`, les tests et Clippy strict sur `macos-latest` et `windows-latest`. Après validation, les binaires release sont disponibles dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
+- **Release.** Faites correspondre le tag `v<version>` à la version du workspace dans `Cargo.toml`. Le workflow reteste les deux plateformes, génère les paquets, vérifie les empreintes et publie le DMG, l’EXE, le ZIP et `SHA256SUMS.txt` sur GitHub Releases. Un lancement manuel sur une branche produit les paquets dans les artefacts du workflow. [Workflow de release](.github/workflows/release.yml)
