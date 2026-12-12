@@ -28,6 +28,7 @@ use winit::window::{Icon, Window, WindowId};
 use super::drag::{
     bookmark_drag_offsets, bookmark_storage_index, classify_tab_drop, contains, drop_index, hit_window,
     BookmarkDrop, BookmarkDropArea, DragKind, LiveDetachedWindow, ScreenPoint, TabDrop, WindowBounds,
+    HORIZONTAL_REORDER_TOP_SLACK,
 };
 use super::{
     Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
@@ -999,8 +1000,21 @@ impl App {
         let bounds = WindowBounds::of(&source.window)?;
         let point = bounds.local(screen);
         let reorder = source.last_frame.as_ref()
-            .filter(|frame| bounds.hit(screen) && contains(frame.tab_bar_rect, point))
+            .filter(|frame| {
+                let bar = frame.tab_bar_rect;
+                if source.browser.settings.layout == LayoutMode::Vertical {
+                    bounds.hit(screen) && contains(bar, point)
+                } else {
+                    point.0 >= bar.x && point.0 < bar.x + bar.width
+                        && point.1 >= -HORIZONTAL_REORDER_TOP_SLACK && point.1 < bar.y + bar.height
+                }
+            })
             .map(|frame| source.drop_index(frame, point, Some(tab)));
+        if point.1 < 0.0 && reorder.is_some() {
+            if let Some((window_key, index)) = self.tab_bar_target(source, screen, false) {
+                return Some(TabDrop::Transfer { window_key, index });
+            }
+        }
         let can_split = !source.ui.content_fullscreen && partner.is_some_and(|id| {
             source.browser.tab(id).is_some() && source.browser.split_group_for_tab(id)
                 .is_none_or(|group| group.panes.len() < 4 && !group.panes.contains(&tab))
@@ -1597,7 +1611,7 @@ impl ApplicationHandler<UserEvent> for App {
         };
 
         let cursor_moved = match event {
-            WindowEvent::CursorMoved { position, .. } if main_like => Some(position),
+            WindowEvent::CursorMoved { position, .. } => Some(position),
             _ => None,
         };
         let left_pressed = matches!(
@@ -1649,6 +1663,12 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(position) = imagine_platform::global_cursor_position() {
                     return Some(ScreenPoint::from_global(position));
                 }
+            }
+            if let Some(position) = cursor_moved.filter(|_| !main_like) {
+                if drag.window_key != key || drag.live_detached.is_some() || !matches!(drag.kind, DragKind::Tab(_)) {
+                    return None;
+                }
+                return WindowBounds::of(&win.overlay.as_ref()?.window).map(|bounds| bounds.screen(position));
             }
             if drag.live_detached.is_some() {
                 if !main_like || drag.window_key != key || (cursor_moved.is_none() && !left_released) {

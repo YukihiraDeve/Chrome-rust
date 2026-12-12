@@ -652,7 +652,9 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         anchor
     };
     let overlay = build_overlay(input, pal, anchor, content_rect, &mut out);
-    let split_drop_overlay = !input.overlay_opaque && input.ui.split_drop_edge.is_some()
+    let split_drop_overlay = !input.overlay_opaque
+        && (input.ui.split_drop_edge.is_some()
+            || (input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some()))
         && overlay.as_ref().is_some_and(|overlay| overlay.dismiss == UiAction::NoOp);
     let inline_overlay = input.inline_overlay && !split_drop_overlay;
     if let Some((metrics, mut fp)) = floating {
@@ -944,7 +946,6 @@ fn build_overlay(
     let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let mut panels = Vec::new();
-    let mut overlay_top = 0.0;
     let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
         draw_context_menu(&mut op, menu, panel);
@@ -1052,15 +1053,24 @@ fn build_overlay(
         if let Some(chip) = chip {
             panels.push((chip, 9.0));
         }
-        if out.compact_active {
-            overlay_top = TAB_BAR_H;
-        }
         let bounds = chip.map_or(panel, |c| rect_union(panel, c));
-        (bounds, bounds, UiAction::NoOp)
+        return Some(Overlay {
+            rect: r(0.0, 0.0, w, h),
+            panel: bounds,
+            panels,
+            painter: op,
+            dismiss: UiAction::NoOp,
+        });
     } else if input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some() && !input.overlay_opaque {
         let chip = split_ui::draw_drop_chip(&mut op, input, viewport)?;
         panels.push((chip, 10.0));
-        (chip, chip, UiAction::NoOp)
+        return Some(Overlay {
+            rect: r(0.0, 0.0, w, h),
+            panel: chip,
+            panels,
+            painter: op,
+            dismiss: UiAction::NoOp,
+        });
     } else if let Some(drag) = &input.ui.bookmark_drag {
         let panel = drag.rect();
         op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
@@ -1076,7 +1086,7 @@ fn build_overlay(
         return None;
     };
     let x0 = (bounds.x - pad).max(0.0);
-    let y0 = (bounds.y - pad).max(overlay_top);
+    let y0 = (bounds.y - pad).max(0.0);
     let x1 = (bounds.x + bounds.width + pad).min(w);
     let y1 = (bounds.y + bounds.height + pad).min(h);
     Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
@@ -1629,11 +1639,13 @@ fn draw_compact_tab_bar(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_compact_tab(
     p: &mut Painter,
     input: &RenderInput<'_>,
     tab: &TabMeta,
     rc: Rect,
+    hit_rc: Rect,
     compact: bool,
     show_close: bool,
     alpha: f32,
@@ -1654,7 +1666,7 @@ fn draw_compact_tab(
     } else if p.is_hovered(&action) {
         p.quad(rc, pal.surface_hover.with_alpha(0.8 * alpha), 10.0);
     }
-    p.hit(rc, action);
+    p.hit(hit_rc, action);
 
     let is_pip = input.ui.pip_tab == Some(tab.id);
     if compact && is_pip && rc.width >= 14.0 {
@@ -2009,7 +2021,7 @@ fn active_tab_index(browser: &BrowserState) -> usize {
     browser.tabs.iter().position(|tab| Some(tab.id) == browser.active_tab).unwrap_or(0)
 }
 
-fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, compact: bool, show_close: bool) {
+fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, hit_rc: Rect, compact: bool, show_close: bool) {
     let pal = p.pal;
     let active = input.browser.active_tab == Some(tab.id);
     let action = UiAction::ActivateTab(tab.id);
@@ -2022,7 +2034,7 @@ fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, c
     } else if p.is_hovered(&action) {
         p.quad(rc, pal.surface_hover, 8.0);
     }
-    p.hit(rc, action);
+    p.hit(hit_rc, action);
 
     let is_pip = input.ui.pip_tab == Some(tab.id);
     if compact && is_pip && rc.width >= 14.0 {
@@ -2090,21 +2102,23 @@ fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, com
     let count: usize = runs.iter().map(|run| run.indexes.len()).sum();
     let tab_w = (avail_tabs / count.max(1) as f32).min(220.0);
     let y = bar.y + (bar.height - 28.0) / 2.0;
+    let right = bar.x + bar.width;
     let mut x = bar.x;
     let alpha = compact_alpha.unwrap_or(1.0);
     for run in runs {
         let tabs = &browser.tabs[run.indexes.clone()];
         let step = run.group.map_or(tab_w, |_| tab_w.min(170.0) * tabs.len() as f32);
         let rc = r(x, y, step - 4.0_f32.min(step / 4.0), 28.0);
+        let hit_rc = r(x, bar.y, step.min(right - x), bar.height);
         if let Some(group) = run.group {
-            split_ui::draw_group_tab(p, input, group, tabs, rc, alpha, out);
+            split_ui::draw_group_tab(p, input, group, tabs, rc, hit_rc, alpha, out);
         } else if let Some(tab) = tabs.first() {
             let compact_tab = tab_w < 72.0;
             let show_close = !compact_tab || (tab_w >= 46.0 && count > 1 && browser.active_tab == Some(tab.id));
             if compact_alpha.is_some() {
-                draw_compact_tab(p, input, tab, rc, compact_tab, show_close, alpha);
+                draw_compact_tab(p, input, tab, rc, hit_rc, compact_tab, show_close, alpha);
             } else {
-                draw_tab(p, input, tab, rc, compact_tab, show_close);
+                draw_tab(p, input, tab, rc, hit_rc, compact_tab, show_close);
             }
             out.tab_rects.push((tab.id, rc));
         }
@@ -2116,7 +2130,7 @@ fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, com
             p.quad(plus_rect, p.pal.surface_hover.with_alpha(alpha), 8.0);
         }
         p.centered(plus_rect, "+", 15.0, p.pal.text_secondary.with_alpha(alpha), FontWeight::Regular);
-        p.hit(plus_rect, UiAction::NewTab);
+        p.hit(r(x, bar.y, (right - x).clamp(0.0, 32.0), bar.height), UiAction::NewTab);
     }
     if input.ui.split_drop_edge.is_none() {
         let first = runs.first().map_or(visible.start, |run| run.indexes.start);
@@ -2436,9 +2450,9 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
         let rc = r(tab_bar.x, y, tab_bar.width, 34.0);
         let tabs = &input.browser.tabs[run.indexes.clone()];
         if let Some(group) = run.group {
-            split_ui::draw_group_tab(p, input, group, tabs, rc, 1.0, out);
+            split_ui::draw_group_tab(p, input, group, tabs, rc, rc, 1.0, out);
         } else if let Some(tab) = tabs.first() {
-            draw_tab(p, input, tab, rc, false, true);
+            draw_tab(p, input, tab, rc, rc, false, true);
             out.tab_rects.push((tab.id, rc));
         }
         y += 38.0;

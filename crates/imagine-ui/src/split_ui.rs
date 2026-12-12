@@ -78,12 +78,14 @@ pub(crate) fn draw_selected_tab(p: &mut Painter, rect: Rect, radius: f32, alpha:
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_group_tab(
     p: &mut Painter,
     input: &RenderInput<'_>,
     group: &SplitGroup,
     tabs: &[TabMeta],
     rect: Rect,
+    hit_rc: Rect,
     alpha: f32,
     out: &mut FrameOutput,
 ) {
@@ -127,6 +129,12 @@ pub(crate) fn draw_group_tab(
         icon.with_alpha(alpha),
     );
 
+    let primary_tab = group.panes.get(group.active_pane).copied()
+        .filter(|id| tabs.iter().any(|tab| tab.id == *id))
+        .or_else(|| tabs.first().map(|tab| tab.id));
+    if let Some(tab) = primary_tab {
+        p.hit(hit_rc, UiAction::ActivateSplitPane(tab));
+    }
     for (index, tab) in tabs.iter().enumerate() {
         let segment = r(
             rect.x + icon_space + index as f32 * segment_width,
@@ -207,7 +215,7 @@ pub(crate) fn draw_group_tab(
                 1.0,
             );
         }
-        p.hit(segment, action);
+        p.hit(r(segment.x, hit_rc.y, segment.width, hit_rc.height), action);
         out.tab_rects.push((tab.id, segment));
     }
     if active {

@@ -10,6 +10,8 @@ use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::window::Window;
 
 pub const DETACH_MARGIN: f32 = 32.0;
+pub const TOP_DETACH_MARGIN: f32 = 56.0;
+pub const HORIZONTAL_REORDER_TOP_SLACK: f32 = 24.0;
 
 pub(super) enum DragKind {
     Tab(TabId),
@@ -157,7 +159,7 @@ pub(super) fn classify_tab_drop(
         return Some(TabDrop::Reorder(index));
     }
     if x < -DETACH_MARGIN || x > width + DETACH_MARGIN
-        || y < -DETACH_MARGIN || y > height + DETACH_MARGIN
+        || y < -TOP_DETACH_MARGIN || y > height + DETACH_MARGIN
     {
         return Some(TabDrop::Detach);
     }
@@ -767,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_thresholds_and_vertical_detachment_distance() {
+    fn drag_thresholds_depend_on_the_drag_kind() {
         let mut badge = PointerDrag::new(
             1,
             (0.0, 0.0),
@@ -784,12 +786,14 @@ mod tests {
         tab.update_distance((8.0, 0.0));
         tab.update_distance((0.0, 0.0));
         assert!(tab.moved);
+    }
 
+    #[test]
+    fn classify_tab_drop_allows_more_room_above_the_window() {
         let drop = |y| classify_tab_drop((200.0, 140.0), None, 38.0, None, (100.0, y));
-        assert_eq!(drop(-DETACH_MARGIN), None);
-        assert_eq!(drop(140.0 + DETACH_MARGIN), None);
-        assert_eq!(drop(-DETACH_MARGIN - 1.0), Some(TabDrop::Detach));
-        assert_eq!(drop(140.0 + DETACH_MARGIN + 1.0), Some(TabDrop::Detach));
+        assert_eq!(drop(-40.0), None);
+        assert_eq!(drop(-56.0), None);
+        assert_eq!(drop(-57.0), Some(TabDrop::Detach));
     }
 
     #[test]
@@ -807,7 +811,7 @@ mod tests {
                 assert_eq!(drop(point), Some(TabDrop::Split(edge)), "{point:?}");
             }
         }
-        for point in [(-33.0, 60.0), (233.0, 60.0), (100.0, 173.0), (100.0, -33.0)] {
+        for point in [(-33.0, 60.0), (233.0, 60.0), (100.0, 173.0)] {
             assert_eq!(drop(point), Some(TabDrop::Detach), "{point:?}");
         }
     }

@@ -528,19 +528,20 @@ impl GpuContext {
         };
         let srgb_target = surface.config.format.is_srgb();
 
-        // Acquisition de la frame (gestion Lost / Outdated).
-        let frame = match surface.surface.get_current_texture() {
+        // Réessaie dans la même frame après une reconfiguration de la surface.
+        let acquired = surface.surface.get_current_texture();
+        let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(f) => f,
-            wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
-                drop(f);
+            wgpu::CurrentSurfaceTexture::Suboptimal(_) | wgpu::CurrentSurfaceTexture::Outdated => {
+                drop(acquired);
                 surface.surface.configure(&self.device, &surface.config);
-                return Ok(());
+                match surface.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f)
+                        if (f.texture.width(), f.texture.height()) == (w, h) => f,
+                    _ => return Ok(()),
+                }
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                surface.surface.configure(&self.device, &surface.config);
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Lost => {

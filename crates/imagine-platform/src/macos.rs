@@ -366,6 +366,7 @@ pub fn configure_main_window(window: &Window) {
     w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
     let mask = w.styleMask() | NSWindowStyleMask::FullSizeContentView;
     w.setStyleMask(mask);
+    w.setMovableByWindowBackground(false);
 
     // Une NSToolbar vide en style UnifiedCompact agrandit nativement la zone de titre (~38-40 pt)
     // pour espacer les feux tricolores de l'angle haut-gauche sans décaler `contentView`

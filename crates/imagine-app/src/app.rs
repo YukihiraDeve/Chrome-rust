@@ -3617,7 +3617,8 @@ impl<'a> WindowContext<'a> {
         };
         let drag_overlays_allowed = !onboarding && !self.win.ui.content_fullscreen && !wants_overlay;
         let split_drop_preview = drag_overlays_allowed && self.win.ui.split_drop_edge.is_some();
-        let drag_overlay = drag_overlays_allowed && (split_drop_preview
+        let tab_drag_overlay = tab_drag_overlay_active(drag_overlays_allowed, &self.win.ui);
+        let drag_overlay = drag_overlays_allowed && (tab_drag_overlay
             || self.win.ui.bookmark_drag.is_some() || self.win.ui.split_dragging_divider.is_some());
         let overlay_requested = wants_overlay || drag_overlay;
         if self.win.bookmark_animation_active() {
@@ -3693,14 +3694,14 @@ impl<'a> WindowContext<'a> {
             && overlay_requested
             && floating_separate_layer
             && !self.win.overlay_failed;
-        let split_drop_window = split_drop_preview && !self.win.overlay_opaque;
+        let split_drop_window = tab_drag_overlay && !self.win.overlay_opaque;
         let use_window = use_overlay_window(
-            overlay_requested && (!split_drop_preview || split_drop_window),
+            overlay_requested && (!tab_drag_overlay || split_drop_window),
             visible_has_webview,
             pip_can_cover_overlay || mac_floating_covers_overlay || split_drop_window,
             self.win.overlay_failed,
         );
-        let mut inline = overlay_requested && !use_window && !split_drop_preview;
+        let mut inline = overlay_requested && !use_window && !tab_drag_overlay;
         if inline && floating_separate_layer {
             floating_separate_layer = false;
             native_glass_active = false;
@@ -3723,8 +3724,8 @@ impl<'a> WindowContext<'a> {
             });
             if ok && self.win.overlay_opaque != was_opaque {
                 out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
-                if split_drop_preview && self.win.overlay_opaque {
-                    // L'aperçu opaque est dessiné dans la fenêtre principale.
+                if tab_drag_overlay && self.win.overlay_opaque {
+                    // Le repli de l'aperçu Split est dessiné dans la fenêtre principale.
                     self.destroy_overlay();
                     self.win.overlay_opaque = true;
                 } else {
@@ -3734,11 +3735,10 @@ impl<'a> WindowContext<'a> {
                 }
             }
             if !ok && (!drag_overlay || out.overlay_rect.is_some()) {
-                // Repli garanti : rendu inline, WebView masquée le temps de l'overlay.
-                tracing::warn!("overlay transparent indisponible, repli en rendu inline");
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
-                inline = !split_drop_preview;
+                inline = !tab_drag_overlay;
+                tracing::warn!(split_drop_preview, inline, "overlay transparent indisponible");
                 if inline && floating_separate_layer {
                     floating_separate_layer = false;
                     native_glass_active = false;
@@ -4257,6 +4257,11 @@ fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(Ta
     (default.width > 0.0).then_some((tab, ui.pip_custom_rect.unwrap_or(default)))
 }
 
+fn tab_drag_overlay_active(drag_overlays_allowed: bool, ui: &UiState) -> bool {
+    drag_overlays_allowed && (ui.split_drop_edge.is_some()
+        || (ui.dragging_tab.is_some() && ui.split_drop_cursor.is_some()))
+}
+
 fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: bool, failed: bool) -> bool {
     requested && (active_is_webview || pip_visible) && !failed
 }
@@ -4697,6 +4702,35 @@ mod tests {
         assert!(update_pip_aspect(&mut ui, source, 1080, 1920, None));
         let (_, rect) = pip_target(&browser, &ui, content).unwrap();
         assert!((rect.width / rect.height - 9.0 / 16.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn tab_drag_uses_a_transparent_overlay_window_without_a_split_edge() {
+        let mut ui = UiState {
+            dragging_tab: Some(TabId(1)),
+            split_drop_cursor: Some((500.0, 300.0)),
+            ..UiState::default()
+        };
+        for visible_has_webview in [false, true] {
+            let uses_tab_drag_window = |wants_overlay: bool, overlay_opaque: bool| {
+                let tab_drag_overlay = tab_drag_overlay_active(!wants_overlay, &ui);
+                let split_drop_window = tab_drag_overlay && !overlay_opaque;
+                use_overlay_window(
+                    split_drop_window,
+                    visible_has_webview,
+                    split_drop_window,
+                    false,
+                )
+            };
+            assert!(uses_tab_drag_window(false, false));
+            assert!(!uses_tab_drag_window(false, true));
+            assert!(!uses_tab_drag_window(true, false));
+        }
+        ui.split_drop_cursor = None;
+        assert!(!tab_drag_overlay_active(true, &ui));
+        ui.dragging_tab = None;
+        ui.split_drop_edge = Some(SplitEdge::Left);
+        assert!(tab_drag_overlay_active(true, &ui));
     }
 
     #[test]

@@ -633,7 +633,13 @@ fn overflowed_tab_bars_expose_visible_tabs_and_the_drop_marker() {
             let (x, y) = center(rect);
             assert!(contains(&f.tab_bar_rect, x, y));
             assert!(!overlaps(close, *rect));
-            assert_eq!(find(&f, &UiAction::ActivateTab(*id)), *rect);
+            let hit = find(&f, &UiAction::ActivateTab(*id));
+            if layout == LayoutMode::Horizontal {
+                assert_eq!((hit.x, hit.y, hit.height), (rect.x, f.tab_bar_rect.y, f.tab_bar_rect.height));
+                assert!(hit.width > rect.width);
+            } else {
+                assert_eq!(hit, *rect);
+            }
         }
         let (x, y) = center(&close);
         assert_eq!(f.hit_test_main(x, y), Some(UiAction::WindowClose));
@@ -675,6 +681,46 @@ fn horizontal_hit_testing_mac_and_windows() {
     assert_eq!(f.hit_test_main(1280.0 - 21.0, 21.0), Some(UiAction::WindowClose));
     assert_eq!(f.hit_test_main(1280.0 - 63.0, 21.0), Some(UiAction::WindowMaximize));
     assert_eq!(f.hit_test_main(1280.0 - 105.0, 21.0), Some(UiAction::WindowMinimize));
+}
+
+#[test]
+fn horizontal_tab_slots_cover_the_bar_without_gaps() {
+    let ui = UiState { compact_tabs_revealed: true, compact_tabs_anim: 1.0, ..UiState::default() };
+    for (mode, separate) in [(LayoutMode::Horizontal, false), (LayoutMode::Compact, false), (LayoutMode::Compact, true)] {
+        let mut b = browser(mode);
+        let first = b.active_tab.unwrap();
+        let second = b.open_new_tab(1);
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let f = build_frame(&RenderInput { platform, floating_separate_layer: separate, ..test_input(&b, &ui) });
+            let hit = |x, y| f.hit_test_floating(x, y).or_else(|| f.hit_test_main(x, y));
+            let hits = if separate { &f.floating_hit_boxes } else { &f.hit_boxes };
+            let close = hits.iter().find(|h| h.action == UiAction::CloseTab(second)).unwrap().rect;
+            let (_, first_rect) = f.tab_rects[0];
+            let (_, second_rect) = f.tab_rects[1];
+            assert_eq!((first_rect.y, first_rect.height), (5.0, 28.0));
+            assert_eq!(second_rect.x - (first_rect.x + first_rect.width), 4.0);
+            let gap = second_rect.x - 2.0;
+            let plus_x = second_rect.x + second_rect.width + 4.0;
+            for y in [0.0, 0.5, 2.0, TAB_BAR_H / 2.0, TAB_BAR_H - 0.5] {
+                for (x, action) in [
+                    (center(&first_rect).0, UiAction::ActivateTab(first)),
+                    (gap, UiAction::ActivateTab(first)),
+                    (center(&second_rect).0, UiAction::ActivateTab(second)),
+                    (plus_x + 0.5, UiAction::NewTab),
+                    (plus_x + 31.5, UiAction::NewTab),
+                    (plus_x + 32.5, UiAction::StartWindowDrag),
+                ] {
+                    assert_eq!(hit(x, y), Some(action), "{mode:?} {platform:?} ({x}, {y})");
+                }
+            }
+            let (close_x, close_y) = center(&close);
+            assert_eq!((close.width, close.height), (20.0, 20.0));
+            assert_eq!(hit(close_x, 1.0), Some(UiAction::ActivateTab(second)));
+            assert_eq!(hit(close_x, close_y), Some(UiAction::CloseTab(second)));
+            let reserved_x = if platform == PlatformChrome::MacOs { 20.0 } else { 4.0 };
+            assert_eq!(hit(reserved_x, 20.0), Some(UiAction::StartWindowDrag));
+        }
+    }
 }
 
 #[test]
@@ -3516,6 +3562,40 @@ fn assert_main_click(frame: &FrameOutput, rect: Rect, action: UiAction) {
 }
 
 #[test]
+fn horizontal_split_group_hits_cover_the_icon_and_each_segment() {
+    let ui = UiState { compact_tabs_revealed: true, compact_tabs_anim: 1.0, ..UiState::default() };
+    for (mode, separate) in [(LayoutMode::Horizontal, false), (LayoutMode::Compact, false), (LayoutMode::Compact, true)] {
+        let mut b = browser(mode);
+        let (group, tabs) = open_split_tabs(&mut b, SplitLayout::TwoColumns);
+        let active = tabs[1];
+        b.activate_split_pane(active, 3);
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let f = build_frame(&RenderInput { platform, floating_separate_layer: separate, ..test_input(&b, &ui) });
+            let hit = |x, y| f.hit_test_floating(x, y).or_else(|| f.hit_test_main(x, y));
+            let hits = if separate { &f.floating_hit_boxes } else { &f.hit_boxes };
+            let close = hits.iter().find(|h| h.action == UiAction::CloseSplitGroup(group)).unwrap().rect;
+            let segments: Vec<_> = f.tab_rects.iter().filter(|(id, _)| tabs.contains(id)).collect();
+            assert_eq!(segments.len(), tabs.len());
+            let icon_x = segments[0].1.x - 14.0;
+            let gap_x = close.x + close.width + 5.0;
+            for y in [0.0, 0.5, 2.0, TAB_BAR_H / 2.0, TAB_BAR_H - 0.5] {
+                for x in [icon_x, gap_x] {
+                    assert_eq!(hit(x, y), Some(UiAction::ActivateSplitPane(active)), "{mode:?} {platform:?} ({x}, {y})");
+                }
+                for &&(id, segment) in &segments {
+                    let x = center(&segment).0;
+                    assert_eq!((segment.y, segment.height), (5.0, 28.0));
+                    assert_eq!(hit(x, y), Some(UiAction::ActivateSplitPane(id)), "{mode:?} {platform:?} ({x}, {y})");
+                }
+            }
+            let (close_x, close_y) = center(&close);
+            assert_eq!(hit(close_x, 1.0), Some(UiAction::ActivateSplitPane(active)));
+            assert_eq!(hit(close_x, close_y), Some(UiAction::CloseSplitGroup(group)));
+        }
+    }
+}
+
+#[test]
 fn split_tab_groups_render_one_pill_and_keep_each_segment_clickable() {
     for mode in [LayoutMode::Compact, LayoutMode::Horizontal, LayoutMode::Vertical] {
         for layout in [SplitLayout::TwoColumns, SplitLayout::ThreeColumns, SplitLayout::GridFour] {
@@ -4029,9 +4109,12 @@ fn compact_split_drop_preview_overlays_the_page_below_the_tabs() {
     };
     for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
         ui.split_drop_edge = None;
-        let base = build_frame(&RenderInput {
+        let input = RenderInput {
             platform, floating_separate_layer: true, ..test_input(&b, &ui)
-        });
+        };
+        let viewport = r(0.0, 0.0, input.width, input.height);
+        let base = build_frame(&input);
+        assert_eq!(base.overlay_rect, Some(viewport));
         assert!(base.compact_pill_rect.width > 0.0);
         assert!(base.floating_hit_boxes.iter().any(|hit| hit.action == UiAction::OpenOmnibox));
         let content = base.content_rect;
@@ -4069,10 +4152,11 @@ fn compact_split_drop_preview_overlays_the_page_below_the_tabs() {
                     assert!(f.overlay_pointer_passthrough && f.overlay_hit_boxes.is_empty());
                     assert!(f.main_list.quads.iter().all(|q| !q.dashed_border));
                     let origin = f.overlay_rect.unwrap();
-                    assert!(origin.y >= TAB_BAR_H);
+                    assert_eq!(origin, viewport);
                     (f.overlay_list.as_ref().unwrap(), origin)
                 };
                 let dashed = list.quads.iter().find(|q| q.dashed_border).unwrap();
+                assert!(dashed.y + origin.y >= TAB_BAR_H);
                 assert_eq!(r(dashed.x + origin.x, dashed.y + origin.y, dashed.width, dashed.height),
                     r(target.x + SPLIT_PANE_PAD, target.y + SPLIT_PANE_PAD,
                         target.width - 2.0 * SPLIT_PANE_PAD, target.height - 2.0 * SPLIT_PANE_PAD));
@@ -4234,35 +4318,56 @@ fn tab_drag_chip_follows_cursor_without_a_split_edge() {
     let mut b = browser(LayoutMode::Horizontal);
     let dragged = b.open_url_in_new_tab("https://docs.example.org", 2);
     b.tabs.iter_mut().find(|tab| tab.id == dragged).unwrap().title = "Guide tenu".into();
-    let ui = UiState {
-        dragging_tab: Some(dragged),
-        split_drop_cursor: Some((500.0, 300.0)),
-        split_drop_edge: None,
-        ..UiState::default()
-    };
-    let f = build_frame(&test_input(&b, &ui));
-    assert!(f.overlay_pointer_passthrough);
-    let rect = f.overlay_rect.expect("puce flottante");
-    assert!(rect.x <= 500.0 && rect.x + rect.width >= 500.0);
-    assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Guide tenu"));
+    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical, LayoutMode::Compact] {
+        b.settings.layout = layout;
+        for (x, y) in [(500.0, 300.0), (200.0, 14.0), (1279.0, 799.0)] {
+            let ui = UiState {
+                dragging_tab: Some(dragged),
+                split_drop_cursor: Some((x, y)),
+                ..UiState::default()
+            };
+            let input = RenderInput { inline_overlay: true, ..test_input(&b, &ui) };
+            let f = build_frame(&input);
+            assert!(f.overlay_pointer_passthrough);
+            let rect = f.overlay_rect.expect("puce flottante");
+            assert_eq!(rect, r(0.0, 0.0, input.width, input.height));
+            assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Guide tenu"));
+            let chip = f.overlay_panel_rect.unwrap();
+            assert!(chip.x <= x && x <= chip.x + chip.width);
+            assert!(chip.x >= rect.x && chip.x + chip.width <= rect.x + rect.width);
+            assert!(chip.y >= rect.y && chip.y + chip.height <= rect.y + rect.height);
+            if y + 42.0 <= input.height {
+                assert_eq!(chip.y, y + 12.0);
+            } else {
+                assert_eq!(chip.y + chip.height, y - 8.0);
+            }
+        }
+    }
 }
 
 #[test]
 fn split_drop_overlay_rect_includes_the_chip_outside_the_panel() {
-    let mut b = browser(LayoutMode::Horizontal);
+    let mut b = browser(LayoutMode::Compact);
     let dragged = b.open_url_in_new_tab("https://docs.example.org", 2);
-    let base_ui = UiState { dragging_tab: Some(dragged), ..UiState::default() };
-    let with_edge = |cursor| UiState {
-        split_drop_edge: Some(SplitEdge::Right),
-        split_drop_cursor: Some(cursor),
-        ..base_ui.clone()
-    };
-    let near = build_frame(&test_input(&b, &with_edge((1100.0, 400.0)))).overlay_rect.unwrap();
-    let far_ui = with_edge((200.0, 400.0));
-    let far = build_frame(&test_input(&b, &far_ui));
-    let far = far.overlay_rect.unwrap();
-    assert!(far.x < near.x && far.x <= 200.0, "{far:?} {near:?}");
-    assert!(far.x + far.width >= near.x + near.width - 1.0);
+    b.tabs.iter_mut().find(|tab| tab.id == dragged).unwrap().title = "Guide tenu".into();
+    for cursor in [(1100.0, 400.0), (200.0, 400.0), (1100.0, 14.0)] {
+        let ui = UiState {
+            dragging_tab: Some(dragged),
+            split_drop_edge: Some(SplitEdge::Right),
+            split_drop_cursor: Some(cursor),
+            ..UiState::default()
+        };
+        let input = test_input(&b, &ui);
+        let f = build_frame(&input);
+        let rect = f.overlay_rect.unwrap();
+        assert_eq!(rect, r(0.0, 0.0, input.width, input.height));
+        let panel = f.overlay_panels[0].0;
+        let chip = f.overlay_panels[1].0;
+        assert_eq!(contains(&panel, cursor.0, chip.y), cursor == (1100.0, 400.0));
+        assert!(chip.x >= rect.x && chip.x + chip.width <= rect.x + rect.width);
+        assert!(chip.y >= rect.y && chip.y + chip.height <= rect.y + rect.height);
+        assert!(f.overlay_list.as_ref().unwrap().texts.iter().any(|t| t.text == "Guide tenu"));
+    }
 }
 
 #[test]
