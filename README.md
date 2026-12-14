@@ -2,14 +2,14 @@
 
 Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
 
-Version du workspace et des paquets documentés **0.5.4**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
+Version du workspace et des paquets documentés **0.5.5**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
 Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.5.4-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
-- **Windows x64.** Lancez `Imagine-0.5.4-windows-x64.exe` directement ou extrayez `Imagine-0.5.4-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.5.5-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.5.5-windows-x64.exe` directement ou extrayez `Imagine-0.5.5-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
 ## Fonctionnalités
 
@@ -72,6 +72,7 @@ Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS
 - Les pages internes et le mode Lecture fonctionnent sans WebView. La restauration de session crée les vues Web à la demande lorsque les onglets deviennent actifs.
 - Le gouverneur maintient un budget global réglable de **deux WebViews vivantes par défaut**. Il réévalue le budget dès qu’une création le dépasse et choisit en priorité les onglets éligibles les moins récemment actifs. Cette passe respecte la grâce de **10 secondes**, les onglets actifs de chaque fenêtre, le PiP, l’audio, la capture et les téléchargements. Un formulaire modifié ou un onglet épinglé est aussi protégé en pression normale.
 - Un onglet inactif peut être bridé au prochain passage du gouverneur. Il devient éligible à l’hibernation temporelle après **120 secondes** par défaut. L’hibernation détruit la WebView et conserve les informations nécessaires pour rouvrir l’onglet, dont l’URL, le titre et le défilement. La passe périodique vérifie aussi la pression mémoire du système toutes les cinq secondes.
+- Sous Windows, si Imagine et ses sous-processus utilisent au moins **1 Gio** de mémoire privée, dont **256 Mio** ou plus pour les processus web, Imagine peut mettre en veille anticipée l’onglet éligible le moins récemment utilisé. Ce mécanisme respecte les protections des onglets et attend au moins 15 secondes entre deux interventions. La consommation peut dépasser ce seuil, notamment si seule la vidéo en cours est ouverte.
 - Le moniteur intégré affiche la mémoire de l’application et de ses sous-processus Web. Il utilise `phys_footprint` sur macOS et `PrivateUsage` sur Windows. La mémoire affichée par onglet est une estimation à partir de la mémoire Web totale.
 - SQLite utilise un cache d’environ 2 Mio. La purge de l’historique au démarrage parcourt les lignes par lots de 1 000, en gardant seulement les identifiants à supprimer du lot. Un checkpoint passif consolide le journal WAL après les imports et à la fermeture.
 - Le rendu crée les éléments graphiques et interactifs des lignes de favoris visibles, tout en conservant la hauteur du défilement et l’ordre de dépôt. La fenêtre choisit le mode d’overlay avant la construction normale de la scène, libère les listes de dessin après soumission et redimensionne les surfaces quand leur taille physique change. Chaque surface réutilise les textes déjà mis en page et conserve au maximum 32 emplacements de texte après une purge mémoire. Le retrait de la texture étoile se fait indépendamment des caches de texte et du pipeline GPU.

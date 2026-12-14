@@ -1041,12 +1041,14 @@ impl App {
         shared: &mut Shared,
         windows: &mut [WinState],
         pressure: MemoryPressure,
+        fresh_total_bytes: Option<u64>,
     ) {
         let actions = shared.tabs.memory_actions(
             windows.iter_mut().map(|win| &mut win.browser),
             now_ms(),
             pressure,
             shared.memory.web_subprocesses_bytes,
+            fresh_total_bytes,
             &shared.settings.memory_policy,
         );
         for action in actions {
@@ -1095,7 +1097,9 @@ impl App {
             shared.last_memory = Instant::now();
             let memory = sample_memory();
             shared.memory = memory;
-            Self::run_memory_governor(shared, &mut self.windows, memory.pressure);
+            // Seuil souple : Windows uniquement, sur la mesure fraîche qui vient d'être prise.
+            let fresh_total = cfg!(target_os = "windows").then_some(memory.total_bytes);
+            Self::run_memory_governor(shared, &mut self.windows, memory.pressure, fresh_total);
             for win in &mut self.windows {
                 win.dirty |= win
                     .browser
@@ -2006,7 +2010,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .max(visible + 1);
             if shared.tabs.live_webview_count() > max_live {
                 // Le dépassement du budget respecte la grâce, indépendamment de la pression OS.
-                Self::run_memory_governor(shared, &mut self.windows, MemoryPressure::Normal);
+                Self::run_memory_governor(shared, &mut self.windows, MemoryPressure::Normal, None);
             }
         }
         if focused || left_pressed {
@@ -2262,6 +2266,8 @@ impl WinState {
             omnibox_request: None,
             pre_fullscreen: None,
             window_fullscreen,
+            #[cfg(target_os = "windows")]
+            maximize_on_fullscreen_exit: false,
             active_bookmarked: false,
             matching_passwords: Vec::new(),
             history_cache: Vec::new(),

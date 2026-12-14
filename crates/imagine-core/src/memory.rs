@@ -136,6 +136,46 @@ pub fn evaluate_memory_policy_with_visible(
         .collect()
 }
 
+/// Seuil souple (Windows) : total Imagine + processus web à partir duquel on libère un onglet
+/// d'arrière-plan, avant que l'OS ne signale une pression.
+pub const SOFT_MEMORY_BUDGET_BYTES: u64 = 1 << 30;
+/// Part minimale des processus web dans ce total : en deçà, libérer un onglet ne servirait à rien.
+pub const SOFT_MEMORY_MIN_WEB_BYTES: u64 = 256 << 20;
+/// Délai laissé à l'OS pour restituer la mémoire d'un onglet libéré avant de réagir de nouveau.
+pub const SOFT_MEMORY_SETTLE_MS: u64 = 15_000;
+
+/// Indique si une mesure fraîche (`total_bytes` = Imagine + processus web, sans recouvrement)
+/// dépasse le seuil souple.
+pub fn soft_memory_budget_exceeded(total_bytes: u64, web_bytes: u64) -> bool {
+    web_bytes >= SOFT_MEMORY_MIN_WEB_BYTES && total_bytes >= SOFT_MEMORY_BUDGET_BYTES
+}
+
+/// Onglet web à hiberner en priorité quand le seuil souple est dépassé : le moins récemment
+/// actif parmi les onglets éligibles. Réutilise les protections de la politique (visible,
+/// PiP, audio, capture, téléchargement, formulaire, épinglé, grâce) et respecte
+/// `hibernate_on_os_pressure`. Aucun effet sous pression critique, déjà traitée ailleurs.
+pub fn soft_budget_release_candidate(
+    tabs: &[TabMeta],
+    visible_tabs: &[TabId],
+    now_ms: u64,
+    pressure: MemoryPressure,
+    policy: &MemoryPolicy,
+) -> Option<TabId> {
+    if pressure == MemoryPressure::Critical || !policy.hibernate_on_os_pressure {
+        return None;
+    }
+    tabs.iter()
+        .filter(|t| {
+            t.engine == EngineKind::WebView
+                && matches!(t.lifecycle, Lifecycle::Live | Lifecycle::Throttled)
+                && !visible_tabs.contains(&t.id)
+                && !t.protection.is_protected()
+                && now_ms.saturating_sub(t.last_active_ms) >= policy.min_protect_after_active_ms
+        })
+        .min_by_key(|t| (t.last_active_ms, t.id))
+        .map(|t| t.id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +477,92 @@ mod tests {
             tab(3, Lifecycle::Lazy, 0),
         ];
         assert!(run(&tabs, Some(1), MemoryPressure::Critical).is_empty());
+    }
+
+    #[test]
+    fn soft_budget_threshold() {
+        let gib = 1u64 << 30;
+        assert!(!soft_memory_budget_exceeded(gib - 1, 512 << 20));
+        assert!(soft_memory_budget_exceeded(gib, 512 << 20));
+        // Part web trop faible (ou mesure absente) : pas de libération.
+        assert!(!soft_memory_budget_exceeded(2 * gib, 0));
+        assert!(!soft_memory_budget_exceeded(2 * gib, 100 << 20));
+    }
+
+    #[test]
+    fn soft_budget_releases_least_recently_active_eligible_tab() {
+        let mut protected = tab(2, Lifecycle::Live, NOW - 500_000);
+        protected.protection.pinned = true;
+        let tabs = [
+            tab(1, Lifecycle::Live, NOW),
+            protected,
+            tab(3, Lifecycle::Throttled, NOW - 100_000),
+            tab(4, Lifecycle::Live, NOW - 200_000),
+        ];
+        let pick = |visible: &[TabId], p| {
+            soft_budget_release_candidate(&tabs, visible, NOW, p, &MemoryPolicy::default())
+        };
+        assert_eq!(pick(&[TabId(1)], MemoryPressure::Normal), Some(TabId(4)));
+        assert_eq!(pick(&[TabId(1)], MemoryPressure::Warning), Some(TabId(4)));
+        assert_eq!(pick(&[TabId(1)], MemoryPressure::Critical), None);
+        // Un onglet visible (autre fenêtre ou split) n'est jamais choisi.
+        assert_eq!(
+            pick(&[TabId(1), TabId(4)], MemoryPressure::Normal),
+            Some(TabId(3))
+        );
+    }
+
+    #[test]
+    fn soft_budget_two_tabs_one_visible_before_and_after() {
+        let tabs = [
+            tab(1, Lifecycle::Live, NOW),
+            tab(2, Lifecycle::Live, NOW - 60_000),
+        ];
+        let policy = MemoryPolicy::default();
+        // Avant : deux WebViews, sous le plafond, l'arrière-plan est seulement étranglé.
+        assert_eq!(
+            evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Normal, &policy),
+            vec![MemoryAction::Throttle(TabId(2))]
+        );
+        // Après : au-dessus du seuil souple, cet onglet est libéré.
+        assert_eq!(
+            soft_budget_release_candidate(&tabs, &[TabId(1)], NOW, MemoryPressure::Normal, &policy),
+            Some(TabId(2))
+        );
+    }
+
+    #[test]
+    fn soft_budget_respects_protections_grace_and_policy() {
+        let policy = MemoryPolicy::default();
+        let base = tab(2, Lifecycle::Live, NOW - 60_000);
+        let release = |t: TabMeta, policy: &MemoryPolicy| {
+            soft_budget_release_candidate(&[t], &[], NOW, MemoryPressure::Normal, policy)
+        };
+        assert_eq!(release(base.clone(), &policy), Some(TabId(2)));
+        for set in [
+            |p: &mut TabProtection| p.audio_playing = true,
+            |p: &mut TabProtection| p.media_capture = true,
+            |p: &mut TabProtection| p.downloading = true,
+            |p: &mut TabProtection| p.form_dirty = true,
+            |p: &mut TabProtection| p.pinned = true,
+            |p: &mut TabProtection| p.pip = true,
+        ] {
+            let mut t = base.clone();
+            set(&mut t.protection);
+            assert_eq!(release(t, &policy), None);
+        }
+        // Grâce après activité récente.
+        assert_eq!(release(tab(2, Lifecycle::Live, NOW - 5_000), &policy), None);
+        // Natif / déjà hibernée.
+        let mut native = base.clone();
+        native.engine = EngineKind::Native;
+        assert_eq!(release(native, &policy), None);
+        assert_eq!(release(tab(2, Lifecycle::Hibernated, 0), &policy), None);
+        // Hibernation sous pression désactivée.
+        let off = MemoryPolicy {
+            hibernate_on_os_pressure: false,
+            ..MemoryPolicy::default()
+        };
+        assert_eq!(release(base, &off), None);
     }
 }

@@ -471,6 +471,8 @@ struct WinState {
     omnibox_request: Option<u64>,
     pre_fullscreen: Option<ContentFullscreen>,
     window_fullscreen: bool,
+    #[cfg(target_os = "windows")]
+    maximize_on_fullscreen_exit: bool,
     // Caches paresseux : remplis uniquement quand la page interne correspondante est ouverte.
     active_bookmarked: bool,
     matching_passwords: Vec<PasswordMeta>,
@@ -497,7 +499,7 @@ struct ContentFullscreen {
     tab: TabId,
     #[cfg(not(target_os = "macos"))]
     previous: Option<winit::window::Fullscreen>,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     was_maximized: bool,
 }
 
@@ -1112,15 +1114,13 @@ impl<'a> WindowContext<'a> {
             tab,
             #[cfg(not(target_os = "macos"))]
             previous: self.win.window.fullscreen(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             was_maximized: self.win.window.is_maximized(),
         });
         self.win.ui.content_fullscreen = true;
         self.shared.tabs.set_content_fullscreen(tab, true);
         #[cfg(not(target_os = "macos"))]
-        self.win
-            .window
-            .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        self.win.set_window_fullscreen(true);
         self.win.dirty = true;
     }
 
@@ -1135,11 +1135,13 @@ impl<'a> WindowContext<'a> {
         }
         self.win.ui.content_fullscreen = false;
         self.shared.tabs.set_content_fullscreen(previous.tab, false);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             self.win.window.set_fullscreen(previous.previous);
             self.win.window.set_maximized(previous.was_maximized);
         }
+        #[cfg(target_os = "windows")]
+        self.win.set_window_fullscreen(previous.previous.is_some());
         self.win.last_frame = None;
         self.win.dirty = true;
     }
@@ -4079,13 +4081,12 @@ impl<'a> WindowContext<'a> {
             UiAction::KeepSubmenuOpen => {}
             UiAction::ToggleWindowFullscreen => {
                 self.stop_current_pip();
-                let mode = self
-                    .win
-                    .window
-                    .fullscreen()
-                    .is_none()
-                    .then_some(winit::window::Fullscreen::Borderless(None));
-                self.win.window.set_fullscreen(mode);
+                if cfg!(target_os = "windows") && self.win.pre_fullscreen.is_some() {
+                    self.leave_fullscreen(true);
+                } else {
+                    self.win
+                        .set_window_fullscreen(self.win.window.fullscreen().is_none());
+                }
             }
             UiAction::PrintPage => {
                 self.shared
@@ -5786,7 +5787,41 @@ impl WinState {
         self.sync_extensions(registry);
     }
 
+    fn set_window_fullscreen(&mut self, active: bool) {
+        // Une vidéo dans une fenêtre déjà en plein écran doit laisser intact
+        // le placement mémorisé par winit jusqu'à la sortie du plein écran fenêtre.
+        if self.window.fullscreen().is_some() == active {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if active {
+            // Tant que la fenêtre est maximisée, WM_NCCALCSIZE de winit
+            // limite la zone cliente à rcWork, qui exclut la barre des tâches.
+            self.maximize_on_fullscreen_exit = self.window.is_maximized();
+            if self.maximize_on_fullscreen_exit {
+                self.window.set_maximized(false);
+            }
+            imagine_platform::set_fullscreen_frame(&self.window, true);
+            self.chrome_backdrop_supported = false;
+        }
+        self.window
+            .set_fullscreen(active.then_some(winit::window::Fullscreen::Borderless(None)));
+        #[cfg(target_os = "windows")]
+        if !active {
+            imagine_platform::set_fullscreen_frame(&self.window, false);
+            if std::mem::take(&mut self.maximize_on_fullscreen_exit) {
+                self.window.set_maximized(true);
+            }
+            self.apply_chrome_translucency();
+        }
+    }
+
     fn apply_chrome_translucency(&mut self) {
+        // Un changement de thème ne doit pas rétablir les marges DWM sur la vidéo.
+        #[cfg(target_os = "windows")]
+        if self.ui.content_fullscreen || self.window.fullscreen().is_some() {
+            return;
+        }
         self.chrome_backdrop_supported = imagine_platform::set_window_translucent(
             &self.window,
             self.ui.onboarding.is_none() && self.browser.settings.chrome_translucent,

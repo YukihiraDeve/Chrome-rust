@@ -484,6 +484,35 @@ fn frame_resize_hit(hwnd: HWND, lparam: LPARAM) -> Option<LRESULT> {
     } as isize))
 }
 
+/// L'ombre des fenêtres sans décorations décale la zone cliente de winit
+/// d'un pixel dans WM_NCCALCSIZE. La retirer avant de passer en plein écran.
+/// À la sortie, le fond et ses marges sont réappliqués selon les réglages.
+pub fn set_fullscreen_frame(window: &Window, active: bool) {
+    use winit::platform::windows::{Color, CornerPreference, WindowExtWindows};
+    window.set_undecorated_shadow(!active);
+    window.set_border_color((!active).then_some(Color::SYSTEM_DEFAULT));
+    window.set_corner_preference(if active {
+        CornerPreference::DoNotRound
+    } else {
+        CornerPreference::Default
+    });
+    if active {
+        if let Some(hwnd) = window_hwnd(window) {
+            // SAFETY: fenêtre principale valide sur le thread UI, marges nulles.
+            unsafe {
+                let backdrop = DWMSBT_NONE;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    std::ptr::from_ref(&backdrop).cast(),
+                    std::mem::size_of_val(&backdrop) as u32,
+                );
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+            }
+        }
+    }
+}
+
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
     let Some(hwnd) = window_hwnd(window) else {
         return false;

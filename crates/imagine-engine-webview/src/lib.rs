@@ -93,6 +93,31 @@ fn to_wry_rect(b: Rect) -> wry::Rect {
     }
 }
 
+// Lors d'un changement d'écran, la vue enfant peut encore avoir l'ancien DPI.
+// En plein écran, la taille du client parent est déjà en pixels physiques.
+#[cfg(any(target_os = "windows", test))]
+fn fullscreen_rect(size: wry::dpi::PhysicalSize<u32>) -> wry::Rect {
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+        size: size.into(),
+    }
+}
+
+// Convertir les bords avec le DPI du parent, y compris au retour du plein
+// écran. Deux panneaux adjacents partagent ainsi le même bord arrondi.
+#[cfg(any(target_os = "windows", test))]
+fn physical_pane_rect(bounds: Rect, scale: f64) -> wry::Rect {
+    let px = |value: f32| (f64::from(value) * scale).round() as i32;
+    let x = px(bounds.x);
+    let y = px(bounds.y);
+    let width = px(bounds.x + bounds.width).saturating_sub(x).max(1) as u32;
+    let height = px(bounds.y + bounds.height).saturating_sub(y).max(1) as u32;
+    wry::Rect {
+        position: wry::dpi::PhysicalPosition::new(x, y).into(),
+        size: wry::dpi::PhysicalSize::new(width, height).into(),
+    }
+}
+
 fn other<E: std::fmt::Display>(e: E) -> EngineError {
     EngineError::Other(e.to_string())
 }
@@ -699,6 +724,8 @@ impl WebViewHub {
             cookie_rules: Rc::new(Default::default()),
             bounds,
             bounds_dirty: false,
+            #[cfg(target_os = "windows")]
+            pane_pixels: None,
             visible: true,
             content_fullscreen: false,
             pip_floating,
@@ -1131,6 +1158,8 @@ pub struct WebViewTabRenderer {
     cookie_rules: Rc<CookieRules>,
     bounds: Rect,
     bounds_dirty: bool,
+    #[cfg(target_os = "windows")]
+    pane_pixels: Option<wry::Rect>,
     visible: bool,
     content_fullscreen: bool,
     pip_floating: Rc<Cell<bool>>,
@@ -1217,6 +1246,13 @@ impl WebViewTabRenderer {
             return;
         }
         self.content_fullscreen = active;
+        #[cfg(target_os = "windows")]
+        {
+            self.pane_pixels = None;
+            // À la sortie, le rectangle logique en cache peut être identique
+            // à celui d'avant le plein écran, mais la vue a changé de taille.
+            self.bounds_dirty = true;
+        }
         #[cfg(target_os = "macos")]
         if !active && self.reattach_view.is_none() {
             self.bounds_dirty = true;
@@ -1226,6 +1262,38 @@ impl WebViewTabRenderer {
 
     pub fn is_content_fullscreen(&self) -> bool {
         self.content_fullscreen
+    }
+
+    /// Sous Windows, le parent détermine les pixels, même si le DPI enfant est en retard.
+    pub fn set_pane_bounds(
+        &mut self,
+        bounds: Rect,
+        window: &winit::window::Window,
+    ) -> EngineResult<()> {
+        #[cfg(target_os = "windows")]
+        {
+            let pixels = if self.content_fullscreen {
+                let size = window.inner_size();
+                if size.width == 0 || size.height == 0 {
+                    return Ok(());
+                }
+                fullscreen_rect(size)
+            } else {
+                physical_pane_rect(bounds, window.scale_factor())
+            };
+            if self.bounds_dirty || self.pane_pixels != Some(pixels) {
+                self.webview.set_bounds(pixels).map_err(other)?;
+                self.pane_pixels = Some(pixels);
+                self.bounds_dirty = false;
+            }
+            self.bounds = bounds;
+            Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = window;
+            self.set_bounds(bounds)
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1470,6 +1538,10 @@ impl TabRenderer for WebViewTabRenderer {
     }
 
     fn set_bounds(&mut self, bounds: Rect) -> EngineResult<()> {
+        #[cfg(target_os = "windows")]
+        if self.pane_pixels.take().is_some() {
+            self.bounds_dirty = true;
+        }
         if self.bounds_dirty || bounds != self.bounds {
             #[cfg(target_os = "macos")]
             if self.content_fullscreen || self.reattach_view.is_some() {
@@ -2068,6 +2140,65 @@ mod tests {
         std::fs::write(dir.join("noext"), b"1").unwrap();
         assert_eq!(unique_download_path(&dir, "noext"), dir.join("noext (1)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fullscreen_uses_client_pixels_even_when_child_dpi_lags() {
+        use wry::dpi::{PhysicalPosition, PhysicalSize};
+        for (width, height, scale, child_scale) in [
+            (1919, 1079, 1.25, 1.0),
+            (2561, 1441, 1.5, 1.25),
+            (3840, 2160, 1.75, 2.0),
+        ] {
+            let client = PhysicalSize::new(width, height);
+            let logical = Rect {
+                width: (f64::from(width) / scale) as f32,
+                height: (f64::from(height) / scale) as f32,
+                ..Rect::default()
+            };
+            assert_ne!(
+                to_wry_rect(logical).size.to_physical::<u32>(child_scale),
+                client
+            );
+            let full = fullscreen_rect(client);
+            assert_eq!(full.size.to_physical::<u32>(child_scale), client);
+            assert_eq!(
+                full.position.to_physical::<i32>(child_scale),
+                PhysicalPosition::new(0, 0)
+            );
+        }
+    }
+
+    #[test]
+    fn restored_panes_follow_parent_dpi_and_share_rounded_edges() {
+        use wry::dpi::{PhysicalPosition, PhysicalSize};
+        let left = Rect {
+            x: 0.0,
+            y: 61.0,
+            width: 501.25,
+            height: 600.0,
+        };
+        let right = Rect {
+            x: left.width,
+            ..left
+        };
+        for scale in [1.25, 1.5, 1.75] {
+            let l = physical_pane_rect(left, scale);
+            let r = physical_pane_rect(right, scale);
+            let edge = (501.25_f64 * scale).round() as i32;
+            assert_eq!(
+                l.size.to_physical::<u32>(1.0),
+                PhysicalSize::new(edge as u32, (600.0 * scale) as u32)
+            );
+            assert_eq!(
+                r.position.to_physical::<i32>(1.0),
+                PhysicalPosition::new(edge, (61.0 * scale).round() as i32)
+            );
+            assert_eq!(
+                edge as u32 + r.size.to_physical::<u32>(1.0).width,
+                (1002.5 * scale).round() as u32
+            );
+        }
     }
 
     #[test]

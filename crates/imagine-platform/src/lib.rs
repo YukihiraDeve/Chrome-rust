@@ -14,6 +14,8 @@ mod window;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::set_fullscreen_frame;
 
 pub use drag::{poll_url_drag_result, start_url_drag, UrlDragOutcome};
 pub use floating::{

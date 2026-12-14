@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use crossbeam_channel::{Receiver, Sender};
 use imagine_core::extensions::InstalledExtension;
 use imagine_core::{
-    evaluate_memory_policy_with_visible, extract_monogram, AppSettings, BrowserState, EngineKind,
-    InternalPage, Lifecycle, MemoryAction, MemoryPolicy, MemoryPressure, PipCorner, Shortcut,
-    TabId, TabMeta, TabProtection,
+    evaluate_memory_policy_with_visible, extract_monogram, soft_budget_release_candidate,
+    soft_memory_budget_exceeded, AppSettings, BrowserState, EngineKind, InternalPage, Lifecycle,
+    MemoryAction, MemoryPolicy, MemoryPressure, PipCorner, Shortcut, TabId, TabMeta, TabProtection,
+    SOFT_MEMORY_SETTLE_MS,
 };
 use imagine_engine::{
     EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument, Rect, TabRenderer,
@@ -120,6 +121,8 @@ pub struct TabManager {
     failed_webviews: HashSet<TabId>,
     /// Extensions du profil normal, appliquées aux vues web non privées.
     extensions: Vec<InstalledExtension>,
+    /// Pas de nouvelle libération au seuil souple avant cet instant (mesures encore périmées).
+    soft_budget_settle_until_ms: u64,
 }
 
 /// Applique les extensions à une vue web vivante du profil normal ; jamais en navigation
@@ -194,6 +197,7 @@ impl TabManager {
             webview_events: HashMap::new(),
             focused_tabs: HashMap::new(),
             failed_webviews: HashSet::new(),
+            soft_budget_settle_until_ms: 0,
             extensions: Vec::new(),
         }
     }
@@ -668,7 +672,7 @@ impl TabManager {
                         apply_extensions_to(w, &self.extensions);
                         b.mark_tab_live(id);
                     }
-                    let _ = w.set_bounds(content);
+                    let _ = w.set_pane_bounds(content, window);
                     let _ = w.set_visible(!hide);
                 }
             }
@@ -926,12 +930,15 @@ impl TabManager {
     }
 
     /// Évalue le budget global en protégeant les onglets actifs de toutes les fenêtres.
+    /// Le total n’est fourni que lors du relevé périodique Windows. La création
+    /// d’une vue ne doit jamais relancer une hibernation sur un relevé périmé.
     pub fn memory_actions<'a>(
-        &self,
+        &mut self,
         browsers: impl IntoIterator<Item = &'a mut BrowserState>,
         now: u64,
         pressure: MemoryPressure,
         web_bytes: u64,
+        fresh_total_bytes: Option<u64>,
         policy: &MemoryPolicy,
     ) -> Vec<MemoryAction> {
         let webviews = self.live_webview_count().max(1) as u64;
@@ -952,7 +959,25 @@ impl TabManager {
             }
             visible_tabs.extend(visible);
         }
-        evaluate_memory_policy_with_visible(&tabs, &visible_tabs, now, pressure, policy)
+        let mut actions =
+            evaluate_memory_policy_with_visible(&tabs, &visible_tabs, now, pressure, policy);
+        // Une seule libération supplémentaire par délai de stabilisation. La politique
+        // normale (pression OS, plafond ou délai) garde toujours la priorité.
+        if now >= self.soft_budget_settle_until_ms
+            && fresh_total_bytes.is_some_and(|total| soft_memory_budget_exceeded(total, web_bytes))
+            && !actions
+                .iter()
+                .any(|a| matches!(a, MemoryAction::Hibernate(_)))
+        {
+            if let Some(id) =
+                soft_budget_release_candidate(&tabs, &visible_tabs, now, pressure, policy)
+            {
+                actions.retain(|a| *a != MemoryAction::Throttle(id));
+                actions.push(MemoryAction::Hibernate(id));
+                self.soft_budget_settle_until_ms = now.saturating_add(SOFT_MEMORY_SETTLE_MS);
+            }
+        }
+        actions
     }
 
     pub fn apply_memory_action(&mut self, b: &mut BrowserState, action: MemoryAction) -> bool {
@@ -1714,6 +1739,63 @@ mod tests {
     }
 
     #[test]
+    fn soft_budget_needs_a_fresh_sample_and_waits_for_memory_to_settle() {
+        let mut b = BrowserState::new_empty_with_id_base(1);
+        let background = b.open_url_in_new_tab("https://a.example", 0);
+        let active = b.open_url_in_new_tab("https://b.example", 0);
+        let mut manager = manager_with_reader(active);
+        let mut evaluate = |now, total| {
+            manager.memory_actions(
+                [&mut b],
+                now,
+                MemoryPressure::Normal,
+                900 << 20,
+                total,
+                &MemoryPolicy::default(),
+            )
+        };
+        let high = Some(1500 << 20);
+        let throttle = [MemoryAction::Throttle(background)];
+        let hibernate = [MemoryAction::Hibernate(background)];
+        assert_eq!(evaluate(11_000, None), throttle);
+        assert_eq!(evaluate(12_000, Some(1000 << 20)), throttle);
+        assert_eq!(evaluate(13_000, high), hibernate);
+        // Le même état est délibérément présenté à nouveau sans exécuter les actions.
+        assert_eq!(evaluate(13_000 + SOFT_MEMORY_SETTLE_MS - 1, high), throttle);
+        assert_eq!(evaluate(13_000 + SOFT_MEMORY_SETTLE_MS, high), hibernate);
+    }
+
+    #[test]
+    fn soft_budget_does_not_add_to_normal_hibernations_or_touch_visible_windows() {
+        let mut first = BrowserState::new_empty_with_id_base(1);
+        let oldest = first.open_url_in_new_tab("https://a.example", 0);
+        let other = first.open_url_in_new_tab("https://b.example", 90_000);
+        let active = first.open_url_in_new_tab("https://c.example", 90_000);
+        let mut second = BrowserState::new_empty_with_id_base(100);
+        second.open_url_in_new_tab("https://d.example", 0);
+        let mut manager = manager_with_reader(active);
+        let policy = MemoryPolicy {
+            max_live_webviews: 4,
+            ..MemoryPolicy::default()
+        };
+        let actions = manager.memory_actions(
+            [&mut first, &mut second],
+            125_000,
+            MemoryPressure::Normal,
+            1200 << 20,
+            Some(1500 << 20),
+            &policy,
+        );
+        assert_eq!(
+            actions,
+            [
+                MemoryAction::Throttle(other),
+                MemoryAction::Hibernate(oldest)
+            ]
+        );
+    }
+
+    #[test]
     fn memory_budget_keeps_all_windows_active_even_under_critical_pressure() {
         let mut first = BrowserState::with_id_base(1, 0);
         let background = first.open_url_in_new_tab("https://a.com", 0);
@@ -1724,9 +1806,16 @@ mod tests {
             max_live_webviews: 1,
             ..MemoryPolicy::default()
         };
-        let m = manager_with_reader(active);
+        let mut m = manager_with_reader(active);
         for pressure in [MemoryPressure::Normal, MemoryPressure::Critical] {
-            let actions = m.memory_actions([&mut first, &mut second], 11_000, pressure, 0, &policy);
+            let actions = m.memory_actions(
+                [&mut first, &mut second],
+                11_000,
+                pressure,
+                0,
+                None,
+                &policy,
+            );
             let expected = if pressure == MemoryPressure::Critical {
                 MemoryAction::Hibernate(background)
             } else {
@@ -1750,6 +1839,7 @@ mod tests {
             200_000,
             MemoryPressure::Critical,
             0,
+            None,
             &MemoryPolicy::default(),
         );
         assert_eq!(actions, [MemoryAction::Hibernate(ids[4])]);

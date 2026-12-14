@@ -15,8 +15,8 @@ pub use input::{
     split_display_url, DisplayUrl, InputIntent,
 };
 pub use memory::{
-    evaluate_memory_policy, evaluate_memory_policy_with_visible, MemoryAction, MemoryPolicy,
-    MemoryPressure,
+    evaluate_memory_policy, evaluate_memory_policy_with_visible, soft_budget_release_candidate,
+    soft_memory_budget_exceeded, MemoryAction, MemoryPolicy, MemoryPressure, SOFT_MEMORY_SETTLE_MS,
 };
 pub use split::{
     apply_divider_drag, clamp_ratios, compute_split_geometry, equalize_ratios, snap_ratio,
