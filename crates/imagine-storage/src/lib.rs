@@ -5,19 +5,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use imagine_core::extensions::{
+    validate_installation, ExtensionManifest, InstalledExtension, MAX_MANIFEST_BYTES,
+};
 use imagine_core::password_site::PasswordSite;
 use imagine_core::{
     classify_input, default_shortcuts, extract_origin, AppSettings, Bookmark, BookmarkFolder,
     DetectedBrowser, EngineKind, ImportReport, ImportedCookie, InputIntent, PasswordMeta,
-    RecentSearch, Shortcut, SplitLayout, BOOKMARKS_BAR_FOLDER_ID,
-    OTHER_BOOKMARKS_FOLDER_ID,
+    RecentSearch, Shortcut, SplitLayout, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+pub mod catalog;
 pub mod import;
 pub mod vault;
+pub mod webextensions;
 pub use import::{
     detect_installed_browsers, import_chromium_bookmarks, import_chromium_history,
     import_safari_history, ImportSelection,
@@ -299,7 +303,10 @@ fn is_search_query(query: &str) -> bool {
     !query.is_empty()
         && query.chars().count() <= 200
         && !query.to_ascii_lowercase().starts_with("imagine://")
-        && matches!(classify_input(query.trim_end_matches('.')), InputIntent::Search { .. })
+        && matches!(
+            classify_input(query.trim_end_matches('.')),
+            InputIntent::Search { .. }
+        )
 }
 
 /// Extrait la requête d'une page de résultats reconnue.
@@ -315,19 +322,29 @@ pub fn extract_search_query_from_url(url: &str) -> Option<String> {
     let host = host.strip_prefix("www.").unwrap_or(&host);
     let supported = match host {
         "bing.com" | "ecosia.org" => path == "search",
-        "duckduckgo.com" | "start.duckduckgo.com" | "html.duckduckgo.com" =>
-            matches!(path, "" | "html"),
+        "duckduckgo.com" | "start.duckduckgo.com" | "html.duckduckgo.com" => {
+            matches!(path, "" | "html")
+        }
         "qwant.com" => matches!(path, "" | "search"),
-        _ => path == "search" && host.strip_prefix("google.").is_some_and(|suffix| {
-            suffix == "com" || is_country_code(suffix)
-                || suffix.strip_prefix("co.").or_else(|| suffix.strip_prefix("com."))
-                    .is_some_and(is_country_code)
-        }),
+        _ => {
+            path == "search"
+                && host.strip_prefix("google.").is_some_and(|suffix| {
+                    suffix == "com"
+                        || is_country_code(suffix)
+                        || suffix
+                            .strip_prefix("co.")
+                            .or_else(|| suffix.strip_prefix("com."))
+                            .is_some_and(is_country_code)
+                })
+        }
     };
     if !supported {
         return None;
     }
-    let (_, value) = params.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == "q")?;
+    let (_, value) = params
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == "q")?;
     let mut bytes = value.bytes();
     let mut decoded = Vec::with_capacity(value.len());
     while let Some(byte) = bytes.next() {
@@ -373,7 +390,12 @@ fn seed_recent_searches(tx: &Transaction<'_>) -> StorageResult<()> {
             continue;
         }
         seen.insert(norm.clone());
-        write.execute(params![query, norm, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?])?;
+        write.execute(params![
+            query,
+            norm,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?
+        ])?;
         if seen.len() == MAX_RECENT_SEARCHES as usize {
             break;
         }
@@ -601,6 +623,84 @@ pub fn related_password_hosts(origin_or_url: &str) -> Vec<String> {
     PasswordSite::parse(origin_or_url).map_or_else(Vec::new, |site| site.related_hosts())
 }
 
+const EXTENSIONS_DIR: &str = "extensions";
+const EXTENSIONS_FILE: &str = "installed.json";
+/// Borne du fichier des extensions installées (20 manifestes de 64 Kio au plus, indentés).
+const MAX_EXTENSIONS_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+enum ReadError {
+    Missing,
+    Other(String),
+}
+
+/// Lit un fichier ordinaire en refusant d'allouer plus de `max` octets.
+fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>, ReadError> {
+    use std::io::Read;
+
+    let file = fs::File::open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ReadError::Missing,
+        _ => ReadError::Other(e.to_string()),
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ReadError::Other(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ReadError::Other(
+            "ce n'est pas un fichier ordinaire".to_string(),
+        ));
+    }
+    if meta.len() > max {
+        return Err(ReadError::Other(format!(
+            "fichier trop volumineux (plus de {} Kio)",
+            max / 1024
+        )));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ReadError::Other(e.to_string()))?;
+    if bytes.len() as u64 > max {
+        return Err(ReadError::Other(format!(
+            "fichier trop volumineux (plus de {} Kio)",
+            max / 1024
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Écriture atomique durable : fichier temporaire synchronisé puis renommage.
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{name}.{}.{id}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dir.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Lit et valide un manifeste `.imagine-ext` (JSON, 64 Kio au plus, vérifié avant lecture).
+pub fn read_extension_manifest(path: &Path) -> Result<ExtensionManifest, String> {
+    let bytes = match read_bounded(path, MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Missing) => return Err("fichier d'extension introuvable".to_string()),
+        Err(ReadError::Other(e)) => return Err(format!("fichier d'extension illisible : {e}")),
+    };
+    let manifest: ExtensionManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("manifeste d'extension invalide : {e}"))?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
 impl Storage {
     pub fn open_default() -> StorageResult<Self> {
         let dir = dirs::data_local_dir()
@@ -682,7 +782,9 @@ impl Storage {
 
     /// Rejoue les pages disponibles du WAL sans attendre les lecteurs concurrents.
     pub fn checkpoint(&self) -> StorageResult<()> {
-        Ok(self.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?)
+        Ok(self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?)
     }
 
     fn checkpoint_after_write(&self) {
@@ -819,7 +921,11 @@ impl Storage {
         Ok(())
     }
 
-    pub fn search_recent_queries(&self, prefix: &str, limit: usize) -> StorageResult<Vec<RecentSearch>> {
+    pub fn search_recent_queries(
+        &self,
+        prefix: &str,
+        limit: usize,
+    ) -> StorageResult<Vec<RecentSearch>> {
         let norm = normalize_search_query(prefix);
         let limit = limit.min(MAX_RECENT_SEARCHES as usize) as i64;
         let order = if norm.is_empty() {
@@ -840,11 +946,13 @@ impl Storage {
              last_used_ms DESC, id DESC LIMIT ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![norm, limit], |r| Ok(RecentSearch {
-            query: r.get(0)?,
-            search_count: r.get(1)?,
-            last_used_ms: r.get::<_, i64>(2)?.max(0) as u64,
-        }))?;
+        let rows = stmt.query_map(params![norm, limit], |r| {
+            Ok(RecentSearch {
+                query: r.get(0)?,
+                search_count: r.get(1)?,
+                last_used_ms: r.get::<_, i64>(2)?.max(0) as u64,
+            })
+        })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -1350,6 +1458,59 @@ impl Storage {
         Ok(())
     }
 
+    // ---------- Extensions déclaratives ----------
+
+    /// Liste des extensions installées. Une absence de fichier donne une liste vide ;
+    /// un stockage illisible ou invalide renvoie une erreur (l'appelant ne doit alors
+    /// pas le réécrire au démarrage).
+    pub fn load_extensions(&self) -> Result<Vec<InstalledExtension>, String> {
+        let Some(path) = self.extensions_path() else {
+            return Ok(Vec::new());
+        };
+        let bytes = match read_bounded(&path, MAX_EXTENSIONS_FILE_BYTES) {
+            Ok(bytes) => bytes,
+            Err(ReadError::Missing) => return Ok(Vec::new()),
+            Err(ReadError::Other(e)) => {
+                return Err(format!("stockage des extensions illisible : {e}"))
+            }
+        };
+        let items: Vec<InstalledExtension> = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("stockage des extensions invalide : {e}"))?;
+        validate_installation(&items)
+            .map_err(|e| format!("stockage des extensions invalide : {e}"))?;
+        Ok(items)
+    }
+
+    /// Enregistre la liste (validée) dans `extensions/installed.json`, hors des fichiers du
+    /// profil, par écriture atomique. Un fichier existant illisible est d'abord sauvegardé
+    /// en `installed.json.illisible`.
+    pub fn save_extensions(&self, items: &[InstalledExtension]) -> Result<(), String> {
+        validate_installation(items)?;
+        let Some(path) = self.extensions_path() else {
+            return Ok(());
+        };
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err("chemin de stockage des extensions invalide".to_string());
+        };
+        let bytes = serde_json::to_vec_pretty(items).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir).map_err(|e| format!("création du dossier des extensions : {e}"))?;
+        if path.exists() && self.load_extensions().is_err() {
+            let backup = dir.join(format!("{name}.illisible"));
+            if !backup.exists() {
+                fs::copy(&path, &backup)
+                    .map_err(|e| format!("sauvegarde du stockage illisible : {e}"))?;
+            }
+        }
+        write_atomic(dir, name, &bytes).map_err(|e| format!("écriture des extensions : {e}"))
+    }
+
+    fn extensions_path(&self) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .map(|dir| dir.join(EXTENSIONS_DIR).join(EXTENSIONS_FILE))
+    }
+
     pub fn load_settings(&self) -> AppSettings {
         self.read_json("settings.json").unwrap_or_default()
     }
@@ -1419,7 +1580,11 @@ impl Storage {
 }
 
 /// Importe le profil détecté et consolide les écritures disponibles du journal WAL.
-pub fn import_browser_profile(storage: &Storage, browser: &DetectedBrowser, now_ms: u64) -> ImportReport {
+pub fn import_browser_profile(
+    storage: &Storage,
+    browser: &DetectedBrowser,
+    now_ms: u64,
+) -> ImportReport {
     let report = import::import_browser_profile(storage, browser, now_ms);
     storage.checkpoint_after_write();
     report
@@ -1516,10 +1681,12 @@ mod tests {
         let mut valid = Vec::new();
         let mut invalid_count = 0;
         {
-            let mut insert = tx.prepare(
-                "INSERT INTO history(id, url, title, visit_count, last_visited_ms)
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO history(id, url, title, visit_count, last_visited_ms)
                  VALUES (?1, ?2, ?3, 1, 0)",
-            ).unwrap();
+                )
+                .unwrap();
             for id in std::iter::once(i64::MIN).chain(1..=2105).chain([i64::MAX]) {
                 let keep = id % 2 == 0 && id != i64::MIN;
                 let (url, title) = if keep {
@@ -1536,8 +1703,12 @@ mod tests {
 
         assert_eq!(storage.purge_unrecordable_history().unwrap(), invalid_count);
         assert_eq!(storage.purge_unrecordable_history().unwrap(), 0);
-        let mut remaining: Vec<_> = storage.recent_history(2200).unwrap().into_iter()
-            .map(|entry| entry.id).collect();
+        let mut remaining: Vec<_> = storage
+            .recent_history(2200)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
         remaining.sort_unstable();
         assert_eq!(remaining, valid);
         assert!(storage.search_history("Pollution", 10).unwrap().is_empty());
@@ -1606,17 +1777,41 @@ mod tests {
     #[test]
     fn recent_searches_normalize_and_keep_the_latest_form() {
         let s = Storage::open_in_memory().unwrap();
-        for (i, query) in ["meteo  PARIS", " Météo Paris ", "méte\u{301}o\tParis", "météo paris"].into_iter().enumerate() {
+        for (i, query) in [
+            "meteo  PARIS",
+            " Météo Paris ",
+            "méte\u{301}o\tParis",
+            "météo paris",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             s.record_search_query(query, i as u64 + 1).unwrap();
         }
-        for query in ["", " ", "https://example.com", "http://example.fr", "example.fr", "IMAGINE://settings", &"é".repeat(201)] {
+        for query in [
+            "",
+            " ",
+            "https://example.com",
+            "http://example.fr",
+            "example.fr",
+            "IMAGINE://settings",
+            &"é".repeat(201),
+        ] {
             s.record_search_query(query, 100).unwrap();
         }
-        assert_eq!(normalize_search_query(" Œuf À CÔTÉ\tdu jardin "), "oeuf a cote du jardin");
+        assert_eq!(
+            normalize_search_query(" Œuf À CÔTÉ\tdu jardin "),
+            "oeuf a cote du jardin"
+        );
         assert_eq!(s.search_recent_queries("", 10).unwrap().len(), 1);
-        assert_eq!(s.search_recent_queries("meteo", 6).unwrap(), [RecentSearch {
-            query: "météo paris".into(), search_count: 4, last_used_ms: 4,
-        }]);
+        assert_eq!(
+            s.search_recent_queries("meteo", 6).unwrap(),
+            [RecentSearch {
+                query: "météo paris".into(),
+                search_count: 4,
+                last_used_ms: 4,
+            }]
+        );
         assert!(s.search_recent_queries("meteo%", 6).unwrap().is_empty());
     }
 
@@ -1635,11 +1830,23 @@ mod tests {
                 s.record_search_query(query, time).unwrap();
             }
         }
-        let queries = |prefix| s.search_recent_queries(prefix, 6).unwrap().into_iter()
-            .map(|entry| entry.query).collect::<Vec<_>>();
-        assert_eq!(queries("meteo"), [
-            "météo fréquente", "météo récente", "météo ancienne", "la météo", "thermométéo",
-        ]);
+        let queries = |prefix| {
+            s.search_recent_queries(prefix, 6)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.query)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            queries("meteo"),
+            [
+                "météo fréquente",
+                "météo récente",
+                "météo ancienne",
+                "la météo",
+                "thermométéo",
+            ]
+        );
         assert_eq!(queries("  ")[0], "thermométéo");
     }
 
@@ -1659,10 +1866,16 @@ mod tests {
     fn extracts_queries_from_supported_search_engines_only() {
         for engine in imagine_core::SearchEngineId::ALL {
             let query = "météo + soleil & ciel";
-            assert_eq!(extract_search_query_from_url(&engine.search_url(query)).as_deref(), Some(query));
+            assert_eq!(
+                extract_search_query_from_url(&engine.search_url(query)).as_deref(),
+                Some(query)
+            );
         }
         assert_eq!(
-            extract_search_query_from_url("https://www.google.co.uk/search?hl=fr&q=rust+wgpu#extra").as_deref(),
+            extract_search_query_from_url(
+                "https://www.google.co.uk/search?hl=fr&q=rust+wgpu#extra"
+            )
+            .as_deref(),
             Some("rust wgpu")
         );
         for url in [
@@ -1689,7 +1902,11 @@ mod tests {
                 ('https://example.com/?q=météo', '', 2, 20);",
         ).unwrap();
         let storage = Storage::init(conn, None).unwrap();
-        let expected = [RecentSearch { query: "Météo".into(), search_count: 4, last_used_ms: 10 }];
+        let expected = [RecentSearch {
+            query: "Météo".into(),
+            search_count: 4,
+            last_used_ms: 10,
+        }];
         assert_eq!(storage.search_recent_queries("", 6).unwrap(), expected);
         let storage = Storage::init(storage.conn, None).unwrap();
         assert_eq!(storage.search_recent_queries("", 6).unwrap(), expected);
@@ -1805,7 +2022,11 @@ mod tests {
             if let Some(layout) = layout {
                 json["layout"] = serde_json::json!(layout);
             }
-            fs::write(dir.join("settings.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+            fs::write(
+                dir.join("settings.json"),
+                serde_json::to_vec(&json).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 storage.load_settings(),
                 AppSettings {
@@ -1882,10 +2103,12 @@ mod tests {
             scroll_y: 12.5,
         };
         let first = SavedSession {
-            tabs: (0..5).map(|i| SavedTab {
-                url: format!("https://example.com/{i}"),
-                ..page.clone()
-            }).collect(),
+            tabs: (0..5)
+                .map(|i| SavedTab {
+                    url: format!("https://example.com/{i}"),
+                    ..page.clone()
+                })
+                .collect(),
             active_index: 3,
             split_groups: vec![
                 SavedSplitGroup {
@@ -1966,7 +2189,10 @@ mod tests {
         fs::write(dir.join("sessions.json"), legacy_windows.to_string()).unwrap();
         let restored = storage.load_windows_session().unwrap();
         assert_eq!(restored.focused, 1);
-        assert_eq!(restored.windows, [expected.windows[0].clone(), expected.windows[0].clone()]);
+        assert_eq!(
+            restored.windows,
+            [expected.windows[0].clone(), expected.windows[0].clone()]
+        );
 
         let memory = Storage::open_in_memory().unwrap();
         memory.save_windows_session(&expected).unwrap();
@@ -1981,6 +2207,217 @@ mod tests {
         let s = Storage::open_at(&d).unwrap();
         fs::write(d.join("session.json"), "{oops").unwrap();
         assert!(s.load_session().is_none());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn ext_item(id: &str, keyword: Option<&str>, enabled: bool) -> InstalledExtension {
+        use imagine_core::extensions::{HideRule, SearchShortcut};
+        InstalledExtension {
+            manifest: ExtensionManifest {
+                id: id.into(),
+                name: format!("Extension {id}"),
+                version: "1.0.0".into(),
+                description: String::new(),
+                theme: None,
+                accent: None,
+                search: keyword.map(|k| SearchShortcut {
+                    keyword: k.into(),
+                    url: "https://www.youtube.com/results?search_query=%s".into(),
+                }),
+                hide: vec![HideRule {
+                    origin: "https://www.youtube.com".into(),
+                    selectors: vec!["#related".into()],
+                }],
+            },
+            enabled,
+            catalog_sha256: None,
+        }
+    }
+
+    const MINIMAL_EXT: &str = r##"{"id":"youtube-zen","name":"YouTube Zen","version":"1.0.0","hide":[{"origin":"https://www.youtube.com","selectors":["#related"]}]}"##;
+
+    #[test]
+    fn read_extension_manifest_accepts_minimal_json() {
+        let d = tmpdir("ext-read");
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("zen.imagine-ext");
+        fs::write(&f, MINIMAL_EXT).unwrap();
+        let m = read_extension_manifest(&f).unwrap();
+        assert_eq!(m.id, "youtube-zen");
+        assert_eq!(m.hide[0].selectors, vec!["#related".to_string()]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_extension_manifest_rejects_bad_files() {
+        let d = tmpdir("ext-bad");
+        fs::create_dir_all(&d).unwrap();
+        let write = |name: &str, content: &[u8]| {
+            let f = d.join(name);
+            fs::write(&f, content).unwrap();
+            f
+        };
+        assert!(read_extension_manifest(&d.join("absent.imagine-ext"))
+            .unwrap_err()
+            .contains("introuvable"));
+        assert!(
+            read_extension_manifest(&d).is_err(),
+            "un dossier n'est pas un manifeste"
+        );
+        for (name, content) in [
+            ("empty", &b""[..]),
+            ("garbage", b"{oops"),
+            ("binary", &[0xff, 0xfe, 0x00, 0x01]),
+            ("bom", b"\xef\xbb\xbf{}"),
+            ("array", b"[]"),
+            ("unknown", br#"{"id":"ab","name":"X","version":"1.0.0","theme":"Dark","js":"x"}"#),
+            ("nothing", br#"{"id":"ab","name":"X","version":"1.0.0"}"#),
+            ("version", br#"{"id":"ab","name":"X","version":"1.0","theme":"Dark"}"#),
+            (
+                "evil-url",
+                br#"{"id":"ab","name":"X","version":"1.0.0","search":{"keyword":"yt","url":"https://www.youtube.com@evil.com/?q=%s"}}"#,
+            ),
+            (
+                "evil-origin",
+                br##"{"id":"ab","name":"X","version":"1.0.0","hide":[{"origin":"https://*.youtube.com","selectors":["#a"]}]}"##,
+            ),
+            (
+                "css",
+                br##"{"id":"ab","name":"X","version":"1.0.0","hide":[{"origin":"https://a.fr","selectors":["#a{display:none}"]}]}"##,
+            ),
+            ("color", br##"{"id":"ab","name":"X","version":"1.0.0","accent":"#ff0000"}"##),
+            ("control-name", b"{\"id\":\"ab\",\"name\":\"X\\u0007\",\"version\":\"1.0.0\",\"theme\":\"Dark\"}"),
+        ] {
+            let f = write(name, content);
+            assert!(read_extension_manifest(&f).is_err(), "{name}");
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn read_extension_manifest_is_bounded_to_64_kib() {
+        let d = tmpdir("ext-size");
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("big.imagine-ext");
+        let pad = |len: usize| {
+            let head = r#"{"id":"ab","name":"X","version":"1.0.0","theme":"Dark","description":""#;
+            let tail = r#""}"#;
+            format!("{head}{}{tail}", " ".repeat(len - head.len() - tail.len()))
+        };
+        // Juste à la limite : lu puis refusé pour une autre raison (description trop longue),
+        // jamais pour la taille.
+        fs::write(&f, pad(MAX_MANIFEST_BYTES as usize)).unwrap();
+        let e = read_extension_manifest(&f).unwrap_err();
+        assert!(!e.contains("volumineux"), "{e}");
+        fs::write(&f, pad(MAX_MANIFEST_BYTES as usize + 1)).unwrap();
+        let e = read_extension_manifest(&f).unwrap_err();
+        assert!(e.contains("volumineux"), "{e}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extensions_missing_file_gives_empty_list() {
+        let d = tmpdir("ext-missing");
+        let s = Storage::open_at(&d).unwrap();
+        assert_eq!(s.load_extensions().unwrap(), vec![]);
+        let mem = Storage::open_in_memory().unwrap();
+        assert_eq!(mem.load_extensions().unwrap(), vec![]);
+        mem.save_extensions(&[ext_item("ext-a", None, true)])
+            .unwrap();
+        assert_eq!(
+            mem.load_extensions().unwrap(),
+            vec![],
+            "pas de dossier : rien de persisté"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn extensions_roundtrip_in_separate_storage() {
+        let d = tmpdir("ext-roundtrip");
+        let s = Storage::open_at(&d).unwrap();
+        let items = vec![
+            ext_item("ext-a", Some("yt"), true),
+            ext_item("ext-b", Some("yt"), false),
+        ];
+        s.save_extensions(&items).unwrap();
+        assert!(d.join("extensions").join("installed.json").is_file());
+        assert!(
+            !d.join("settings.json").exists(),
+            "le profil n'est pas touché"
+        );
+        assert!(!d.join("session.json").exists());
+        let names: Vec<_> = fs::read_dir(d.join("extensions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["installed.json".to_string()],
+            "aucun temporaire laissé"
+        );
+        drop(s);
+        let s = Storage::open_at(&d).unwrap();
+        assert_eq!(s.load_extensions().unwrap(), items);
+        s.save_extensions(&[]).unwrap();
+        assert_eq!(s.load_extensions().unwrap(), vec![]);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn save_extensions_rejects_invalid_lists_without_writing() {
+        let d = tmpdir("ext-invalid-save");
+        let s = Storage::open_at(&d).unwrap();
+        let good = vec![ext_item("ext-a", Some("yt"), true)];
+        s.save_extensions(&good).unwrap();
+        let dup_id = vec![
+            ext_item("ext-a", None, true),
+            ext_item("ext-a", None, false),
+        ];
+        assert!(s.save_extensions(&dup_id).is_err());
+        let dup_kw = vec![
+            ext_item("ext-a", Some("yt"), true),
+            ext_item("ext-b", Some("yt"), true),
+        ];
+        assert!(s.save_extensions(&dup_kw).is_err());
+        let many: Vec<_> = (0..21)
+            .map(|i| ext_item(&format!("ext-{i}"), None, true))
+            .collect();
+        assert!(s.save_extensions(&many).is_err());
+        assert_eq!(s.load_extensions().unwrap(), good);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn unreadable_extensions_storage_is_reported_and_preserved() {
+        let d = tmpdir("ext-unreadable");
+        let s = Storage::open_at(&d).unwrap();
+        let dir = d.join("extensions");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("installed.json");
+        for content in [
+            "{oops".to_string(),
+            "{}".to_string(),
+            r#"[{"manifest":{"id":"ab","name":"X","version":"1.0.0","theme":"Dark"},"enabled":true,"x":1}]"#.to_string(),
+            r#"[{"manifest":{"id":"ab","name":"X","version":"nope","theme":"Dark"},"enabled":true}]"#.to_string(),
+            " ".repeat(2 * 1024 * 1024 + 1),
+        ] {
+            fs::write(&file, &content).unwrap();
+            assert!(s.load_extensions().is_err(), "{}", &content[..content.len().min(40)]);
+            assert_eq!(fs::read_to_string(&file).unwrap(), content, "la lecture ne modifie rien");
+        }
+        // Une écriture explicite sauvegarde d'abord le contenu illisible.
+        fs::write(&file, "{oops").unwrap();
+        s.save_extensions(&[ext_item("ext-a", None, true)]).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("installed.json.illisible")).unwrap(),
+            "{oops"
+        );
+        assert_eq!(s.load_extensions().unwrap().len(), 1);
+        // Un dossier à la place du fichier est une erreur, jamais une liste vide.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(s.load_extensions().is_err());
         let _ = fs::remove_dir_all(&d);
     }
 

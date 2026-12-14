@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-app"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
@@ -1554,16 +1554,17 @@ dependencies = [
 
 [[package]]
 name = "imagine-core"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "url",
 ]
 
 [[package]]
 name = "imagine-engine"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "imagine-core",
  "thiserror 2.0.21",
@@ -1571,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-engine-reader"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "crossbeam-channel",
  "html5ever",
@@ -1585,12 +1586,13 @@ dependencies = [
 
 [[package]]
 name = "imagine-engine-webview"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "block2 0.6.2",
  "crossbeam-channel",
  "imagine-core",
  "imagine-engine",
+ "imagine-storage",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -1600,6 +1602,8 @@ dependencies = [
  "serde_json",
  "tracing",
  "url",
+ "webview2-com",
+ "windows",
  "windows-sys 0.101.0",
  "winit",
  "wry",
@@ -1607,7 +1611,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-gpu"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "bytemuck",
  "glyphon",
@@ -1622,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-platform"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "block2 0.6.2",
  "dirs",
@@ -1641,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-search"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "crossbeam-channel",
  "imagine-core",
@@ -1655,7 +1659,7 @@ dependencies = [
 
 [[package]]
 name = "imagine-storage"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "chacha20poly1305",
  "dirs",
@@ -1663,12 +1667,13 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "imagine-ui"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "imagine-core",
  "imagine-engine",
@@ -4906,7 +4911,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.3.3"
+version = "0.5.3"
 dependencies = [
  "imagine-platform",
 ]

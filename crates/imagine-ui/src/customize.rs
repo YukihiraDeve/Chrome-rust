@@ -281,12 +281,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
     slider_track
 }
 
-pub(crate) fn draw_opacity_slider(
-    p: &mut Painter,
-    card: Rect,
-    opacity: u8,
-    enabled: bool,
-) -> Rect {
+pub(crate) fn draw_opacity_slider(p: &mut Painter, card: Rect, opacity: u8, enabled: bool) -> Rect {
     let pal = p.pal;
     p.bordered(card, pal.surface_alt, 10.0, pal.border);
 
@@ -302,9 +297,16 @@ pub(crate) fn draw_opacity_slider(
     if title_w >= 16.0 {
         p.text_ex(
             r(inner_x, card.y + 8.0, title_w, 18.0),
-            &truncate("Intensité de transparence", (title_w / 6.3).max(1.0) as usize),
+            &truncate(
+                "Intensité de transparence",
+                (title_w / 6.3).max(1.0) as usize,
+            ),
             12.0,
-            if enabled { pal.text_primary } else { pal.text_muted },
+            if enabled {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
             FontWeight::SemiBold,
             TextAlign::Left,
         );
@@ -359,7 +361,14 @@ pub(crate) fn draw_opacity_slider(
             Color::from_hex(0xFFFFFF),
             thumb_r,
         )
-        .with_border(if enabled { pal.accent } else { pal.border_strong }, 2.0)
+        .with_border(
+            if enabled {
+                pal.accent
+            } else {
+                pal.border_strong
+            },
+            2.0,
+        )
         .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.65), 6.0, 1.5),
     );
 
@@ -516,17 +525,33 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
             p.quad(preview, pal.surface_alt, 5.0);
             match mode {
                 LayoutMode::Compact => {
-                    let content = r(preview.x + 2.0, preview.y + 2.0, (preview.width - 4.0).max(0.0), preview.height - 4.0);
+                    let content = r(
+                        preview.x + 2.0,
+                        preview.y + 2.0,
+                        (preview.width - 4.0).max(0.0),
+                        preview.height - 4.0,
+                    );
                     p.quad(content, pal.content_bg, 3.0);
                     let max_pill_w = (preview.width - 8.0).max(0.0);
-                    let pill_w = (preview.width * 0.56).max(12.0_f32.min(max_pill_w)).min(max_pill_w);
+                    let pill_w = (preview.width * 0.56)
+                        .max(12.0_f32.min(max_pill_w))
+                        .min(max_pill_w);
                     if pill_w >= 4.0 {
                         let px = preview.x + (preview.width - pill_w) * 0.5;
-                        p.bordered(r(px, preview.y + 5.0, pill_w, 6.0), pal.surface, 3.0, pal.border_strong);
+                        p.bordered(
+                            r(px, preview.y + 5.0, pill_w, 6.0),
+                            pal.surface,
+                            3.0,
+                            pal.border_strong,
+                        );
                     }
                 }
                 LayoutMode::Horizontal => {
-                    p.quad(r(preview.x, preview.y, preview.width, 10.0), pal.border_strong, 3.0);
+                    p.quad(
+                        r(preview.x, preview.y, preview.width, 10.0),
+                        pal.border_strong,
+                        3.0,
+                    );
                     p.quad(
                         r(
                             preview.x + 4.0,
@@ -540,7 +565,11 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
                 }
                 LayoutMode::Vertical => {
                     let sidebar = 16.0_f32.min(preview.width / 3.5);
-                    p.quad(r(preview.x, preview.y, sidebar, preview.height), pal.border_strong, 3.0);
+                    p.quad(
+                        r(preview.x, preview.y, sidebar, preview.height),
+                        pal.border_strong,
+                        3.0,
+                    );
                     p.quad(
                         r(
                             preview.x + sidebar + 3.0,
@@ -561,7 +590,11 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
                 &truncate(mode.label(), (label_w / 6.2).max(1.0) as usize),
                 11.5,
                 pal.text_primary,
-                if selected { FontWeight::SemiBold } else { FontWeight::Regular },
+                if selected {
+                    FontWeight::SemiBold
+                } else {
+                    FontWeight::Regular
+                },
             );
         }
         p.hit(card, action);

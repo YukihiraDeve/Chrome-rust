@@ -64,7 +64,9 @@ use crate::window::{win_nchittest_resize, WINDOWS_RESIZE_BORDER};
 pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE};
-    use windows::Win32::Globalization::{GetUserDefaultLocaleName, ISpellCheckerFactory, SpellCheckerFactory};
+    use windows::Win32::Globalization::{
+        GetUserDefaultLocaleName, ISpellCheckerFactory, SpellCheckerFactory,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
@@ -108,11 +110,18 @@ pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>
             }
             let lang: Vec<_> = language.encode_utf16().chain([0]).collect();
             let lang = PCWSTR(lang.as_ptr());
-            if !factory.IsSupported(lang).is_ok_and(|supported| supported.as_bool()) {
+            if !factory
+                .IsSupported(lang)
+                .is_ok_and(|supported| supported.as_bool())
+            {
                 continue;
             }
-            let Ok(checker) = factory.CreateSpellChecker(lang) else { continue };
-            let Ok(errors) = checker.Check(text) else { continue };
+            let Ok(checker) = factory.CreateSpellChecker(lang) else {
+                continue;
+            };
+            let Ok(errors) = checker.Check(text) else {
+                continue;
+            };
             let mut error = None;
             let status = errors.Next(&mut error);
             if status == S_FALSE || (status.is_ok() && error.is_none()) {
@@ -130,7 +139,9 @@ pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>
             if suggestions.len() == max_suggestions {
                 break;
             }
-            let Ok(guesses) = checker.Suggest(text) else { continue };
+            let Ok(guesses) = checker.Suggest(text) else {
+                continue;
+            };
             while suggestions.len() < max_suggestions {
                 let mut next = [PWSTR::null()];
                 let status = guesses.Next(&mut next, None);
@@ -292,7 +303,11 @@ fn write_default_browser_registration(exe: &Path, mut write: impl FnMut(&str, &s
         "",
         &command,
     );
-    write(r"Software\Classes\ImagineHTML\shell\open\command", "", &command);
+    write(
+        r"Software\Classes\ImagineHTML\shell\open\command",
+        "",
+        &command,
+    );
 
     for (key, name, value) in [
         (CLIENT, "", "Imagine"),
@@ -721,11 +736,7 @@ pub fn bind_owner_floating_overlay(main: &Window, overlay: Option<&Window>) {
     }
 }
 
-pub fn set_floating_overlay_hit_regions(
-    overlay: &Window,
-    regions: &[FloatingRegion],
-    scale: f32,
-) {
+pub fn set_floating_overlay_hit_regions(overlay: &Window, regions: &[FloatingRegion], scale: f32) {
     let Some(hwnd) = window_hwnd(overlay) else {
         return;
     };
@@ -929,7 +940,10 @@ mod tests {
             r"Software\Clients\StartMenuInternet\Imagine\shell\open\command",
             r"Software\Classes\ImagineHTML\shell\open\command",
         ] {
-            assert_eq!(get(key, ""), r#""C:\Applications web\Imaginé.exe" --url "%1""#);
+            assert_eq!(
+                get(key, ""),
+                r#""C:\Applications web\Imaginé.exe" --url "%1""#
+            );
         }
     }
 }

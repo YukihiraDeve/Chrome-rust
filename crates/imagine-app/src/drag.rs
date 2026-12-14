@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use imagine_core::{Bookmark, BrowserState, SplitEdge, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
 use imagine_ui::layout::BOOKMARK_BAR_GAP;
-use imagine_ui::{BookmarkDragPreview, BookmarkDragSurface, FrameOutput, BOOKMARK_MANAGER_ROW_H};
+use imagine_ui::{
+    BookmarkDragPreview, BookmarkDragSurface, FrameOutput, PlatformChrome, BOOKMARK_MANAGER_ROW_H,
+};
 use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::window::Window;
 
@@ -13,10 +15,27 @@ pub const DETACH_MARGIN: f32 = 32.0;
 pub const TOP_DETACH_MARGIN: f32 = 56.0;
 pub const HORIZONTAL_REORDER_TOP_SLACK: f32 = 24.0;
 
+/// Politique : un glisser sur l'unique onglet déplace-t-il la fenêtre entière ?
+/// Windows uniquement ; sur macOS seul le fond libre de la barre déplace la fenêtre.
+/// Alt reste réservé au glisser d'URL.
+pub(super) fn promotes_single_tab_to_window_drag(
+    platform: PlatformChrome,
+    tab_count: usize,
+    alt: bool,
+) -> bool {
+    platform == PlatformChrome::Windows && tab_count == 1 && !alt
+}
+
 pub(super) enum DragKind {
     Tab(TabId),
-    UrlBadge { url: String, title: String },
-    Bookmark { preview: BookmarkDragPreview, tab: Option<TabId> },
+    UrlBadge {
+        url: String,
+        title: String,
+    },
+    Bookmark {
+        preview: BookmarkDragPreview,
+        tab: Option<TabId>,
+    },
 }
 
 pub(super) struct PointerDrag {
@@ -158,8 +177,10 @@ pub(super) fn classify_tab_drop(
     if let Some(index) = reorder {
         return Some(TabDrop::Reorder(index));
     }
-    if x < -DETACH_MARGIN || x > width + DETACH_MARGIN
-        || y < -TOP_DETACH_MARGIN || y > height + DETACH_MARGIN
+    if x < -DETACH_MARGIN
+        || x > width + DETACH_MARGIN
+        || y < -TOP_DETACH_MARGIN
+        || y > height + DETACH_MARGIN
     {
         return Some(TabDrop::Detach);
     }
@@ -182,15 +203,23 @@ pub(super) fn classify_tab_drop(
 }
 
 pub(super) fn split_partner(browser: &BrowserState, tab: TabId) -> Option<TabId> {
-    let eligible = |id| id != tab && browser.split_group_for_tab(id).is_none_or(|group| {
-        group.panes.len() < 4 && !group.panes.contains(&tab)
-    });
+    let eligible = |id| {
+        id != tab
+            && browser
+                .split_group_for_tab(id)
+                .is_none_or(|group| group.panes.len() < 4 && !group.panes.contains(&tab))
+    };
     if let Some(active) = browser.active_tab.filter(|&active| active != tab) {
         return Some(active);
     }
     let index = browser.tabs.iter().position(|meta| meta.id == tab)?;
-    browser.tabs.iter().enumerate().filter(|(_, meta)| eligible(meta.id))
-        .min_by_key(|(i, _)| i.abs_diff(index)).map(|(_, meta)| meta.id)
+    browser
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, meta)| eligible(meta.id))
+        .min_by_key(|(i, _)| i.abs_diff(index))
+        .map(|(_, meta)| meta.id)
 }
 
 /// Renvoie l'index dans la liste complète, en excluant l'onglet déplacé lors d'un réordonnancement.
@@ -242,35 +271,54 @@ impl<'a> BookmarkDropArea<'a> {
         match surface {
             BookmarkDragSurface::Bar => Self {
                 rows: &frame.bookmark_bar_rects,
-                folders: [&frame.bookmark_bar_folder_rects, &frame.manager_folder_rects],
+                folders: [
+                    &frame.bookmark_bar_folder_rects,
+                    &frame.manager_folder_rects,
+                ],
                 bounds: frame.bookmark_bar_drop_rect,
             },
             BookmarkDragSurface::Manager => Self {
                 rows: &frame.manager_bookmark_rects,
-                folders: [&frame.manager_folder_rects, &frame.bookmark_bar_folder_rects],
+                folders: [
+                    &frame.manager_folder_rects,
+                    &frame.bookmark_bar_folder_rects,
+                ],
                 bounds: frame.manager_bookmark_drop_rect,
             },
         }
     }
 
     pub fn target(&self, preview: &BookmarkDragPreview) -> Option<BookmarkDrop> {
-        if let Some((id, _)) = self.folders.into_iter().flatten().find(|(_, rect)| contains(*rect, preview.cursor)) {
+        if let Some((id, _)) = self
+            .folders
+            .into_iter()
+            .flatten()
+            .find(|(_, rect)| contains(*rect, preview.cursor))
+        {
             return Some(BookmarkDrop::Folder(*id));
         }
         if !contains(self.bounds, preview.cursor) {
             return None;
         }
-        let before = self.rows.iter().filter(|(id, _)| *id != preview.bookmark_id)
+        let before = self
+            .rows
+            .iter()
+            .filter(|(id, _)| *id != preview.bookmark_id)
             .take_while(|(_, rect)| match preview.surface {
                 BookmarkDragSurface::Bar => preview.cursor.0 >= rect.x + rect.width * 0.5,
                 BookmarkDragSurface::Manager => preview.cursor.1 >= rect.y + rect.height * 0.5,
-            }).count();
+            })
+            .count();
         Some(BookmarkDrop::Between(before))
     }
 }
 
 pub(super) fn bookmark_folder_id(bookmark: &Bookmark) -> i64 {
-    if bookmark.folder_id > 0 { bookmark.folder_id } else { BOOKMARKS_BAR_FOLDER_ID }
+    if bookmark.folder_id > 0 {
+        bookmark.folder_id
+    } else {
+        BOOKMARKS_BAR_FOLDER_ID
+    }
 }
 
 /// Traduit une case visible en index dans le dossier complet, après le retrait du favori.
@@ -286,12 +334,25 @@ pub(super) fn bookmark_storage_index(
     let from = rows.iter().position(|(id, _)| *id == dragged)?;
     let siblings = || bookmarks.iter().filter(|b| bookmark_folder_id(b) == folder);
     if from == target {
-        return siblings().position(|b| b.id == dragged).map(|index| (folder, index));
+        return siblings()
+            .position(|b| b.id == dragged)
+            .map(|index| (folder, index));
     }
-    let position = |id| siblings().filter(|b| b.id != dragged).position(|b| b.id == id);
-    let neighbor = |index: usize| rows.get(index + usize::from(index >= from)).map(|(id, _)| *id);
+    let position = |id| {
+        siblings()
+            .filter(|b| b.id != dragged)
+            .position(|b| b.id == id)
+    };
+    let neighbor = |index: usize| {
+        rows.get(index + usize::from(index >= from))
+            .map(|(id, _)| *id)
+    };
     let index = neighbor(target).and_then(position).or_else(|| {
-        target.checked_sub(1).and_then(neighbor).and_then(position).map(|index| index + 1)
+        target
+            .checked_sub(1)
+            .and_then(neighbor)
+            .and_then(position)
+            .map(|index| index + 1)
     })?;
     Some((folder, index))
 }
@@ -345,7 +406,11 @@ pub(super) struct ScreenPoint {
 
 fn desktop_scale(window: &Window) -> f64 {
     // AppKit expose des points globaux, Win32 des pixels globaux.
-    if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 }
+    if cfg!(target_os = "macos") {
+        window.scale_factor()
+    } else {
+        1.0
+    }
 }
 
 impl ScreenPoint {
@@ -362,15 +427,24 @@ impl ScreenPoint {
     }
 
     pub fn minus(self, (x, y): (f64, f64)) -> Self {
-        Self { x: self.x - x, y: self.y - y }
+        Self {
+            x: self.x - x,
+            y: self.y - y,
+        }
     }
 
     pub fn below(self, edge: Self) -> Self {
-        Self { y: self.y.max(edge.y), ..self }
+        Self {
+            y: self.y.max(edge.y),
+            ..self
+        }
     }
 
     pub fn right_of(self, edge: Self) -> Self {
-        Self { x: self.x.max(edge.x), ..self }
+        Self {
+            x: self.x.max(edge.x),
+            ..self
+        }
     }
 
     pub fn physical_position(self, window: &Window) -> PhysicalPosition<i32> {
@@ -378,7 +452,10 @@ impl ScreenPoint {
     }
 
     fn physical_position_at_scale(self, scale: f64) -> PhysicalPosition<i32> {
-        PhysicalPosition::new((self.x * scale).round() as i32, (self.y * scale).round() as i32)
+        PhysicalPosition::new(
+            (self.x * scale).round() as i32,
+            (self.y * scale).round() as i32,
+        )
     }
 
     pub fn window_position(self) -> Position {
@@ -490,14 +567,36 @@ mod tests {
         ];
         let folders = [(9, rect(0.0, 0.0, 34.0, 34.0))];
         for (surface, rows, end, forward, backward) in [
-            (BookmarkDragSurface::Bar, &bar_rows, (190.0, 14.0), (-44.0, 0.0), (68.0, 0.0)),
-            (BookmarkDragSurface::Manager, &manager_rows, (60.0, 118.0), (0.0, -43.0), (0.0, 43.0)),
+            (
+                BookmarkDragSurface::Bar,
+                &bar_rows,
+                (190.0, 14.0),
+                (-44.0, 0.0),
+                (68.0, 0.0),
+            ),
+            (
+                BookmarkDragSurface::Manager,
+                &manager_rows,
+                (60.0, 118.0),
+                (0.0, -43.0),
+                (0.0, 43.0),
+            ),
         ] {
-            let area = BookmarkDropArea { rows, folders: [&folders, &[]], bounds: rect(36.0, 2.0, 180.0, 130.0) };
+            let area = BookmarkDropArea {
+                rows,
+                folders: [&folders, &[]],
+                bounds: rect(36.0, 2.0, 180.0, 130.0),
+            };
             let mut preview = BookmarkDragPreview {
-                bookmark_id: 1, label: "A".into(), monogram: "A".into(), surface,
-                cursor: end, grab_offset: (0.0, 0.0), size: (rows[0].1.width, rows[0].1.height),
-                target_index: None, target_folder_drop: None,
+                bookmark_id: 1,
+                label: "A".into(),
+                monogram: "A".into(),
+                surface,
+                cursor: end,
+                grab_offset: (0.0, 0.0),
+                size: (rows[0].1.width, rows[0].1.height),
+                target_index: None,
+                target_folder_drop: None,
             };
             let target = area.target(&preview);
             assert_eq!(target, Some(BookmarkDrop::Between(2)));
@@ -521,7 +620,10 @@ mod tests {
             preview.cursor = (40.0, 10.0);
             let target = area.target(&preview);
             assert_eq!(target, Some(BookmarkDrop::Between(0)));
-            assert_eq!(bookmark_drag_offsets(rows, &preview, target), [(1, backward), (2, backward)].into());
+            assert_eq!(
+                bookmark_drag_offsets(rows, &preview, target),
+                [(1, backward), (2, backward)].into()
+            );
             preview.bookmark_id = 1;
             preview.cursor = (10.0, 10.0);
             let target = area.target(&preview);
@@ -530,7 +632,8 @@ mod tests {
             preview.cursor = (220.0, 14.0);
             assert_eq!(area.target(&preview), None);
 
-            let mut drag = PointerDrag::new(1, (0.0, 0.0), DragKind::Bookmark { preview, tab: None });
+            let mut drag =
+                PointerDrag::new(1, (0.0, 0.0), DragKind::Bookmark { preview, tab: None });
             drag.update_distance((6.0, 0.0));
             assert!(!drag.moved);
             drag.update_distance((6.1, 0.0));
@@ -540,19 +643,30 @@ mod tests {
 
     #[test]
     fn bookmark_target_indices_include_entries_hidden_by_search_or_overflow() {
-        let bookmarks: Vec<_> = (1..=5).map(|id| Bookmark {
-            id,
-            url: format!("https://example.org/{id}"),
-            title: id.to_string(),
-            folder: String::new(),
-            folder_id: if id == 5 { 9 } else { BOOKMARKS_BAR_FOLDER_ID },
-            created_at_ms: 0,
-            position: id - 1,
-        }).collect();
+        let bookmarks: Vec<_> = (1..=5)
+            .map(|id| Bookmark {
+                id,
+                url: format!("https://example.org/{id}"),
+                title: id.to_string(),
+                folder: String::new(),
+                folder_id: if id == 5 { 9 } else { BOOKMARKS_BAR_FOLDER_ID },
+                created_at_ms: 0,
+                position: id - 1,
+            })
+            .collect();
         let rows = [1, 3, 5].map(|id| (id, rect(0.0, 0.0, 40.0, 24.0)));
-        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 1, 1), Some((BOOKMARKS_BAR_FOLDER_ID, 2)));
-        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 0), Some((BOOKMARKS_BAR_FOLDER_ID, 0)));
-        assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 1), Some((BOOKMARKS_BAR_FOLDER_ID, 2)));
+        assert_eq!(
+            bookmark_storage_index(&bookmarks, &rows, 1, 1),
+            Some((BOOKMARKS_BAR_FOLDER_ID, 2))
+        );
+        assert_eq!(
+            bookmark_storage_index(&bookmarks, &rows, 3, 0),
+            Some((BOOKMARKS_BAR_FOLDER_ID, 0))
+        );
+        assert_eq!(
+            bookmark_storage_index(&bookmarks, &rows, 3, 1),
+            Some((BOOKMARKS_BAR_FOLDER_ID, 2))
+        );
         assert_eq!(bookmark_storage_index(&bookmarks, &rows, 3, 2), None);
     }
 
@@ -674,14 +788,23 @@ mod tests {
         assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
         assert_eq!(live.last_applied_pos, PhysicalPosition::new(208, 156));
 
-        live.follow(ScreenPoint { x: 124.125, y: 90.125 });
+        live.follow(ScreenPoint {
+            x: 124.125,
+            y: 90.125,
+        });
         apply(&mut live);
         assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
 
         let edge = ScreenPoint { x: 116.0, y: 96.0 };
         live.target_pos = live.target_pos.below(edge);
         apply(&mut live);
-        assert_eq!(live.current_pos, ScreenPoint { x: 104.125, y: 96.0 });
+        assert_eq!(
+            live.current_pos,
+            ScreenPoint {
+                x: 104.125,
+                y: 96.0
+            }
+        );
 
         live.follow(cursor);
         live.target_pos = live.target_pos.right_of(edge);
@@ -691,18 +814,47 @@ mod tests {
         live.follow(cursor);
         apply(&mut live);
         assert_eq!(live.current_pos, ScreenPoint { x: 104.0, y: 78.0 });
-        assert_eq!(positions, [
-            PhysicalPosition::new(208, 156),
-            PhysicalPosition::new(208, 192),
-            PhysicalPosition::new(232, 156),
-            PhysicalPosition::new(208, 156),
-        ]);
+        assert_eq!(
+            positions,
+            [
+                PhysicalPosition::new(208, 156),
+                PhysicalPosition::new(208, 192),
+                PhysicalPosition::new(232, 156),
+                PhysicalPosition::new(208, 156),
+            ]
+        );
 
         live.target_pos = live.target_pos.below(edge);
         assert_eq!(live.cancel(), Some((1, 0)));
         assert_eq!(live.target_pos, cursor.minus(grab_offset));
     }
 
+    #[test]
+    fn only_windows_promotes_a_lone_tab_drag_to_a_window_drag() {
+        use imagine_ui::PlatformChrome::{MacOs, Windows};
+        // macOS : seul le fond libre de la barre déplace la fenêtre, jamais l'onglet unique.
+        assert!(!promotes_single_tab_to_window_drag(MacOs, 1, false));
+        assert!(!promotes_single_tab_to_window_drag(MacOs, 2, false));
+        assert!(!promotes_single_tab_to_window_drag(MacOs, 1, true));
+        // Windows : l'onglet unique déplace sa fenêtre, sauf avec Alt (glisser l'URL) ou plusieurs onglets.
+        assert!(promotes_single_tab_to_window_drag(Windows, 1, false));
+        assert!(!promotes_single_tab_to_window_drag(Windows, 1, true));
+        assert!(!promotes_single_tab_to_window_drag(Windows, 2, false));
+        assert!(!promotes_single_tab_to_window_drag(Windows, 0, false));
+    }
+
+    #[test]
+    fn lone_tab_drag_without_live_window_has_no_detach_target() {
+        // Sans fenêtre vivante (macOS), le relâchement ne doit jamais détacher le dernier onglet :
+        // la politique de promotion reste fermée et `tab_drop` filtre Detach si < 2 onglets.
+        use imagine_ui::PlatformChrome::MacOs;
+        let drag = PointerDrag::new(1, (42.5, 15.5), DragKind::Tab(TabId(1)));
+        assert!(drag.live_detached.is_none());
+        assert!(!promotes_single_tab_to_window_drag(MacOs, 1, false));
+    }
+
+    // Intention : comportement Windows (fenêtre à onglet unique suivie sous le curseur) ;
+    // sur macOS cette promotion est désactivée, voir `promotes_single_tab_to_window_drag`.
     #[test]
     fn single_tab_window_tracks_the_original_grab_and_restores_its_position() {
         let outer = PhysicalPosition::new(160, 136);
@@ -724,7 +876,11 @@ mod tests {
         drag.update_distance(bounds.local(threshold_cursor));
         assert!(drag.moved);
         let mut live = LiveDetachedWindow::for_single_tab_window(
-            drag.window_key, initial_pos, outer, threshold_cursor, grab_offset,
+            drag.window_key,
+            initial_pos,
+            outer,
+            threshold_cursor,
+            grab_offset,
         );
         assert_eq!(live.window_key, drag.window_key);
         assert_eq!(live.reattach_origin, None);
@@ -764,7 +920,10 @@ mod tests {
         ] {
             let point = ScreenPoint::from_global(global);
             assert_eq!(point.physical_position_at_scale(scale), physical);
-            assert_eq!(ScreenPoint::from_physical_position_at_scale(physical, scale), point);
+            assert_eq!(
+                ScreenPoint::from_physical_position_at_scale(physical, scale),
+                point
+            );
         }
     }
 
@@ -821,21 +980,45 @@ mod tests {
         let content = rect(0.0, 0.0, 200.0, 140.0);
         let tab_row_bottom = imagine_ui::layout::TAB_BAR_H;
         let at = |point, reorder| {
-            classify_tab_drop((200.0, 140.0), Some(content), tab_row_bottom, reorder, point)
+            classify_tab_drop(
+                (200.0, 140.0),
+                Some(content),
+                tab_row_bottom,
+                reorder,
+                point,
+            )
         };
         assert_eq!(at((185.0, 20.0), None), None);
         assert_eq!(at((215.0, 20.0), None), None);
         assert_eq!(at((100.0, 70.0), None), None);
         assert_eq!(at((185.0, 20.0), Some(2)), Some(TabDrop::Reorder(2)));
-        assert_eq!(at((152.0, tab_row_bottom), None), Some(TabDrop::Split(SplitEdge::Right)));
-        assert_eq!(at((48.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Left)));
-        assert_eq!(at((100.0, 105.0), None), Some(TabDrop::Split(SplitEdge::Bottom)));
+        assert_eq!(
+            at((152.0, tab_row_bottom), None),
+            Some(TabDrop::Split(SplitEdge::Right))
+        );
+        assert_eq!(
+            at((48.0, 70.0), None),
+            Some(TabDrop::Split(SplitEdge::Left))
+        );
+        assert_eq!(
+            at((100.0, 105.0), None),
+            Some(TabDrop::Split(SplitEdge::Bottom))
+        );
         assert_eq!(at((100.0, 97.0), None), None);
-        assert_eq!(at((100.0, 98.0), None), Some(TabDrop::Split(SplitEdge::Bottom)));
-        assert_eq!(at((64.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Left)));
+        assert_eq!(
+            at((100.0, 98.0), None),
+            Some(TabDrop::Split(SplitEdge::Bottom))
+        );
+        assert_eq!(
+            at((64.0, 70.0), None),
+            Some(TabDrop::Split(SplitEdge::Left))
+        );
         assert_eq!(at((65.0, 70.0), None), None);
         assert_eq!(at((135.0, 70.0), None), None);
-        assert_eq!(at((136.0, 70.0), None), Some(TabDrop::Split(SplitEdge::Right)));
+        assert_eq!(
+            at((136.0, 70.0), None),
+            Some(TabDrop::Split(SplitEdge::Right))
+        );
         assert_eq!(DETACH_MARGIN, 32.0);
     }
 

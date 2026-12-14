@@ -7,9 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use imagine_core::{classify_input, InputIntent, RecentSearch, SearchEngineId};
-use imagine_storage::{extract_search_query_from_url, normalize_search_query};
+use imagine_core::{classify_input, InputIntent, InternalPage, RecentSearch, SearchEngineId};
 pub use imagine_storage::HistoryEntry;
+use imagine_storage::{extract_search_query_from_url, normalize_search_query};
 
 const DEBOUNCE: Duration = Duration::from_millis(120);
 const GOOGLE_TIMEOUT_MS: u64 = 1500;
@@ -42,8 +42,12 @@ pub struct Suggestion {
 
 impl Suggestion {
     pub fn search_query(&self) -> Option<&str> {
-        (self.recent_search || matches!(self.kind, SuggestionKind::SearchGoogle | SuggestionKind::Autocomplete))
-            .then_some(&self.primary)
+        (self.recent_search
+            || matches!(
+                self.kind,
+                SuggestionKind::SearchGoogle | SuggestionKind::Autocomplete
+            ))
+        .then_some(&self.primary)
     }
 }
 
@@ -74,9 +78,17 @@ pub fn fetch_google_suggestions(query: &str, timeout_ms: u64) -> Result<Vec<Stri
         .build()
         .into();
     let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
-    let url = format!("https://suggestqueries.google.com/complete/search?client=firefox&hl=fr&q={encoded}");
-    let mut resp = agent.get(&url).call().map_err(|e| SearchError::Network(e.to_string()))?;
-    let body = resp.body_mut().read_to_string().map_err(|e| SearchError::Network(e.to_string()))?;
+    let url = format!(
+        "https://suggestqueries.google.com/complete/search?client=firefox&hl=fr&q={encoded}"
+    );
+    let mut resp = agent
+        .get(&url)
+        .call()
+        .map_err(|e| SearchError::Network(e.to_string()))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| SearchError::Network(e.to_string()))?;
     Ok(parse_google_suggestions_json(&body))
 }
 
@@ -93,7 +105,11 @@ fn history_suggestion(e: &HistoryEntry) -> Suggestion {
     Suggestion {
         kind: SuggestionKind::History,
         recent_search: false,
-        primary: if e.title.trim().is_empty() { short.clone() } else { e.title.clone() },
+        primary: if e.title.trim().is_empty() {
+            short.clone()
+        } else {
+            e.title.clone()
+        },
         secondary: Some(short.clone()),
         target_url: e.url.clone(),
         completion_text: short,
@@ -123,7 +139,10 @@ fn history_match(entry: &HistoryEntry, query: &str) -> u8 {
     let title = normalize_search_query(&entry.title);
     if title.starts_with(query) || url.starts_with(query) {
         2
-    } else if query.split_whitespace().all(|term| title.contains(term) || url.contains(term)) {
+    } else if query
+        .split_whitespace()
+        .all(|term| title.contains(term) || url.contains(term))
+    {
         1
     } else {
         0
@@ -151,15 +170,24 @@ pub fn rank_suggestions(
                 completion_text: shorten_display_url(&url),
                 target_url: url,
             },
-            InputIntent::Internal(page) => Suggestion {
-                kind: SuggestionKind::DirectUrl,
-                recent_search: false,
-                primary: q.to_owned(),
-                secondary: Some("Aller à l'adresse".into()),
-                target_url: page.url().to_owned(),
-                completion_text: page.url().to_owned(),
-            },
-            InputIntent::Search { .. } => search_suggestion(SuggestionKind::SearchGoogle, q, Some("Recherche Google")),
+            InputIntent::Internal(page) => {
+                let url = if InternalPage::is_catalog_alias(q) {
+                    q.trim().trim_end_matches('/').to_ascii_lowercase()
+                } else {
+                    page.url().to_owned()
+                };
+                Suggestion {
+                    kind: SuggestionKind::DirectUrl,
+                    recent_search: false,
+                    primary: q.to_owned(),
+                    secondary: Some("Aller à l'adresse".into()),
+                    completion_text: url.clone(),
+                    target_url: url,
+                }
+            }
+            InputIntent::Search { .. } => {
+                search_suggestion(SuggestionKind::SearchGoogle, q, Some("Recherche Google"))
+            }
         });
     }
 
@@ -170,47 +198,81 @@ pub fn rank_suggestions(
         if key.contains(&norm) && seen_queries.insert(key) {
             recent.push(Suggestion {
                 recent_search: true,
-                ..search_suggestion(SuggestionKind::History, &entry.query, Some("Recherche récente"))
+                ..search_suggestion(
+                    SuggestionKind::History,
+                    &entry.query,
+                    Some("Recherche récente"),
+                )
             });
         }
     }
     out.extend(recent.into_iter().take(if q.is_empty() { 3 } else { 4 }));
 
     let mut seen_google = seen_queries.clone();
-    let google: Vec<_> = google.iter().map(|g| g.trim()).filter(|g| {
-        let key = normalize_search_query(g);
-        !norm.is_empty() && key.starts_with(&norm) && seen_google.insert(key)
-    }).take(4).collect();
-
-    let newest_visit = history.iter().map(|entry| entry.last_visited_ms).max().unwrap_or(0);
-    let mut relevant_history: Vec<_> = history.iter().filter_map(|entry| {
-        let relevance = history_match(entry, &norm);
-        (relevance > 0).then(|| {
-            let age_days = (newest_visit - entry.last_visited_ms) as f64 / 86_400_000.0;
-            let score = if q.is_empty() { 0.0 } else {
-                6.0 / (1.0 + age_days / 30.0) + f64::from(entry.visit_count).ln_1p()
-            };
-            (relevance, score, entry)
+    let google: Vec<_> = google
+        .iter()
+        .map(|g| g.trim())
+        .filter(|g| {
+            let key = normalize_search_query(g);
+            !norm.is_empty() && key.starts_with(&norm) && seen_google.insert(key)
         })
-    }).collect();
+        .take(4)
+        .collect();
+
+    let newest_visit = history
+        .iter()
+        .map(|entry| entry.last_visited_ms)
+        .max()
+        .unwrap_or(0);
+    let mut relevant_history: Vec<_> = history
+        .iter()
+        .filter_map(|entry| {
+            let relevance = history_match(entry, &norm);
+            (relevance > 0).then(|| {
+                let age_days = (newest_visit - entry.last_visited_ms) as f64 / 86_400_000.0;
+                let score = if q.is_empty() {
+                    0.0
+                } else {
+                    6.0 / (1.0 + age_days / 30.0) + f64::from(entry.visit_count).ln_1p()
+                };
+                (relevance, score, entry)
+            })
+        })
+        .collect();
     relevant_history.sort_by(|(relevance_a, score_a, a), (relevance_b, score_b, b)| {
-        relevance_b.cmp(relevance_a)
+        relevance_b
+            .cmp(relevance_a)
             .then_with(|| score_b.total_cmp(score_a))
             .then_with(|| b.last_visited_ms.cmp(&a.last_visited_ms))
     });
-    let mut seen_urls: HashSet<_> = out.first()
+    let mut seen_urls: HashSet<_> = out
+        .first()
         .filter(|s| s.kind == SuggestionKind::DirectUrl)
         .map(|s| shorten_display_url(&s.target_url))
-        .into_iter().collect();
+        .into_iter()
+        .collect();
     let history_limit = if q.is_empty() { 5 } else { 3 };
     // Laisse une place à Google quand une suggestion complète la saisie.
-    let history_limit = history_limit.min(max_items.saturating_sub(out.len() + usize::from(!google.is_empty())));
-    out.extend(relevant_history.into_iter().map(|(_, _, entry)| entry).filter(|entry| {
-        !extract_search_query_from_url(&entry.url).is_some_and(|q| seen_queries.contains(&normalize_search_query(&q)))
-            && seen_urls.insert(shorten_display_url(&entry.url))
-    }).take(history_limit).map(history_suggestion));
+    let history_limit =
+        history_limit.min(max_items.saturating_sub(out.len() + usize::from(!google.is_empty())));
+    out.extend(
+        relevant_history
+            .into_iter()
+            .map(|(_, _, entry)| entry)
+            .filter(|entry| {
+                !extract_search_query_from_url(&entry.url)
+                    .is_some_and(|q| seen_queries.contains(&normalize_search_query(&q)))
+                    && seen_urls.insert(shorten_display_url(&entry.url))
+            })
+            .take(history_limit)
+            .map(history_suggestion),
+    );
 
-    out.extend(google.into_iter().map(|g| search_suggestion(SuggestionKind::Autocomplete, g, None)));
+    out.extend(
+        google
+            .into_iter()
+            .map(|g| search_suggestion(SuggestionKind::Autocomplete, g, None)),
+    );
     out.truncate(max_items);
     out
 }
@@ -244,11 +306,18 @@ impl OmniboxWorker {
         let (out_tx, out_rx) = crossbeam_channel::unbounded::<OmniboxUpdate>();
         let generation = Arc::new(AtomicU64::new(0));
         let (g, o) = (generation.clone(), out_tx.clone());
-        let spawned = thread::Builder::new().name("imagine-omnibox".into()).spawn(move || worker_loop(jobs_rx, o, g));
+        let spawned = thread::Builder::new()
+            .name("imagine-omnibox".into())
+            .spawn(move || worker_loop(jobs_rx, o, g));
         if let Err(e) = spawned {
             tracing::warn!("omnibox: thread non démarré : {e}");
         }
-        Self { jobs: Some(jobs_tx), out_tx, out_rx, generation }
+        Self {
+            jobs: Some(jobs_tx),
+            out_tx,
+            out_rx,
+            generation,
+        }
     }
 
     pub fn request(
@@ -267,7 +336,12 @@ impl OmniboxWorker {
         let q = query.trim();
         if google_enabled && q.chars().count() >= 2 && !q.contains("://") {
             if let Some(tx) = &self.jobs {
-                let _ = tx.send(Job { id, query, history: history_hits, recent_searches });
+                let _ = tx.send(Job {
+                    id,
+                    query,
+                    history: history_hits,
+                    recent_searches,
+                });
             }
         }
         id
@@ -310,7 +384,13 @@ fn worker_loop(jobs: Receiver<Job>, out: Sender<OmniboxUpdate>, generation: Arc<
         }
         let update = OmniboxUpdate {
             request_id: job.id,
-            suggestions: rank_suggestions(&job.query, &google, &job.history, &job.recent_searches, MAX_ITEMS),
+            suggestions: rank_suggestions(
+                &job.query,
+                &google,
+                &job.history,
+                &job.recent_searches,
+                MAX_ITEMS,
+            ),
             query: job.query,
         };
         if out.send(update).is_err() {
@@ -324,13 +404,22 @@ mod tests {
     use super::*;
 
     fn h(url: &str, title: &str) -> HistoryEntry {
-        HistoryEntry { id: 0, url: url.into(), title: title.into(), visit_count: 1, last_visited_ms: 0 }
+        HistoryEntry {
+            id: 0,
+            url: url.into(),
+            title: title.into(),
+            visit_count: 1,
+            last_visited_ms: 0,
+        }
     }
 
     #[test]
     fn parses_google_json() {
         let b = r#"["rus", ["rust", "", "rustc", "ruster"]]"#;
-        assert_eq!(parse_google_suggestions_json(b), vec!["rust", "rustc", "ruster"]);
+        assert_eq!(
+            parse_google_suggestions_json(b),
+            vec!["rust", "rustc", "ruster"]
+        );
         let b = ")]}'\n[\"a\", [\"x\"]]";
         assert_eq!(parse_google_suggestions_json(b), vec!["x"]);
         assert!(parse_google_suggestions_json("nope").is_empty());
@@ -339,42 +428,76 @@ mod tests {
 
     #[test]
     fn shortens_urls() {
-        assert_eq!(shorten_display_url("https://doc.rust-lang.org/book/"), "doc.rust-lang.org/book");
+        assert_eq!(
+            shorten_display_url("https://doc.rust-lang.org/book/"),
+            "doc.rust-lang.org/book"
+        );
         assert_eq!(shorten_display_url("http://www.a.com"), "a.com");
     }
 
     fn recent(query: &str) -> RecentSearch {
-        RecentSearch { query: query.into(), search_count: 1, last_used_ms: 0 }
+        RecentSearch {
+            query: query.into(),
+            search_count: 1,
+            last_used_ms: 0,
+        }
     }
 
     #[test]
     fn ranks_recent_searches_and_deduplicates_results() {
-        let google = ["MÉTÉO", "météo paris", "meteo Lyon", "MÉTÉO LYON", "Paris météo"];
+        let google = [
+            "MÉTÉO",
+            "météo paris",
+            "meteo Lyon",
+            "MÉTÉO LYON",
+            "Paris météo",
+        ];
         let google = google.map(str::to_owned);
         let history = [
             h("https://a.com/", "Prévisions météo"),
             h("https://b.com/", "Météo du jour"),
             h("https://a.com/", "Prévisions météo"),
-            h("https://www.google.com/search?q=M%C3%A9t%C3%A9o+Paris", "météo Paris"),
+            h(
+                "https://www.google.com/search?q=M%C3%A9t%C3%A9o+Paris",
+                "météo Paris",
+            ),
             h("https://unrelated.com/", "Autre"),
         ];
-        let recent = [recent("MÉTÉO  Paris"), recent("Météo"), recent("Actualités")];
+        let recent = [
+            recent("MÉTÉO  Paris"),
+            recent("Météo"),
+            recent("Actualités"),
+        ];
         let results = rank_suggestions("meteo", &google, &history, &recent, 8);
-        let titles: Vec<_> = results.iter().map(|s| (s.kind, s.recent_search, s.primary.as_str())).collect();
-        assert_eq!(titles, [
-            (SuggestionKind::SearchGoogle, false, "meteo"),
-            (SuggestionKind::History, true, "MÉTÉO  Paris"),
-            (SuggestionKind::History, false, "Météo du jour"),
-            (SuggestionKind::History, false, "Prévisions météo"),
-            (SuggestionKind::Autocomplete, false, "meteo Lyon"),
-        ]);
+        let titles: Vec<_> = results
+            .iter()
+            .map(|s| (s.kind, s.recent_search, s.primary.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                (SuggestionKind::SearchGoogle, false, "meteo"),
+                (SuggestionKind::History, true, "MÉTÉO  Paris"),
+                (SuggestionKind::History, false, "Météo du jour"),
+                (SuggestionKind::History, false, "Prévisions météo"),
+                (SuggestionKind::Autocomplete, false, "meteo Lyon"),
+            ]
+        );
         assert_eq!(results[1].secondary.as_deref(), Some("Recherche récente"));
-        assert_eq!(rank_suggestions("meteo", &google, &history, &recent, 2).len(), 2);
+        assert_eq!(
+            rank_suggestions("meteo", &google, &history, &recent, 2).len(),
+            2
+        );
     }
 
     #[test]
     fn empty_query_lists_three_recent_searches_then_five_unique_sites() {
-        let recent = [recent("rust lang"), recent("météo"), recent("wgpu"), recent("autre")];
+        let recent = [
+            recent("rust lang"),
+            recent("météo"),
+            recent("wgpu"),
+            recent("autre"),
+        ];
         let history = [
             h("https://www.google.com/search?q=Rust+lang", "Rust lang"),
             h("https://a.com/", "A"),
@@ -387,8 +510,13 @@ mod tests {
         ];
         let results = rank_suggestions("   ", &["inutilisée".into()], &history, &recent, 8);
         assert!(results[..3].iter().all(|s| s.recent_search));
-        assert_eq!(results.iter().map(|s| s.primary.as_str()).collect::<Vec<_>>(),
-            ["rust lang", "météo", "wgpu", "A", "B", "C", "D", "E"]);
+        assert_eq!(
+            results
+                .iter()
+                .map(|s| s.primary.as_str())
+                .collect::<Vec<_>>(),
+            ["rust lang", "météo", "wgpu", "A", "B", "C", "D", "E"]
+        );
     }
 
     #[test]
@@ -401,6 +529,27 @@ mod tests {
         assert_eq!(r[0].target_url, "imagine://memory");
         let hist = vec![h("https://a.com", "A"), h("https://b.com", "B")];
         assert_eq!(rank_suggestions("  ", &[], &hist, &[], 1).len(), 1);
+    }
+
+    #[test]
+    fn preserves_catalog_aliases_in_internal_suggestions() {
+        let store = rank_suggestions("imagine://store", &[], &[], &[], 5);
+        assert_eq!(store[0].kind, SuggestionKind::DirectUrl);
+        assert_eq!(store[0].target_url, "imagine://store");
+        assert_eq!(store[0].completion_text, "imagine://store");
+        assert!(InternalPage::is_catalog_alias(&store[0].target_url));
+
+        let catalogue = rank_suggestions(" IMAGINE://Catalogue/ ", &[], &[], &[], 5);
+        assert_eq!(catalogue[0].kind, SuggestionKind::DirectUrl);
+        assert_eq!(catalogue[0].target_url, "imagine://catalogue");
+        assert_eq!(catalogue[0].completion_text, "imagine://catalogue");
+        assert!(InternalPage::is_catalog_alias(&catalogue[0].target_url));
+
+        let ext = rank_suggestions("imagine://extensions", &[], &[], &[], 5);
+        assert_eq!(ext[0].kind, SuggestionKind::DirectUrl);
+        assert_eq!(ext[0].target_url, "imagine://extensions");
+        assert_eq!(ext[0].completion_text, "imagine://extensions");
+        assert!(!InternalPage::is_catalog_alias(&ext[0].target_url));
     }
 
     #[test]

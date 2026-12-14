@@ -1,19 +1,36 @@
 //! Moteur WebView hybride (Option C) basé sur `wry` en mode `build_as_child`.
 
 pub mod adblock;
+pub mod extensions;
 pub mod find;
 pub mod ipc;
 pub mod macos_ram;
+#[cfg(target_os = "macos")]
+#[path = "webextensions_macos.rs"]
+mod native_extensions;
+#[cfg(target_os = "windows")]
+#[path = "webextensions_windows.rs"]
+mod native_extensions;
+#[cfg(any(target_os = "windows", test))]
+mod profile_fallback;
 
-use std::cell::Cell;
+pub fn webextension_support() -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    return native_extensions::support();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    Err("WebExtensions indisponibles sur cette plateforme.".into())
+}
+
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crossbeam_channel::Sender;
+use imagine_core::extensions::InstalledExtension;
 use imagine_core::{AppSettings, EngineKind, FontSizeSetting, SafeBrowsingMode, TabId};
 use imagine_engine::{
-    Composition, EngineError, EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument, Rect,
-    TabRenderer, ThrottleOutcome,
+    Composition, EngineError, EngineEvent, EngineResult, NavRequest, PipAction, ReaderDocument,
+    Rect, TabRenderer, ThrottleOutcome,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -38,7 +55,8 @@ pub fn purge_memory_caches() {
 const MACOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15";
 
 #[cfg(target_os = "windows")]
-const WINDOWS_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,SpareRendererForSitePerProcess";
+const WINDOWS_BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,BackForwardCache,SpareRendererForSitePerProcess";
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 const PIP_CORNER_RADIUS: f64 = 12.0;
@@ -87,7 +105,34 @@ pub struct WebViewOptions<'a> {
 
 pub struct WebViewHub {
     context: WebContext,
+    #[cfg(target_os = "windows")]
+    private_context: WebContext,
+    /// Profil normal de secours, séparé et sans extensions : utilisé quand celles du profil
+    /// normal ne peuvent pas être vérifiées (voir `profile_fallback`).
+    #[cfg(target_os = "windows")]
+    fallback_context: WebContext,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    webextensions: native_extensions::Runtime,
     downloads_dir: PathBuf,
+}
+
+/// Profil WebView d'un onglet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabProfile {
+    Normal,
+    Private,
+    #[cfg(target_os = "windows")]
+    Fallback,
+}
+
+/// Paramètres communs aux constructions d'un même onglet (profil normal puis de secours).
+#[derive(Clone, Copy)]
+struct TabRequest<'a> {
+    tab: TabId,
+    window: &'a winit::window::Window,
+    initial_url: &'a str,
+    bounds: Rect,
+    settings: &'a AppSettings,
 }
 
 /// Nettoie un nom de fichier proposé : basename uniquement, sans caractères dangereux.
@@ -238,9 +283,36 @@ fn now_unix() -> i64 {
 impl WebViewHub {
     pub fn new(data_dir: PathBuf) -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            private_context: WebContext::new(Some(data_dir.with_file_name("webview-private"))),
+            #[cfg(target_os = "windows")]
+            fallback_context: WebContext::new(Some(data_dir.with_file_name("webview-fallback"))),
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            webextensions: Default::default(),
             context: WebContext::new(Some(data_dir)),
             downloads_dir: std::env::temp_dir(),
         }
+    }
+
+    pub fn set_webextensions(
+        &mut self,
+        packages: &[(imagine_core::webextensions::WebExtension, PathBuf)],
+    ) -> Result<(), String> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return self.webextensions.set(packages);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        if packages.is_empty() {
+            Ok(())
+        } else {
+            webextension_support()
+        }
+    }
+
+    pub fn take_webextension_error(&mut self) -> Option<String> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        return self.webextensions.take_error();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        None
     }
 
     #[cfg(target_os = "macos")]
@@ -250,24 +322,69 @@ impl WebViewHub {
         use objc2_foundation::NSDate;
         use objc2_web_kit::WKWebsiteDataStore;
 
-        let mtm = MainThreadMarker::new().ok_or_else(|| other("WebKit exige le thread principal"))?;
+        let mtm =
+            MainThreadMarker::new().ok_or_else(|| other("WebKit exige le thread principal"))?;
         // SAFETY: Le magasin persistant et les objets de la requête restent valides durant l'appel.
         unsafe {
-            WKWebsiteDataStore::defaultDataStore(mtm).removeDataOfTypes_modifiedSince_completionHandler(
-                &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
-                &NSDate::distantPast(),
-                &RcBlock::new(|| {}),
-            );
+            WKWebsiteDataStore::defaultDataStore(mtm)
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &WKWebsiteDataStore::allWebsiteDataTypes(mtm),
+                    &NSDate::distantPast(),
+                    &RcBlock::new(|| {}),
+                );
         }
         Ok(())
     }
 
     #[cfg(target_os = "windows")]
-    pub fn temporary_profile_view(&mut self, window: &winit::window::Window) -> EngineResult<WebView> {
-        WebViewBuilder::new_with_web_context(&mut self.context)
+    pub fn temporary_profile_view(
+        &mut self,
+        window: &winit::window::Window,
+    ) -> EngineResult<WebView> {
+        let builder = WebViewBuilder::new_with_web_context(&mut self.context)
+            .with_additional_browser_args(WINDOWS_BROWSER_ARGS)
+            .with_visible(false);
+        let view = self
+            .webextensions
+            .configure(builder)
+            .build_as_child(window)
+            .map_err(other)?;
+        // Vue cachée qui ne navigue jamais : la purge du profil normal reste possible et
+        // visible même si ses extensions ne peuvent pas être vérifiées.
+        if let Err(e) = self.webextensions.attach(&view) {
+            self.webextensions
+                .report(format!("Extensions WebView2 non vérifiées : {e}"));
+        }
+        Ok(view)
+    }
+
+    /// Vue cachée du profil de secours, pour en effacer aussi les données ;
+    /// `None` si ce profil n'a jamais été créé (il n'est alors pas créé ici). Une erreur
+    /// d'accès à son dossier est remontée plutôt que prise pour une absence.
+    /// Ne concerne pas le profil normal.
+    #[cfg(target_os = "windows")]
+    pub fn temporary_fallback_profile_view(
+        &mut self,
+        window: &winit::window::Window,
+    ) -> EngineResult<Option<WebView>> {
+        let dir = self
+            .fallback_context
+            .data_directory()
+            .ok_or_else(|| other("dossier du profil de secours WebView2 non défini"))?;
+        let exists = dir.try_exists().map_err(|e| {
+            other(format!(
+                "profil de secours WebView2 inaccessible ({}) : {e}",
+                dir.display()
+            ))
+        })?;
+        if !exists {
+            return Ok(None);
+        }
+        WebViewBuilder::new_with_web_context(&mut self.fallback_context)
             .with_additional_browser_args(WINDOWS_BROWSER_ARGS)
             .with_visible(false)
             .build_as_child(window)
+            .map(Some)
             .map_err(other)
     }
 
@@ -288,10 +405,74 @@ impl WebViewHub {
         event_tx: Sender<EngineEvent>,
     ) -> EngineResult<WebViewTabRenderer> {
         let WebViewOptions { settings, private } = options;
+        let request = TabRequest {
+            tab,
+            window,
+            initial_url,
+            bounds,
+            settings,
+        };
+        if private {
+            return self.build_tab(request, event_tx, TabProfile::Private);
+        }
+        #[cfg(target_os = "windows")]
+        return self.open_normal_tab(request, event_tx);
+        #[cfg(not(target_os = "windows"))]
+        self.build_tab(request, event_tx, TabProfile::Normal)
+    }
+
+    /// Onglet normal WebView2 : profil normal si ses extensions sont vérifiées, sinon
+    /// profil de secours (voir `profile_fallback`).
+    #[cfg(target_os = "windows")]
+    fn open_normal_tab(
+        &mut self,
+        request: TabRequest<'_>,
+        event_tx: Sender<EngineEvent>,
+    ) -> EngineResult<WebViewTabRenderer> {
+        // Aucune navigation n'a lieu avant le retour : une vue normale dont les extensions
+        // ne sont pas vérifiées est détruite intacte et remplacée par le profil de secours.
+        let fallback_tx = event_tx.clone();
+        let (view, error) = profile_fallback::open_with_fallback(
+            self,
+            |hub| hub.build_tab(request, event_tx, TabProfile::Normal),
+            |hub, view| hub.webextensions.attach(&view.webview),
+            |hub| hub.build_tab(request, fallback_tx, TabProfile::Fallback),
+        )?;
+        if let Some(error) = error {
+            tracing::error!("extensions WebView2 non vérifiées, profil de secours : {error}");
+            self.webextensions.report(format!(
+                "Extensions WebView2 non vérifiées ({error}). Onglet ouvert dans le profil \
+                 de secours, sans extensions ni données du profil normal ; navigation \
+                 suspendue dans le profil normal jusqu'à une vérification réussie."
+            ));
+        }
+        Ok(view)
+    }
+
+    fn build_tab(
+        &mut self,
+        request: TabRequest<'_>,
+        event_tx: Sender<EngineEvent>,
+        profile: TabProfile,
+    ) -> EngineResult<WebViewTabRenderer> {
+        let TabRequest {
+            tab,
+            window,
+            initial_url,
+            bounds,
+            settings,
+        } = request;
+        let private = profile == TabProfile::Private;
         #[cfg(not(target_os = "windows"))]
         let url = normalize_url(initial_url)?;
         #[cfg(target_os = "windows")]
         normalize_url(initial_url)?;
+        // Vues du profil normal : navigation et popups suspendues tant que ses extensions ne
+        // sont pas vérifiées. Les vues privées et de secours n'ont jamais d'extensions.
+        #[cfg(target_os = "windows")]
+        let nav_trust = (profile == TabProfile::Normal).then(|| self.webextensions.trust());
+        #[cfg(target_os = "windows")]
+        let popup_trust = nav_trust.clone();
         let adblock_enabled = settings.adblock_enabled;
         let https_only = Rc::new(Cell::new(require_https(settings)));
         let nav_https_only = Rc::clone(&https_only);
@@ -299,8 +480,22 @@ impl WebViewHub {
         let pip_floating = Rc::new(Cell::new(false));
         let pip_ipc = Rc::clone(&pip_floating);
         let pip_load = Rc::clone(&pip_floating);
+        // Aucun document tant que le moteur n'a pas validé un document principal : refus par défaut.
+        let ipc_main_document = Rc::new(RefCell::new(None::<ipc::MainDocument>));
+        let load_main_document = Rc::clone(&ipc_main_document);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let native_main_document = Rc::clone(&ipc_main_document);
 
         let tx_ipc = event_tx.clone();
+        // Remise d'un message déjà autorisé, commune au canal wry et aux canaux natifs.
+        let dispatch_ipc = Rc::new(move |msg: IpcMessage| {
+            if msg == IpcMessage::Pip(PipAction::Exit) {
+                pip_ipc.set(false);
+            }
+            let _ = tx_ipc.send(msg.into_event(tab));
+        });
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let native_dispatch = Rc::clone(&dispatch_ipc);
         let tx_title = event_tx.clone();
         let tx_load = event_tx.clone();
         let tx_nav = event_tx.clone();
@@ -309,20 +504,29 @@ impl WebViewHub {
         let tx_dl_done = event_tx;
         let downloads_dir = self.downloads_dir.clone();
 
-        let mut builder = WebViewBuilder::new_with_web_context(&mut self.context)
+        #[cfg(target_os = "windows")]
+        let context = match profile {
+            TabProfile::Normal => &mut self.context,
+            TabProfile::Private => &mut self.private_context,
+            TabProfile::Fallback => &mut self.fallback_context,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let context = &mut self.context;
+        let mut builder = WebViewBuilder::new_with_web_context(context)
             .with_incognito(private)
             .with_bounds(to_wry_rect(bounds))
             .with_focused(false)
             .with_autoplay(false)
             .with_devtools(true)
             .with_initialization_script_for_main_only(build_init_script(false), false)
-            .with_initialization_script_for_main_only(document_preferences(settings.font_size, settings.do_not_track), true)
+            .with_initialization_script_for_main_only(
+                document_preferences(settings.font_size, settings.do_not_track),
+                true,
+            )
             .with_ipc_handler(move |req| {
-                if let Some(msg) = parse_ipc_message(req.body()) {
-                    if msg == IpcMessage::Pip(PipAction::Exit) {
-                        pip_ipc.set(false);
-                    }
-                    let _ = tx_ipc.send(msg.into_event(tab));
+                let msg = authorize_ipc_request(&req, ipc_main_document.borrow().as_ref());
+                if let Some(msg) = msg {
+                    dispatch_ipc(msg);
                 }
             })
             .with_document_title_changed_handler(move |title| {
@@ -331,6 +535,9 @@ impl WebViewHub {
                 }
             })
             .with_on_page_load_handler(move |ev, url| {
+                // Événement du document principal uniquement (WKWebView : validation puis fin ;
+                // WebView2 : ContentLoading puis NavigationCompleted) : document de référence natif.
+                *load_main_document.borrow_mut() = ipc::MainDocument::from_native_url(&url);
                 let noisy = is_subframe_or_noise_url(&url);
                 match ev {
                     PageLoadEvent::Started => {
@@ -352,6 +559,10 @@ impl WebViewHub {
                 }
             })
             .with_navigation_handler(move |url| {
+                #[cfg(target_os = "windows")]
+                if !profile_fallback::navigation_allowed(nav_trust.as_ref()) {
+                    return false;
+                }
                 if nav_https_only.get() {
                     if let Some(url) = secure_url(&url) {
                         let _ = tx_nav.send(EngineEvent::SecureNavigationRequested { tab, url });
@@ -400,7 +611,13 @@ impl WebViewHub {
                         return NewWindowResponse::Deny;
                     }
                 }
-                if should_allow_popup(&url, features.size.is_some()) {
+                // Une popup native partagerait le profil normal et ses extensions non vérifiées :
+                // elle est refusée, et une page web s'ouvre plutôt dans un nouvel onglet.
+                #[cfg(target_os = "windows")]
+                let allow_native = profile_fallback::navigation_allowed(popup_trust.as_ref());
+                #[cfg(not(target_os = "windows"))]
+                let allow_native = true;
+                if allow_native && should_allow_popup(&url, features.size.is_some()) {
                     return NewWindowResponse::Allow;
                 }
                 if url.starts_with("http://") || url.starts_with("https://") {
@@ -424,7 +641,43 @@ impl WebViewHub {
             builder = builder.with_additional_browser_args(WINDOWS_BROWSER_ARGS);
         }
 
+        // Une configuration WKWebView fournie à wry remplace son magasin privé.
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if profile == TabProfile::Normal {
+            builder = self.webextensions.configure(builder);
+        }
         let webview = builder.build_as_child(window).map_err(other)?;
+        // Inscrit avant le premier chargement : le script de document le capture au démarrage.
+        #[cfg(target_os = "macos")]
+        let native_ipc = macos_ipc::MainFrameIpc::install(
+            &webview,
+            Box::new(move |url, main_frame, body| {
+                let source = url
+                    .filter(|url| !url.is_empty())
+                    .map(|url| ipc::IpcSource { url, main_frame });
+                let msg = ipc::authorize_ipc_message(
+                    source,
+                    native_main_document.borrow().as_ref(),
+                    body,
+                );
+                if let Some(msg) = msg {
+                    native_dispatch(msg);
+                }
+            }),
+        );
+        // Le canal wry abandonne les documents `file:` : leur canal natif est inscrit avant
+        // toute navigation. Sans lui, la vue n'est pas livrée (comme si wry avait échoué).
+        #[cfg(target_os = "windows")]
+        let native_ipc = windows_ipc::MainDocumentIpc::install(
+            &webview,
+            Box::new(move |source, body| {
+                let main = native_main_document.borrow();
+                if let Some(msg) = authorize_webview2_native_ipc(source, main.as_ref(), body) {
+                    native_dispatch(msg);
+                }
+            }),
+        )
+        .map_err(other)?;
         #[cfg(target_os = "macos")]
         let pending_navigation = if adblock_enabled {
             macos_ram::attach_content_blocker(&webview)
@@ -432,9 +685,13 @@ impl WebViewHub {
             macos_ram::PendingNavigation::default()
         };
         let mut renderer = WebViewTabRenderer {
-            webview,
             #[cfg(target_os = "windows")]
+            _native_ipc: native_ipc,
+            webview,
             private,
+            #[cfg(target_os = "windows")]
+            fallback_profile: profile == TabProfile::Fallback,
+            extension_sheet: false,
             https_only,
             font_size: settings.font_size,
             do_not_track: settings.do_not_track,
@@ -458,6 +715,8 @@ impl WebViewHub {
             pending_navigation,
             #[cfg(target_os = "macos")]
             reattach_view: None,
+            #[cfg(target_os = "macos")]
+            _native_ipc: native_ipc,
         };
         renderer.apply_preferences(settings);
         #[cfg(not(target_os = "windows"))]
@@ -477,7 +736,9 @@ fn secure_url(raw: &str) -> Option<String> {
         return None;
     }
     match url.host()? {
-        url::Host::Domain(host) if host == "localhost" || host.ends_with(".localhost") => return None,
+        url::Host::Domain(host) if host == "localhost" || host.ends_with(".localhost") => {
+            return None
+        }
         url::Host::Ipv4(ip) if ip.is_loopback() => return None,
         url::Host::Ipv6(ip) if ip.is_loopback() => return None,
         _ => {}
@@ -493,7 +754,8 @@ fn document_preferences(font: FontSizeSetting, do_not_track: bool) -> String {
         FontSizeSetting::Large => 19,
         FontSizeSetting::VeryLarge => 22,
     };
-    format!(r#"(() => {{
+    format!(
+        r#"(() => {{
         const apply = () => {{
             const id = 'imagine-font-size';
             let style = document.getElementById(id);
@@ -508,7 +770,9 @@ fn document_preferences(font: FontSizeSetting, do_not_track: bool) -> String {
         if (document.documentElement) apply();
         else document.addEventListener('DOMContentLoaded', apply, {{once: true}});
         Object.defineProperty(navigator, 'doNotTrack', {{value: {dnt}, configurable: true}});
-    }})();"#, dnt = if do_not_track { "'1'" } else { "null" })
+    }})();"#,
+        dnt = if do_not_track { "'1'" } else { "null" }
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -536,20 +800,32 @@ impl CookieRules {
         if let Some(rule) = self.rule.borrow().as_ref() {
             // SAFETY: Le contrôleur et la liste sont retenus, sur le thread principal.
             unsafe {
-                if enabled { manager.addContentRuleList(rule) } else { manager.removeContentRuleList(rule) }
+                if enabled {
+                    manager.addContentRuleList(rule)
+                } else {
+                    manager.removeContentRuleList(rule)
+                }
             }
             return;
         }
-        let Some(mtm) = MainThreadMarker::new().filter(|_| enabled && !self.compiling.replace(true)) else { return };
+        let Some(mtm) =
+            MainThreadMarker::new().filter(|_| enabled && !self.compiling.replace(true))
+        else {
+            return;
+        };
         let weak_rules = Rc::downgrade(self);
         let manager = Weak::from_retained(&manager);
         let callback = RcBlock::new(move |list: *mut WKContentRuleList, error: *mut NSError| {
-            let (Some(rules), Some(manager)) = (weak_rules.upgrade(), manager.load()) else { return };
+            let (Some(rules), Some(manager)) = (weak_rules.upgrade(), manager.load()) else {
+                return;
+            };
             rules.compiling.set(false);
             // SAFETY: WebKit fournit la liste et l'erreur pour la durée du callback.
             unsafe {
                 if let Some(rule) = Retained::retain(list) {
-                    if rules.enabled.get() { manager.addContentRuleList(&rule); }
+                    if rules.enabled.get() {
+                        manager.addContentRuleList(&rule);
+                    }
                     rules.rule.replace(Some(rule));
                 } else if let Some(error) = error.as_ref() {
                     tracing::warn!("règles cookies WebKit : {}", error.localizedDescription());
@@ -587,6 +863,234 @@ pub fn normalize_url(input: &str) -> EngineResult<String> {
         .map_err(|_| EngineError::InvalidUrl(input.to_string()))
 }
 
+/// Raccord du gestionnaire IPC wry : la source est l'URI native de la requête, jamais le corps.
+///
+/// Limite de wry 0.58.2 : la requête est construite avec `http::Uri`, qui refuse
+/// `file:///…`, `data:` et `blob:` ; ces messages sont abandonnés par wry avant ce point.
+/// `about:blank` passe (lu comme une autorité). Les documents `file:` passent donc par un
+/// canal natif : `macos_ipc` (identité du cadre) ou `windows_ipc` (document principal).
+fn authorize_ipc_request(
+    req: &wry::http::Request<String>,
+    main_document: Option<&ipc::MainDocument>,
+) -> Option<IpcMessage> {
+    authorize_wry_ipc(req, main_document, cfg!(target_os = "windows"))
+}
+
+/// `webview2` : sous WebView2, `CoreWebView2.WebMessageReceived` ne reçoit que le document
+/// principal (wry n'écoute pas `CoreWebView2Frame`) et `Source` est son URI ; sous WKWebView,
+/// wry ne transmet que `frameInfo.request.URL` de n'importe quel cadre.
+fn authorize_wry_ipc(
+    req: &wry::http::Request<String>,
+    main_document: Option<&ipc::MainDocument>,
+    webview2: bool,
+) -> Option<IpcMessage> {
+    // `file://hôte/…` franchit `http::Uri` : sous WebView2, tout document `file:` appartient
+    // au seul canal natif, sans double livraison.
+    if webview2
+        && req
+            .uri()
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("file"))
+    {
+        return None;
+    }
+    let source = req.uri().to_string();
+    let source = Some(source.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|url| ipc::IpcSource {
+            url,
+            main_frame: webview2,
+        });
+    ipc::authorize_ipc_message(source, main_document, req.body())
+}
+
+/// Canal natif WebView2 (`windows_ipc`) : `source` est `WebMessageReceivedEventArgs.Source`
+/// du `CoreWebView2`, réservé au document principal. Il ne traite que les documents `file:`
+/// (perdus par wry) ; toute autre source appartient au canal wry et est ignorée ici.
+#[cfg(any(target_os = "windows", test))]
+fn authorize_webview2_native_ipc(
+    source: &str,
+    main_document: Option<&ipc::MainDocument>,
+    body: &str,
+) -> Option<IpcMessage> {
+    ipc::native_file_document(source)?;
+    let source = ipc::IpcSource {
+        url: source,
+        main_frame: true,
+    };
+    ipc::authorize_ipc_message(Some(source), main_document, body)
+}
+
+/// Écoute native `CoreWebView2.WebMessageReceived` (document principal uniquement), retirée
+/// à la destruction de l'onglet pour qu'aucun message tardif ne lui soit attribué.
+#[cfg(target_os = "windows")]
+mod windows_ipc {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
+    use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+    use windows::core::PWSTR;
+    use wry::WebViewExtWindows;
+
+    /// `handler(source, body)` : `source` est l'URI native du document principal.
+    pub(crate) type Handler = Box<dyn Fn(&str, &str)>;
+
+    pub(crate) struct MainDocumentIpc {
+        webview: ICoreWebView2,
+        token: i64,
+    }
+
+    impl MainDocumentIpc {
+        pub(crate) fn install(
+            view: &wry::WebView,
+            handler: Handler,
+        ) -> windows::core::Result<Self> {
+            let webview = view.webview();
+            let mut token = 0;
+            let events = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let (mut source, mut body) = (PWSTR::null(), PWSTR::null());
+                // SAFETY: arguments valides pendant le rappel ; chaînes libérées par take_pwstr.
+                unsafe {
+                    args.Source(&mut source)?;
+                    let source = take_pwstr(source);
+                    // Message non textuel : rien à transmettre.
+                    if args.TryGetWebMessageAsString(&mut body).is_ok() {
+                        handler(&source, &take_pwstr(body));
+                    }
+                }
+                Ok(())
+            }));
+            // SAFETY: vue vivante, sur le thread propriétaire de son contrôleur.
+            unsafe { webview.add_WebMessageReceived(&events, &mut token)? };
+            Ok(Self { webview, token })
+        }
+    }
+
+    impl Drop for MainDocumentIpc {
+        fn drop(&mut self) {
+            // SAFETY: jeton issu de l'inscription ; sans effet si la vue est déjà fermée.
+            let _ = unsafe { self.webview.remove_WebMessageReceived(self.token) };
+        }
+    }
+}
+
+/// Nom du canal natif exposé au script : `window.webkit.messageHandlers.imagineMain`
+/// (choisi par `adblock::BASE_SCRIPT` pour les seuls documents `file:` et `about:blank`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const NATIVE_IPC_HANDLER: &str = "imagineMain";
+
+/// Canal IPC natif WKWebView pour les documents que wry ne sait pas décrire (`file:`) ou dont
+/// il ne prouve pas le cadre (`about:blank`). Le script n'y choisit que le canal : l'URL et
+/// l'identité du cadre viennent de `WKScriptMessage.frameInfo`, et le message n'est autorisé
+/// que par `ipc::authorize_ipc_message`, comme sur le canal wry.
+#[cfg(target_os = "macos")]
+mod macos_ipc {
+    use objc2::rc::{Retained, Weak};
+    use objc2::runtime::{NSObject, ProtocolObject};
+    use objc2::{define_class, msg_send, DeclaredClass, MainThreadMarker, MainThreadOnly};
+    use objc2_foundation::{NSObjectProtocol, NSString};
+    use objc2_web_kit::{
+        WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKWebView,
+    };
+    use std::panic::AssertUnwindSafe;
+
+    use super::NATIVE_IPC_HANDLER as HANDLER_NAME;
+
+    type Handler = Box<dyn Fn(Option<&str>, bool, &str)>;
+
+    pub(crate) struct Ivars {
+        /// Vue propriétaire : un message d'une autre vue partageant le contrôleur (popup)
+        /// n'est jamais attribué à son cadre principal.
+        webview: Weak<WKWebView>,
+        handler: Handler,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Ivars]
+        pub(crate) struct MainFrameMessageHandler;
+
+        unsafe impl NSObjectProtocol for MainFrameMessageHandler {}
+
+        unsafe impl WKScriptMessageHandler for MainFrameMessageHandler {
+            #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+            fn did_receive(
+                &self,
+                _controller: &WKUserContentController,
+                message: &WKScriptMessage,
+            ) {
+                let ivars = self.ivars();
+                // SAFETY: Objets WebKit fournis par le rappel, lus sur le thread principal.
+                unsafe {
+                    let Ok(body) = message.body().downcast::<NSString>() else {
+                        return;
+                    };
+                    let frame = message.frameInfo();
+                    // `WKScriptMessage.webView` (macOS 10.10+) désigne la vue du cadre émetteur.
+                    let is_owner = matches!(
+                        (ivars.webview.load(), message.webView()),
+                        (Some(owner), Some(view)) if Retained::as_ptr(&owner) == Retained::as_ptr(&view)
+                    );
+                    let main_frame = frame.isMainFrame() && is_owner;
+                    let url = frame
+                        .request()
+                        .URL()
+                        .and_then(|url| url.absoluteString())
+                        .map(|url| url.to_string());
+                    (ivars.handler)(url.as_deref(), main_frame, &body.to_string());
+                }
+            }
+        }
+    );
+
+    /// Inscription du canal natif ; le retirer à la destruction évite qu'un message tardif
+    /// soit attribué à un onglet fermé.
+    pub(crate) struct MainFrameIpc {
+        controller: Retained<WKUserContentController>,
+        _handler: Retained<MainFrameMessageHandler>,
+    }
+
+    impl MainFrameIpc {
+        /// `handler(url, main_frame, body)` : `url` du cadre émetteur selon WebKit,
+        /// `main_frame` vrai seulement pour le cadre principal de `webview`.
+        pub(crate) fn install(webview: &wry::WebView, handler: Handler) -> Option<Self> {
+            use wry::WebViewExtMacOS;
+            let mtm = MainThreadMarker::new()?;
+            let native = webview.webview().into_super();
+            let controller = webview.manager();
+            let this = mtm.alloc::<MainFrameMessageHandler>().set_ivars(Ivars {
+                webview: Weak::from_retained(&native),
+                handler,
+            });
+            // SAFETY: Initialisation NSObject standard sur le thread principal.
+            let this: Retained<MainFrameMessageHandler> = unsafe { msg_send![super(this), init] };
+            let name = NSString::from_str(HANDLER_NAME);
+            // SAFETY: Contrôleur propre à l'onglet ; WebKit lève une exception si le nom existe.
+            let added = objc2::exception::catch(AssertUnwindSafe(|| unsafe {
+                controller.addScriptMessageHandler_name(ProtocolObject::from_ref(&*this), &name);
+            }));
+            if added.is_err() {
+                tracing::warn!("canal IPC natif indisponible : gestionnaire déjà inscrit");
+                return None;
+            }
+            Some(Self {
+                controller,
+                _handler: this,
+            })
+        }
+    }
+
+    impl Drop for MainFrameIpc {
+        fn drop(&mut self) {
+            // SAFETY: Retrait par nom sur le contrôleur retenu, thread principal.
+            unsafe {
+                self.controller
+                    .removeScriptMessageHandlerForName(&NSString::from_str(HANDLER_NAME))
+            };
+        }
+    }
+}
+
 /// Script de restauration du scroll (valeur bornée et finie).
 fn scroll_script(y: f64) -> Option<String> {
     (y.is_finite() && y > 1.0).then(|| format!("window.scrollTo(0, {});", y.round()))
@@ -609,9 +1113,17 @@ const EXIT_FULLSCREEN_SCRIPT: &str = r#"(function() {
 })();"#;
 
 pub struct WebViewTabRenderer {
-    webview: WebView,
+    /// Canal IPC natif WebView2 des documents `file:` : déclaré en premier pour être retiré
+    /// avant la fermeture de la vue.
     #[cfg(target_os = "windows")]
+    _native_ipc: windows_ipc::MainDocumentIpc,
+    webview: WebView,
     private: bool,
+    /// Vue du profil de secours WebView2 (séparé, sans extensions).
+    #[cfg(target_os = "windows")]
+    fallback_profile: bool,
+    /// Une feuille de masquage d'extension a été posée sur le document courant.
+    extension_sheet: bool,
     https_only: Rc<Cell<bool>>,
     font_size: FontSizeSetting,
     do_not_track: bool,
@@ -636,12 +1148,17 @@ pub struct WebViewTabRenderer {
     pending_navigation: macos_ram::PendingNavigation,
     #[cfg(target_os = "macos")]
     reattach_view: Option<macos_ram::ReattachView>,
+    /// Canal IPC natif du cadre principal (documents `file:` et `about:blank`), retiré à la
+    /// destruction de l'onglet.
+    #[cfg(target_os = "macos")]
+    _native_ipc: Option<macos_ipc::MainFrameIpc>,
 }
 
 impl WebViewTabRenderer {
     pub fn apply_preferences(&mut self, settings: &AppSettings) {
         self.https_only.set(require_https(settings));
-        let changed = self.font_size != settings.font_size || self.do_not_track != settings.do_not_track;
+        let changed =
+            self.font_size != settings.font_size || self.do_not_track != settings.do_not_track;
         self.font_size = settings.font_size;
         self.do_not_track = settings.do_not_track;
         if changed {
@@ -654,16 +1171,37 @@ impl WebViewTabRenderer {
             use wry::WebViewExtMacOS;
             // SAFETY: Les préférences sont celles de la WebView, sur le thread principal.
             unsafe {
-                self.webview.webview().configuration().preferences()
-                    .setFraudulentWebsiteWarningEnabled(settings.safe_browsing != SafeBrowsingMode::Off);
+                self.webview
+                    .webview()
+                    .configuration()
+                    .preferences()
+                    .setFraudulentWebsiteWarningEnabled(
+                        settings.safe_browsing != SafeBrowsingMode::Off,
+                    );
             }
-            self.cookie_rules.apply(&self.webview, settings.block_third_party_cookies);
+            self.cookie_rules
+                .apply(&self.webview, settings.block_third_party_cookies);
         }
     }
 
-    #[cfg(target_os = "windows")]
+    /// Navigation privée, et elle seule (le profil de secours WebView2 n'est pas privé).
     pub fn is_private(&self) -> bool {
         self.private
+    }
+
+    /// Vue du profil normal : seule à recevoir les extensions et la seule dont les données
+    /// sont celles du profil normal. Faux en navigation privée et dans le profil de secours.
+    pub fn uses_main_profile(&self) -> bool {
+        !self.private && !self.uses_fallback_profile()
+    }
+
+    /// Vue du profil de secours WebView2 : persistant, séparé et sans extensions.
+    /// Toujours faux hors de Windows.
+    pub fn uses_fallback_profile(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.fallback_profile;
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 
     pub fn native_view(&self) -> &WebView {
@@ -732,6 +1270,42 @@ impl WebViewTabRenderer {
         Err(EngineError::Unsupported("reparent"))
     }
 
+    /// Applique (ou retire) le masquage par site des extensions sur le document courant.
+    ///
+    /// Sans effet en navigation privée, hors HTTPS exact ou si rien n'est activé, et sans coût
+    /// tant qu'aucune feuille n'a été posée. À rappeler après chaque chargement et chaque
+    /// modification des extensions : aucun script permanent n'est enregistré.
+    pub fn apply_extensions(&mut self, items: &[InstalledExtension]) -> EngineResult<()> {
+        if self.private {
+            return Ok(());
+        }
+        let target = if items.iter().any(|item| item.enabled) {
+            self.webview
+                .url()
+                .ok()
+                .and_then(|url| extensions::exact_https_origin(&url))
+                .map(|origin| {
+                    let selectors = extensions::hide_selectors_for(items, &origin);
+                    (origin, selectors)
+                })
+                .filter(|(_, selectors)| !selectors.is_empty())
+        } else {
+            None
+        };
+        match target {
+            Some((origin, selectors)) => {
+                self.eval(&extensions::build_hide_script(&origin, &selectors))?;
+                self.extension_sheet = true;
+            }
+            None if self.extension_sheet => {
+                self.eval(&extensions::build_clear_script())?;
+                self.extension_sheet = false;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     /// À appeler quand la page a fini de charger : applique le scroll en attente.
     pub fn on_load_finished(&mut self) -> EngineResult<()> {
         self.eval(&document_preferences(self.font_size, self.do_not_track))?;
@@ -759,7 +1333,8 @@ impl WebViewTabRenderer {
         }
         if let Some(layer) = view.layer() {
             if floating {
-                self.saved_masks_to_bounds.get_or_insert_with(|| layer.masksToBounds());
+                self.saved_masks_to_bounds
+                    .get_or_insert_with(|| layer.masksToBounds());
                 layer.setCornerRadius(PIP_CORNER_RADIUS);
                 layer.setMasksToBounds(true);
             } else {
@@ -827,7 +1402,10 @@ impl WebViewTabRenderer {
             self.pending_navigation.cancel();
             let mut headers = wry::http::HeaderMap::new();
             headers.insert("dnt", wry::http::HeaderValue::from_static("1"));
-            return self.webview.load_url_with_headers(url, headers).map_err(other);
+            return self
+                .webview
+                .load_url_with_headers(url, headers)
+                .map_err(other);
         }
         #[cfg(target_os = "macos")]
         if self.pending_navigation.defer(url)? {
@@ -899,7 +1477,9 @@ impl TabRenderer for WebViewTabRenderer {
                 self.bounds_dirty = true;
                 return Ok(());
             }
-            self.webview.set_bounds(to_wry_rect(bounds)).map_err(other)?;
+            self.webview
+                .set_bounds(to_wry_rect(bounds))
+                .map_err(other)?;
             self.bounds = bounds;
             self.bounds_dirty = false;
         }
@@ -933,7 +1513,11 @@ impl TabRenderer for WebViewTabRenderer {
             let view: &NSView = &view;
             // SAFETY: La hiérarchie AppKit est consultée sur son thread principal.
             if let Some(parent) = unsafe { view.superview() } {
-                if parent.subviews().lastObject().is_some_and(|last| std::ptr::eq(&*last, view)) {
+                if parent
+                    .subviews()
+                    .lastObject()
+                    .is_some_and(|last| std::ptr::eq(&*last, view))
+                {
                     return;
                 }
                 parent.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, None);
@@ -942,7 +1526,8 @@ impl TabRenderer for WebViewTabRenderer {
         #[cfg(target_os = "windows")]
         {
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindow, SetWindowPos, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                GetWindow, SetWindowPos, GW_HWNDPREV, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOSIZE,
             };
 
             let controller = self.webview.controller();
@@ -1086,7 +1671,9 @@ impl TabRenderer for WebViewTabRenderer {
     fn replace_spell_word(&mut self, replacement: &str) -> EngineResult<()> {
         let replacement = serde_json::to_string(replacement).map_err(other)?;
         self.webview.focus().map_err(other)?;
-        self.eval(&format!("window.__imagineReplaceSpellWord?.({replacement});"))
+        self.eval(&format!(
+            "window.__imagineReplaceSpellWord?.({replacement});"
+        ))
     }
 
     fn inject_cookies(&mut self, cookies: &[imagine_core::ImportedCookie]) -> EngineResult<()> {
@@ -1101,6 +1688,204 @@ impl TabRenderer for WebViewTabRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ipc_request(source: &str, body: &str) -> wry::http::Request<String> {
+        wry::http::Request::builder()
+            .uri(source)
+            .body(body.to_string())
+            .unwrap()
+    }
+
+    #[test]
+    fn ipc_handler_trusts_the_native_request_uri_not_the_message() {
+        let creds = r#"{"type":"credentials","origin":"https://bank.example","username":"a","password":"b"}"#;
+        let shortcut = r#"{"type":"shortcut","key":"t","meta":true}"#;
+        // Origine relevée comme le fait le gestionnaire de chargement du document principal.
+        let main = ipc::MainDocument::from_native_url("https://Bank.example/home");
+        let main = main.as_ref();
+        let accepted =
+            authorize_ipc_request(&ipc_request("https://bank.example/login", creds), main);
+        assert!(
+            matches!(accepted, Some(IpcMessage::Credentials { ref origin, .. }) if origin == "https://bank.example")
+        );
+        assert!(
+            authorize_ipc_request(&ipc_request("https://bank.example/", shortcut), main).is_some()
+        );
+        for source in [
+            "https://ads.example/frame",
+            "http://bank.example/",
+            "https://bank.example:444/",
+        ] {
+            assert_eq!(
+                authorize_ipc_request(&ipc_request(source, creds), main),
+                None,
+                "{source}"
+            );
+            assert_eq!(
+                authorize_ipc_request(&ipc_request(source, shortcut), main),
+                None,
+                "{source}"
+            );
+        }
+        // Aucun document principal validé : refus par défaut.
+        assert_eq!(
+            authorize_ipc_request(&ipc_request("https://bank.example/", shortcut), None),
+            None
+        );
+        // Requête sans URI exploitable (URI par défaut « / ») : refus.
+        let bare = wry::http::Request::new(shortcut.to_string());
+        assert_eq!(authorize_ipc_request(&bare, main), None);
+        // Signal non sensible : comportement inchangé.
+        let audio = ipc_request(
+            "https://ads.example/",
+            r#"{"type":"audio","playing":false}"#,
+        );
+        assert_eq!(
+            authorize_ipc_request(&audio, None),
+            Some(IpcMessage::Audio { playing: false })
+        );
+    }
+
+    /// Ce que wry 0.58.2 construit réellement à partir de l'URL native (même `http::Uri`) :
+    /// les documents `file:///` n'atteignent jamais le gestionnaire wry, d'où les canaux natifs.
+    #[test]
+    fn wry_request_uri_drops_file_documents_and_keeps_about_blank_as_a_sentinel() {
+        let build = |url: &str| wry::http::Request::builder().uri(url).body(String::new());
+        for lost in [
+            "file:///tmp/a.html",
+            "file:///Users/x/My%20Doc.html#s",
+            "file:///C:/x/a.html",
+            "data:text/html,x",
+        ] {
+            assert!(build(lost).is_err(), "{lost}");
+        }
+        let blank = build("about:blank").unwrap();
+        assert_eq!(blank.uri().to_string(), "about:blank");
+        assert_eq!(blank.uri().scheme_str(), None);
+        // La forme « file://localhost/… » passe, mais WebKit et WebView2 la normalisent en « file:///… ».
+        assert_eq!(
+            build("file://localhost/tmp/a.html")
+                .unwrap()
+                .uri()
+                .to_string(),
+            "file://localhost/tmp/a.html"
+        );
+    }
+
+    #[test]
+    fn wry_about_blank_request_is_trusted_only_where_the_engine_proves_the_main_frame() {
+        let blank = ipc::MainDocument::from_native_url("about:blank");
+        let shortcut = r#"{"type":"shortcut","key":"w","meta":true}"#;
+        let pip = r#"{"type":"pip","action":"close"}"#;
+        let menu = r#"{"type":"contextmenu","x":3,"y":4}"#;
+        for body in [shortcut, pip, menu] {
+            let accepted = authorize_ipc_request(&ipc_request("about:blank", body), blank.as_ref());
+            // WebView2 : document principal uniquement ; WKWebView via wry : cadre inconnu.
+            assert_eq!(accepted.is_some(), cfg!(target_os = "windows"), "{body}");
+            // Jamais de privilège pour une sentinelle d'origine nulle ou une page http(s).
+            for source in ["null", "about:srcdoc"] {
+                assert_eq!(
+                    authorize_ipc_request(&ipc_request(source, body), blank.as_ref()),
+                    None,
+                    "{source}"
+                );
+            }
+            let bank = ipc::MainDocument::from_native_url("https://bank.example/");
+            assert_eq!(
+                authorize_ipc_request(&ipc_request("about:blank", body), bank.as_ref()),
+                None
+            );
+        }
+        let creds = r#"{"type":"credentials","origin":"null","username":"a","password":"b"}"#;
+        assert_eq!(
+            authorize_ipc_request(&ipc_request("about:blank", creds), blank.as_ref()),
+            None
+        );
+    }
+
+    /// WebView2 : chaque message est livré par un seul canal, choisi par la `Source` native.
+    #[test]
+    fn webview2_delivers_each_message_through_exactly_one_channel() {
+        let shortcut = r#"{"type":"shortcut","key":"t","meta":true}"#;
+        for (source, native_owner) in [
+            ("https://bank.example/", false),
+            ("about:blank", false),
+            ("file:///C:/Users/x/My%20Doc.html", true),
+            ("file://localhost/C:/x/a.html", true),
+            ("file://server/share/a.html", true),
+            ("data:text/html,x", false),
+        ] {
+            let main = ipc::MainDocument::from_native_url(source);
+            let wry = wry::http::Request::builder()
+                .uri(source)
+                .body(shortcut.to_string())
+                .ok()
+                .and_then(|req| authorize_wry_ipc(&req, main.as_ref(), true));
+            let native = authorize_webview2_native_ipc(source, main.as_ref(), shortcut);
+            assert_eq!(native.is_some(), native_owner, "{source}");
+            assert!(
+                !(wry.is_some() && native.is_some()),
+                "double livraison : {source}"
+            );
+            let expected = !source.starts_with("data:");
+            assert_eq!(wry.is_some() || native.is_some(), expected, "{source}");
+        }
+        // Le filtre `file:` du canal wry est propre à WebView2 : WKWebView est inchangé.
+        let unc = ipc_request(
+            "file://server/share/a.html",
+            r#"{"type":"audio","playing":true}"#,
+        );
+        assert!(authorize_wry_ipc(&unc, None, true).is_none());
+        assert!(authorize_wry_ipc(&unc, None, false).is_some());
+    }
+
+    #[test]
+    fn webview2_native_file_channel_trusts_the_native_source_never_the_body() {
+        let doc = "file:///C:/docs/a.html";
+        let main = ipc::MainDocument::from_native_url(&format!("{doc}#top"));
+        let shortcut = r#"{"type":"shortcut","key":"w","meta":true}"#;
+        let pip = r#"{"type":"pip","action":"close"}"#;
+        for body in [shortcut, pip, r#"{"type":"contextmenu","x":3,"y":4}"#] {
+            assert!(
+                authorize_webview2_native_ipc(&format!("{doc}#s"), main.as_ref(), body).is_some(),
+                "{body}"
+            );
+            // Autre document local, document principal inconnu ou http(s) : refus.
+            assert_eq!(
+                authorize_webview2_native_ipc("file:///C:/docs/b.html", main.as_ref(), body),
+                None
+            );
+            assert_eq!(authorize_webview2_native_ipc(doc, None, body), None);
+            let bank = ipc::MainDocument::from_native_url("https://bank.example/");
+            assert_eq!(
+                authorize_webview2_native_ipc(doc, bank.as_ref(), body),
+                None
+            );
+        }
+        // Le canal natif ignore toute source que wry livre déjà, même avec un corps valide.
+        let blank = ipc::MainDocument::from_native_url("about:blank");
+        assert_eq!(
+            authorize_webview2_native_ipc("about:blank", blank.as_ref(), shortcut),
+            None
+        );
+        let bank = ipc::MainDocument::from_native_url("https://bank.example/");
+        assert_eq!(
+            authorize_webview2_native_ipc("https://bank.example/", bank.as_ref(), shortcut),
+            None
+        );
+        // Jamais d'identifiants depuis un document local, quelle que soit l'origine déclarée.
+        let creds = r#"{"type":"credentials","origin":"file://","username":"a","password":"b"}"#;
+        assert_eq!(
+            authorize_webview2_native_ipc(doc, main.as_ref(), creds),
+            None
+        );
+        // Signal non sensible : livré comme sur le canal wry.
+        let audio = r#"{"type":"audio","playing":true}"#;
+        assert_eq!(
+            authorize_webview2_native_ipc(doc, None, audio),
+            Some(IpcMessage::Audio { playing: true })
+        );
+    }
 
     #[test]
     fn pip_region_diameter_scales_with_dpi_and_fits_the_client_rect() {
@@ -1140,10 +1925,22 @@ mod tests {
 
     #[test]
     fn https_upgrade_handles_web_urls_and_preserves_local_development() {
-        assert_eq!(secure_url("http://example.org/a?b=c#d").as_deref(), Some("https://example.org/a?b=c#d"));
-        assert_eq!(secure_url("http://example.org:8080/a").as_deref(), Some("https://example.org:8080/a"));
-        for url in ["https://example.org", "http://localhost:3000", "http://127.0.0.1",
-            "http://[::1]:8080", "about:blank", "data:text/plain,bonjour"] {
+        assert_eq!(
+            secure_url("http://example.org/a?b=c#d").as_deref(),
+            Some("https://example.org/a?b=c#d")
+        );
+        assert_eq!(
+            secure_url("http://example.org:8080/a").as_deref(),
+            Some("https://example.org:8080/a")
+        );
+        for url in [
+            "https://example.org",
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+            "about:blank",
+            "data:text/plain,bonjour",
+        ] {
             assert_eq!(secure_url(url), None, "{url}");
         }
     }

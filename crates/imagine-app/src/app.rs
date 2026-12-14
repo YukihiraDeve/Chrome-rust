@@ -5,21 +5,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use imagine_core::{
-    apply_divider_drag, classify_input, compute_split_geometry, AppSettings, Bookmark, BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus, EngineKind,
-    ImportReport, InputIntent, InternalPage, LayoutMode, Lifecycle, PasswordMeta, PipDragMode, Shortcut, SplitDividerKind, SplitEdge, SplitLayout, SplitRect, StartupBehavior, TabId, UpdateStatus,
+    apply_divider_drag, classify_input, compute_split_geometry, AppSettings, Bookmark,
+    BookmarkFolder, BookmarksBarMode, BrowserState, DetectedBrowser, DownloadItem, DownloadStatus,
+    EngineKind, ImportReport, InputIntent, InternalPage, LayoutMode, Lifecycle, PasswordMeta,
+    PipDragMode, Shortcut, SplitDividerKind, SplitEdge, SplitLayout, SplitRect, StartupBehavior,
+    TabId, UpdateStatus,
 };
 use imagine_engine::{PipAction, ReaderDocument, Rect};
 use imagine_gpu::{FontWeight, GpuContext, GpuSurface, ImageId};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use imagine_platform::FloatingRegion;
 use imagine_platform::{
     attach_overlay_window, detach_overlay_window, detect_system_theme, format_bytes, now_ms,
     prefers_reduced_motion, prefers_reduced_transparency, sample_memory,
     set_window_buttons_visible, theme_from_winit, MemorySnapshot,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use imagine_platform::FloatingRegion;
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
-use imagine_ui::{build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput, SplitDividerDragVisual, UiAction, UiState, SPLIT_PANE_PAD};
+use imagine_ui::{
+    build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput,
+    SplitDividerDragVisual, UiAction, UiState, SPLIT_PANE_PAD,
+};
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -28,7 +34,11 @@ use winit::window::{CursorIcon, Window};
 
 use crate::compact::{CompactController, CompactPointerInput, CompactTickOutput};
 use crate::ctxmenu;
-use crate::shortcuts::{map_edit_event, map_shortcut_event, map_webview_shortcut, primary_modifier, EditCmd, ShortcutCmd};
+use crate::extensions::{ExtensionAction, ExtensionRegistry};
+use crate::shortcuts::{
+    map_edit_event, map_shortcut_event, map_webview_shortcut, primary_modifier, EditCmd,
+    ShortcutCmd,
+};
 use crate::split_anim::SplitAnimator;
 use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
 use crate::updater::{StagedUpdate, UpdateWorker};
@@ -37,12 +47,12 @@ use crate::updater::{StagedUpdate, UpdateWorker};
 mod application;
 #[path = "bookmarks.rs"]
 mod bookmarks;
+#[path = "drag.rs"]
+mod drag;
 #[path = "onboarding.rs"]
 mod onboarding;
 #[path = "page_tools.rs"]
 mod page_tools;
-#[path = "drag.rs"]
-mod drag;
 
 pub use application::{App, UserEvent};
 use drag::{contains, split_partner, DragKind, PointerDrag};
@@ -89,7 +99,9 @@ fn frame_interval_from_millihertz(mhz: Option<u32>) -> Duration {
 
 /// Origine (`scheme://hôte[:port]`) d'une URL http(s), sinon chaîne vide.
 fn origin_of(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return String::new() };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return String::new();
+    };
     if scheme != "http" && scheme != "https" {
         return String::new();
     }
@@ -105,17 +117,32 @@ fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> f32 {
 }
 
 fn pip_cursor_delta(
-    start: Option<(f64, f64)>, current: Option<(f64, f64)>, platform: PlatformChrome,
-    scale: f64, fallback: (f32, f32),
+    start: Option<(f64, f64)>,
+    current: Option<(f64, f64)>,
+    platform: PlatformChrome,
+    scale: f64,
+    fallback: (f32, f32),
 ) -> (f32, f32) {
-    let Some((start, current)) = start.zip(current) else { return fallback };
+    let Some((start, current)) = start.zip(current) else {
+        return fallback;
+    };
     // AppKit fournit déjà des points, alors que GetCursorPos donne des pixels physiques.
-    let scale = if platform == PlatformChrome::Windows { scale } else { 1.0 };
-    (((current.0 - start.0) / scale) as f32, ((current.1 - start.1) / scale) as f32)
+    let scale = if platform == PlatformChrome::Windows {
+        scale
+    } else {
+        1.0
+    };
+    (
+        ((current.0 - start.0) / scale) as f32,
+        ((current.1 - start.1) / scale) as f32,
+    )
 }
 
 fn update_hover(
-    ui: &mut UiState, hover: Option<UiAction>, over_parent_folder: bool, over_main_menu: bool,
+    ui: &mut UiState,
+    hover: Option<UiAction>,
+    over_parent_folder: bool,
+    over_main_menu: bool,
 ) -> bool {
     let previous = (ui.active_submenu, ui.open_bookmark_subfolder);
     let hover_changed = ui.hovered_action != hover;
@@ -123,10 +150,17 @@ fn update_hover(
     if !over_main_menu {
         ui.active_submenu = previous.0;
     }
-    if over_parent_folder && matches!(
-        ui.hovered_action,
-        Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_) | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_))
-    ) {
+    if over_parent_folder
+        && matches!(
+            ui.hovered_action,
+            Some(
+                UiAction::OpenBookmark { .. }
+                    | UiAction::DeleteBookmark(_)
+                    | UiAction::OpenFolderInTabs(_)
+                    | UiAction::OpenFolderInNewWindow(_)
+            )
+        )
+    {
         ui.open_bookmark_subfolder = None;
     }
     hover_changed || previous != (ui.active_submenu, ui.open_bookmark_subfolder)
@@ -152,12 +186,16 @@ fn toggle_id(ids: &mut Vec<i64>, id: i64) {
 fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
     match action {
         UiAction::SetLayout(layout) => settings.layout = layout,
-        UiAction::ToggleCompactTabsPinned => settings.compact_tabs_pinned = !settings.compact_tabs_pinned,
+        UiAction::ToggleCompactTabsPinned => {
+            settings.compact_tabs_pinned = !settings.compact_tabs_pinned
+        }
         UiAction::DismissCompactHint => settings.compact_hint_dismissed = true,
         UiAction::SetTheme(theme) => settings.theme = theme,
         UiAction::SetAccent(accent) => settings.accent = accent,
         UiAction::ToggleHomeButton => settings.show_home_button = !settings.show_home_button,
-        UiAction::ToggleDownloadsButton => settings.show_downloads_button = !settings.show_downloads_button,
+        UiAction::ToggleDownloadsButton => {
+            settings.show_downloads_button = !settings.show_downloads_button
+        }
         UiAction::ToggleBookmarksBar | UiAction::SetBookmarksBarMode(_) => {
             use BookmarksBarMode::{Always, Never, NewTabOnly};
             let mode = if let UiAction::SetBookmarksBarMode(mode) = action {
@@ -172,27 +210,38 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
             settings.bookmarks_bar_mode = mode;
             settings.show_bookmarks_bar = mode != Never;
         }
-        UiAction::ToggleChromeTranslucency => settings.chrome_translucent = !settings.chrome_translucent,
+        UiAction::ToggleChromeTranslucency => {
+            settings.chrome_translucent = !settings.chrome_translucent
+        }
         UiAction::SetChromeOpacity(value) => {
             settings.chrome_opacity = value.clamp(
                 imagine_core::MIN_CHROME_OPACITY,
                 imagine_core::MAX_CHROME_OPACITY,
             );
         }
-        UiAction::ToggleNewTabShortcuts => settings.show_newtab_shortcuts = !settings.show_newtab_shortcuts,
+        UiAction::ToggleNewTabShortcuts => {
+            settings.show_newtab_shortcuts = !settings.show_newtab_shortcuts
+        }
         UiAction::ToggleNewTabTintedBg => settings.newtab_tinted_bg = !settings.newtab_tinted_bg,
         UiAction::ResetAppearanceDefaults => settings.reset_appearance_defaults(),
         UiAction::SetSearchEngine(engine) => {
             settings.search_engine = engine;
             settings.search_engine_name = engine.label().into();
         }
-        UiAction::ToggleAutocompleteUrls => settings.autocomplete_urls = !settings.autocomplete_urls,
+        UiAction::ToggleAutocompleteUrls => {
+            settings.autocomplete_urls = !settings.autocomplete_urls
+        }
         UiAction::CycleFontSize => settings.font_size = settings.font_size.next(),
         UiAction::CycleDefaultZoom => {
             const ZOOMS: [u16; 9] = [50, 67, 80, 90, 100, 110, 125, 150, 200];
-            settings.default_zoom = ZOOMS.into_iter().find(|&zoom| zoom > settings.default_zoom).unwrap_or(ZOOMS[0]);
+            settings.default_zoom = ZOOMS
+                .into_iter()
+                .find(|&zoom| zoom > settings.default_zoom)
+                .unwrap_or(ZOOMS[0]);
         }
-        UiAction::ToggleThirdPartyCookies => settings.block_third_party_cookies = !settings.block_third_party_cookies,
+        UiAction::ToggleThirdPartyCookies => {
+            settings.block_third_party_cookies = !settings.block_third_party_cookies
+        }
         UiAction::CycleSafeBrowsing => settings.safe_browsing = settings.safe_browsing.next(),
         UiAction::ToggleAlwaysHttps => settings.always_https = !settings.always_https,
         UiAction::ToggleDoNotTrack => settings.do_not_track = !settings.do_not_track,
@@ -208,13 +257,16 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
 }
 
 fn pick_import_file(title: &str, extensions: &[&str]) -> std::io::Result<Option<String>> {
-    imagine_platform::pick_file_dialog(title, extensions).map(std::fs::read_to_string).transpose()
+    imagine_platform::pick_file_dialog(title, extensions)
+        .map(std::fs::read_to_string)
+        .transpose()
 }
 
 fn clear_imported_cookies(storage: &Storage) -> rusqlite::Result<()> {
     if let Some(dir) = storage.data_dir() {
         let conn = rusqlite::Connection::open_with_flags(
-            dir.join("history.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            dir.join("history.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.execute("DELETE FROM imported_cookies", [])?;
     }
@@ -231,7 +283,10 @@ fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
             }
         }
         EditCmd::Backspace | EditCmd::Delete | EditCmd::DeleteWordBackward
-            if std::mem::take(selected) => field.clear(),
+            if std::mem::take(selected) =>
+        {
+            field.clear()
+        }
         EditCmd::Backspace => {
             field.pop();
         }
@@ -246,7 +301,8 @@ fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
         }
         EditCmd::DeleteWordBackward => {
             let trimmed = field.trim_end();
-            let end = trimmed.rsplit_once(char::is_whitespace)
+            let end = trimmed
+                .rsplit_once(char::is_whitespace)
                 .map_or(0, |(_, word)| trimmed.len() - word.len());
             field.truncate(end);
         }
@@ -319,6 +375,10 @@ struct Shared {
     shortcuts: Vec<Shortcut>,
     preferences_changed: bool,
     bookmarks_changed: bool,
+    /// Extensions du profil normal (chargées une fois, publiées après enregistrement).
+    extensions: ExtensionRegistry,
+    /// La liste des extensions a changé : resynchroniser toutes les fenêtres.
+    extensions_changed: bool,
     history_changed: bool,
     bookmarks: Vec<Bookmark>,
     bookmark_folders: Vec<BookmarkFolder>,
@@ -348,7 +408,8 @@ struct Shared {
 impl Shared {
     fn ensure_mascot_texture(&mut self) -> Result<(), String> {
         if !self.gpu.has_image(ImageId::Mascot) {
-            self.gpu.upload_image_png(ImageId::Mascot, MASCOT_PNG)
+            self.gpu
+                .upload_image_png(ImageId::Mascot, MASCOT_PNG)
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -368,6 +429,7 @@ struct WinState {
     key: u32,
     native_id: usize,
     is_private: bool,
+    pending_webextension: Option<imagine_storage::webextensions::PendingWebExtension>,
     overlay: Option<OverlayWin>,
     #[cfg(target_os = "macos")]
     floating: Option<FloatingSurface>,
@@ -459,13 +521,21 @@ struct WindowContext<'a> {
 
 impl<'a> WindowContext<'a> {
     fn new(win: &'a mut WinState, shared: &'a mut Shared) -> Self {
-        Self { win, shared, command: None, created_webview: false }
+        Self {
+            win,
+            shared,
+            command: None,
+            created_webview: false,
+        }
     }
 
     // ---------- Données de pages et toasts ----------
 
     fn active_page(&self) -> Option<InternalPage> {
-        self.win.browser.active_tab_meta().and_then(|t| InternalPage::from_url(&t.url))
+        self.win
+            .browser
+            .active_tab_meta()
+            .and_then(|t| InternalPage::from_url(&t.url))
     }
 
     fn refresh_bookmark_data(&mut self) {
@@ -473,15 +543,22 @@ impl<'a> WindowContext<'a> {
         let bookmarks = &self.shared.bookmarks;
         let folders = &self.shared.bookmark_folders;
         let has_folder = |id| folders.iter().any(|folder| folder.id == id);
-        self.win.active_bookmarked = self.win.browser.active_tab_meta()
+        self.win.active_bookmarked = self
+            .win
+            .browser
+            .active_tab_meta()
             .is_some_and(|tab| bookmarks.iter().any(|bookmark| bookmark.url == tab.url));
-        ui.bookmarks_selected_ids.retain(|id| bookmarks.iter().any(|b| b.id == *id));
+        ui.bookmarks_selected_ids
+            .retain(|id| bookmarks.iter().any(|b| b.id == *id));
         ui.expanded_sidebar_folders.retain(|id| has_folder(*id));
         if ui.bookmarks_selected_folder > 0 && !has_folder(ui.bookmarks_selected_folder) {
             ui.bookmarks_selected_folder = 0;
             ui.page_scroll_y = 0.0;
         }
-        if ui.open_bookmark_folder.is_some_and(|(id, _)| !has_folder(id)) {
+        if ui
+            .open_bookmark_folder
+            .is_some_and(|(id, _)| !has_folder(id))
+        {
             ui.close_bookmark_dropdown();
         }
         if ui.open_bookmark_subfolder.is_some_and(|id| !has_folder(id)) {
@@ -489,7 +566,10 @@ impl<'a> WindowContext<'a> {
             ui.bookmark_subfolder_scroll_y.clear();
         }
         if let Some(popover) = ui.bookmark_popover.as_mut() {
-            if !bookmarks.iter().any(|bookmark| bookmark.id == popover.bookmark_id) {
+            if !bookmarks
+                .iter()
+                .any(|bookmark| bookmark.id == popover.bookmark_id)
+            {
                 ui.bookmark_popover = None;
             } else if !has_folder(popover.folder_id) {
                 popover.folder_id = imagine_core::BOOKMARKS_BAR_FOLDER_ID;
@@ -505,11 +585,19 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.onboarding.is_some() {
             return;
         }
-        let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
+        let url = self
+            .win
+            .browser
+            .active_tab_meta()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         let is_web = url.starts_with("http://") || url.starts_with("https://");
         self.refresh_bookmark_data();
         let matching_passwords = if is_web {
-            self.shared.storage.find_passwords_for_origin(&url).unwrap_or_default()
+            self.shared
+                .storage
+                .find_passwords_for_origin(&url)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -524,6 +612,10 @@ impl<'a> WindowContext<'a> {
         }
         if page != Some(InternalPage::Passwords) {
             self.win.passwords_cache = Vec::new();
+        }
+        if page != Some(InternalPage::Extensions) {
+            self.win.pending_webextension = None;
+            crate::extensions::leave_page(&mut self.win.ui, &self.shared.extensions);
         }
         if page != Some(InternalPage::Import) {
             self.win.detected_browsers = Vec::new();
@@ -540,12 +632,16 @@ impl<'a> WindowContext<'a> {
                 self.win.history_cache = if self.win.ui.history_search.trim().is_empty() {
                     self.shared.storage.recent_history(100)
                 } else {
-                    self.shared.storage.search_history(&self.win.ui.history_search, 100)
+                    self.shared
+                        .storage
+                        .search_history(&self.win.ui.history_search, 100)
                 }
                 .unwrap_or_default();
             }
             Some(InternalPage::Bookmarks) => {}
-            Some(InternalPage::Passwords) => self.win.passwords_cache = self.shared.storage.list_passwords().unwrap_or_default(),
+            Some(InternalPage::Passwords) => {
+                self.win.passwords_cache = self.shared.storage.list_passwords().unwrap_or_default()
+            }
             _ => {
                 self.win.ui.clear_sensitive();
                 if self.win.ui.add_password_open {
@@ -568,7 +664,11 @@ impl<'a> WindowContext<'a> {
             match fx {
                 TabSideEffect::PaneActivated(tab) => {
                     if self.win.browser.active_tab != Some(tab)
-                        && self.win.browser.active_split_group().is_some_and(|group| group.panes.contains(&tab))
+                        && self
+                            .win
+                            .browser
+                            .active_split_group()
+                            .is_some_and(|group| group.panes.contains(&tab))
                         && !self.win.ui.content_fullscreen
                     {
                         self.win.close_popups();
@@ -586,7 +686,9 @@ impl<'a> WindowContext<'a> {
                     self.register_tab(tab);
                     self.reset_active_tab_ui();
                 }
-                TabSideEffect::FullscreenChanged { tab, active } => self.fullscreen_changed(tab, active),
+                TabSideEffect::FullscreenChanged { tab, active } => {
+                    self.fullscreen_changed(tab, active)
+                }
                 TabSideEffect::Pip { tab, action } => self.pip_action(tab, action),
                 TabSideEffect::VideoPresence { tab, present } => {
                     if present {
@@ -598,7 +700,9 @@ impl<'a> WindowContext<'a> {
                 }
                 TabSideEffect::TabMediaReset(tab) => {
                     self.clear_tab_media(tab);
-                    if self.win.compact.reset_tab_reading(tab) {
+                    // Navigation : le scroll et le cycle d'inactivité repartent de zéro.
+                    let reading_reset = self.win.compact.reset_tab_reading(tab);
+                    if self.win.compact.reset_tab_idle(tab) || reading_reset {
                         self.sync_compact_active_tab();
                     }
                 }
@@ -613,7 +717,13 @@ impl<'a> WindowContext<'a> {
                         self.win.dirty = true;
                     }
                 }
-                TabSideEffect::Shortcut { key, meta, ctrl, shift, alt } => {
+                TabSideEffect::Shortcut {
+                    key,
+                    meta,
+                    ctrl,
+                    shift,
+                    alt,
+                } => {
                     if let Some(cmd) = map_webview_shortcut(&key, meta, ctrl, shift, alt) {
                         if matches!(
                             cmd,
@@ -633,7 +743,16 @@ impl<'a> WindowContext<'a> {
                         self.run_shortcut(cmd);
                     }
                 }
-                TabSideEffect::ContextMenu { tab, x, y, link_url, selection_text, image_url, is_editable, spell_word } => {
+                TabSideEffect::ContextMenu {
+                    tab,
+                    x,
+                    y,
+                    link_url,
+                    selection_text,
+                    image_url,
+                    is_editable,
+                    spell_word,
+                } => {
                     if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                         continue;
                     }
@@ -641,11 +760,16 @@ impl<'a> WindowContext<'a> {
                         self.activate_split_pane(tab, now_ms());
                     }
                     let content = self.win.last_frame.as_ref().map(|frame| {
-                        frame.pane_webview_rects.iter().find(|&&(id, _)| id == tab)
+                        frame
+                            .pane_webview_rects
+                            .iter()
+                            .find(|&&(id, _)| id == tab)
                             .map_or(frame.content_rect, |&(_, rect)| rect)
                     });
                     let (cx, cy) = content.map_or((0.0, 0.0), |c| (c.x, c.y));
-                    let spelling = spell_word.as_deref().filter(|_| is_editable)
+                    let spelling = spell_word
+                        .as_deref()
+                        .filter(|_| is_editable)
                         .and_then(|word| imagine_platform::spellcheck_word(word, 5));
                     let items = ctxmenu::web_menu(
                         &self.win.browser,
@@ -660,7 +784,11 @@ impl<'a> WindowContext<'a> {
                         },
                     );
                     imagine_platform::focus_chrome(&self.win.window);
-                    self.win.ui.open_context_menu(ContextMenuState { x: cx + x, y: cy + y, items });
+                    self.win.ui.open_context_menu(ContextMenuState {
+                        x: cx + x,
+                        y: cy + y,
+                        items,
+                    });
                     self.win.dirty = true;
                 }
                 TabSideEffect::PageLoadFinished { tab, url } => {
@@ -668,23 +796,37 @@ impl<'a> WindowContext<'a> {
                         self.inject_imported_cookies(tab, &url);
                     }
                 }
-                TabSideEffect::CredentialsSubmitted { origin, username, password } => {
-                    if self.win.is_private || self.win.ui.onboarding.is_some() { continue; }
-                    let known = self.shared.storage
+                TabSideEffect::CredentialsSubmitted {
+                    origin,
+                    username,
+                    password,
+                } => {
+                    if self.win.is_private || self.win.ui.onboarding.is_some() {
+                        continue;
+                    }
+                    let known = self
+                        .shared
+                        .storage
                         .find_passwords_for_origin(&origin)
                         .unwrap_or_default()
                         .iter()
                         .find(|m| m.username == username)
                         .and_then(|m| self.shared.storage.reveal_password(m.id).ok().flatten())
                         .is_some_and(|saved| saved == password);
-                    if !known && !origin.is_empty() && !username.is_empty() && !password.is_empty() {
-                        self.win.ui.pending_password = Some(imagine_ui::PendingPassword { origin, username, password });
+                    if !known && !origin.is_empty() && !username.is_empty() && !password.is_empty()
+                    {
+                        self.win.ui.pending_password = Some(imagine_ui::PendingPassword {
+                            origin,
+                            username,
+                            password,
+                        });
                         self.win.dirty = true;
                     }
                 }
                 TabSideEffect::DownloadStarted { url, path, .. } => {
-                    let filename =
-                        std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |f| f.to_string_lossy().into_owned());
+                    let filename = std::path::Path::new(&path)
+                        .file_name()
+                        .map_or_else(|| path.clone(), |f| f.to_string_lossy().into_owned());
                     let id = self.shared.next_download_id;
                     self.shared.next_download_id += 1;
                     self.shared.downloads.push(DownloadItem {
@@ -697,16 +839,28 @@ impl<'a> WindowContext<'a> {
                     });
                     self.show_toast(format!("Téléchargement : {filename}"));
                 }
-                TabSideEffect::DownloadCompleted { url, path, success, .. } => {
-                    let item = self.shared.downloads
-                        .iter_mut()
-                        .rev()
-                        .find(|d| d.status == DownloadStatus::InProgress && d.path == path && d.url == url);
-                    let name = item.as_ref().map(|d| d.filename.clone()).unwrap_or_default();
+                TabSideEffect::DownloadCompleted {
+                    url, path, success, ..
+                } => {
+                    let item = self.shared.downloads.iter_mut().rev().find(|d| {
+                        d.status == DownloadStatus::InProgress && d.path == path && d.url == url
+                    });
+                    let name = item
+                        .as_ref()
+                        .map(|d| d.filename.clone())
+                        .unwrap_or_default();
                     if let Some(d) = item {
-                        d.status = if success { DownloadStatus::Completed } else { DownloadStatus::Failed("Échec du téléchargement".into()) };
+                        d.status = if success {
+                            DownloadStatus::Completed
+                        } else {
+                            DownloadStatus::Failed("Échec du téléchargement".into())
+                        };
                     }
-                    self.show_toast(if success { format!("Téléchargé : {name}") } else { "Téléchargement échoué".to_string() });
+                    self.show_toast(if success {
+                        format!("Téléchargé : {name}")
+                    } else {
+                        "Téléchargement échoué".to_string()
+                    });
                 }
             }
         }
@@ -717,7 +871,8 @@ impl<'a> WindowContext<'a> {
     fn run_smoke(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
         self.redraw(el)?;
         self.win.ui.open_omnibox("rust ownership");
-        self.win.ui.omnibox_suggestions = imagine_search::rank_suggestions("rust ownership", &[], &[], &[], 8);
+        self.win.ui.omnibox_suggestions =
+            imagine_search::rank_suggestions("rust ownership", &[], &[], &[], 8);
         self.redraw(el)?;
         let m = sample_memory();
         println!(
@@ -746,7 +901,9 @@ impl<'a> WindowContext<'a> {
             self.win.video_tabs.clear();
             self.win.sync_video_presence();
         }
-        self.shared.tabs.apply_settings(&mut self.win.browser, settings);
+        self.shared
+            .tabs
+            .apply_settings(&mut self.win.browser, settings);
         self.win.sync_compact_after_layout_change();
     }
 
@@ -760,7 +917,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn save_shortcuts(&mut self) {
-        self.shared.shortcuts.clone_from(&self.win.browser.shortcuts);
+        self.shared
+            .shortcuts
+            .clone_from(&self.win.browser.shortcuts);
         self.shared.preferences_changed = true;
         if !self.shared.smoke {
             if let Err(e) = self.shared.storage.save_shortcuts(&self.shared.shortcuts) {
@@ -783,17 +942,25 @@ impl<'a> WindowContext<'a> {
             PipAction::Enter => {
                 if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
                     self.shared.tabs.exit_pip(tab);
-                } else if self.shared.tabs.enter_pip(&mut self.win.browser, &mut self.win.ui, tab) {
+                } else if self
+                    .shared
+                    .tabs
+                    .enter_pip(&mut self.win.browser, &mut self.win.ui, tab)
+                {
                     self.win.pip_drag = None;
                     if self.win.browser.active_tab == Some(tab) {
-                        self.show_pip_toast("Incrustation vidéo active — changez d'onglet pour la garder affichée");
+                        self.show_pip_toast(
+                            "Incrustation vidéo active — changez d'onglet pour la garder affichée",
+                        );
                     }
                 }
             }
             PipAction::AspectRatio { width, height } => {
                 let content = self.win.last_frame.as_ref().map(|frame| frame.content_rect);
                 if update_pip_aspect(&mut self.win.ui, tab, width, height, content) {
-                    if let Some((_, rect)) = content.and_then(|content| pip_target(&self.win.browser, &self.win.ui, content)) {
+                    if let Some((_, rect)) = content
+                        .and_then(|content| pip_target(&self.win.browser, &self.win.ui, content))
+                    {
                         if let Some(drag) = &mut self.win.pip_drag {
                             // Les deltas reçus restent relatifs au début du geste.
                             drag.start_rect = rect;
@@ -807,12 +974,21 @@ impl<'a> WindowContext<'a> {
             PipAction::Exit => self.stop_pip(tab, false),
             PipAction::Close => self.stop_pip(tab, true),
             PipAction::FocusTab | PipAction::NextCorner if self.win.ui.pip_tab == Some(tab) => {
-                let action = if action == PipAction::FocusTab { UiAction::FocusPipTab } else { UiAction::CyclePipCorner };
+                let action = if action == PipAction::FocusTab {
+                    UiAction::FocusPipTab
+                } else {
+                    UiAction::CyclePipCorner
+                };
                 self.dispatch(action);
             }
             PipAction::DragStart(mode) if self.win.ui.pip_tab == Some(tab) => {
-                self.win.pip_drag = self.win.last_frame.as_ref()
-                    .and_then(|frame| pip_target(&self.win.browser, &self.win.ui, frame.content_rect))
+                self.win.pip_drag = self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .and_then(|frame| {
+                        pip_target(&self.win.browser, &self.win.ui, frame.content_rect)
+                    })
                     .map(|(_, start_rect)| PipDragState {
                         mode,
                         start_rect,
@@ -822,28 +998,42 @@ impl<'a> WindowContext<'a> {
                     });
             }
             PipAction::DragMove { dx, dy } if self.win.ui.pip_tab == Some(tab) => {
-                let Some(drag) = &mut self.win.pip_drag else { return };
-                let Some(frame) = &self.win.last_frame else { return };
+                let Some(drag) = &mut self.win.pip_drag else {
+                    return;
+                };
+                let Some(frame) = &self.win.last_frame else {
+                    return;
+                };
                 if self.win.browser.active_tab == Some(tab) {
                     self.win.pip_drag = None;
                     return;
                 }
                 let (dx, dy) = pip_cursor_delta(
-                    drag.start_cursor, imagine_platform::global_cursor_position(), PlatformChrome::current(),
-                    self.win.window.scale_factor(), (dx, dy),
+                    drag.start_cursor,
+                    imagine_platform::global_cursor_position(),
+                    PlatformChrome::current(),
+                    self.win.window.scale_factor(),
+                    (dx, dy),
                 );
                 drag.last_delta = (dx, dy);
                 let rect = imagine_ui::apply_pip_drag(
-                    drag.start_rect, drag.mode, dx - drag.base_delta.0, dy - drag.base_delta.1,
-                    frame.content_rect, self.win.ui.pip_aspect,
+                    drag.start_rect,
+                    drag.mode,
+                    dx - drag.base_delta.0,
+                    dy - drag.base_delta.1,
+                    frame.content_rect,
+                    self.win.ui.pip_aspect,
                 );
                 self.win.ui.pip_custom_rect = Some(rect);
                 self.shared.tabs.with_tab(tab, |view| view.set_bounds(rect));
                 self.win.bring_floating_to_front();
             }
             PipAction::DragEnd if self.win.ui.pip_tab == Some(tab) => self.win.pip_drag = None,
-            PipAction::FocusTab | PipAction::NextCorner
-            | PipAction::DragStart(_) | PipAction::DragMove { .. } | PipAction::DragEnd => {}
+            PipAction::FocusTab
+            | PipAction::NextCorner
+            | PipAction::DragStart(_)
+            | PipAction::DragMove { .. }
+            | PipAction::DragEnd => {}
             PipAction::Unavailable => self.show_pip_toast("Aucune vidéo détectée sur cette page"),
         }
     }
@@ -864,7 +1054,9 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.pip_tab == Some(tab) {
             self.win.pip_drag = None;
         }
-        self.shared.tabs.stop_pip(&mut self.win.browser, &mut self.win.ui, tab, exit);
+        self.shared
+            .tabs
+            .stop_pip(&mut self.win.browser, &mut self.win.ui, tab, exit);
     }
 
     fn stop_current_pip(&mut self) {
@@ -884,7 +1076,12 @@ impl<'a> WindowContext<'a> {
             return;
         }
         if !active {
-            if self.win.pre_fullscreen.as_ref().is_some_and(|fs| fs.tab == tab) {
+            if self
+                .win
+                .pre_fullscreen
+                .as_ref()
+                .is_some_and(|fs| fs.tab == tab)
+            {
                 self.leave_fullscreen(false);
             }
             return;
@@ -921,14 +1118,20 @@ impl<'a> WindowContext<'a> {
         self.win.ui.content_fullscreen = true;
         self.shared.tabs.set_content_fullscreen(tab, true);
         #[cfg(not(target_os = "macos"))]
-        self.win.window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        self.win
+            .window
+            .set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
         self.win.dirty = true;
     }
 
     fn leave_fullscreen(&mut self, initiated_by_app: bool) {
-        let Some(previous) = self.win.pre_fullscreen.take() else { return };
+        let Some(previous) = self.win.pre_fullscreen.take() else {
+            return;
+        };
         if initiated_by_app {
-            self.shared.tabs.with_tab(previous.tab, |r| r.exit_fullscreen());
+            self.shared
+                .tabs
+                .with_tab(previous.tab, |r| r.exit_fullscreen());
         }
         self.win.ui.content_fullscreen = false;
         self.shared.tabs.set_content_fullscreen(previous.tab, false);
@@ -946,7 +1149,11 @@ impl<'a> WindowContext<'a> {
         self.win.ui.password_picker_scroll_y = 0.0;
         self.win.ui.page_scroll_y = 0.0;
         self.clear_internal_editors();
-        self.win.ui.reader_scroll_y = self.win.browser.active_tab_meta().map_or(0.0, |t| t.scroll_y as f32);
+        self.win.ui.reader_scroll_y = self
+            .win
+            .browser
+            .active_tab_meta()
+            .map_or(0.0, |t| t.scroll_y as f32);
         self.win.ui.find_results = None;
         self.win.ui.load_progress = 0.0;
         self.win.load_started_at = None;
@@ -962,16 +1169,29 @@ impl<'a> WindowContext<'a> {
         self.leave_fullscreen(true);
         let id = open_tab(&mut self.win.browser, url, now);
         self.register_tab(id);
+        if InternalPage::is_catalog_alias(url) && !self.win.is_private {
+            self.extension_action(ExtensionAction::SwitchView(
+                imagine_ui::ExtensionsView::Catalog,
+            ));
+        }
     }
 
     fn close_tab(&mut self, id: TabId, now: u64) {
         if self.win.browser.active_tab == Some(id) {
             self.leave_fullscreen(true);
         }
-        let visible_pane = self.win.browser.active_split_group().is_some_and(|group| group.panes.contains(&id));
+        let visible_pane = self
+            .win
+            .browser
+            .active_split_group()
+            .is_some_and(|group| group.panes.contains(&id));
         let grouped = self.win.browser.split_group_for_tab(id).is_some();
         let transition = visible_pane.then(|| self.win.split_transition(None));
-        if !self.shared.tabs.close(&mut self.win.browser, &mut self.win.ui, id, now) {
+        if !self
+            .shared
+            .tabs
+            .close(&mut self.win.browser, &mut self.win.ui, id, now)
+        {
             return;
         }
         self.win.pip_drag = None;
@@ -1012,7 +1232,11 @@ impl<'a> WindowContext<'a> {
     }
 
     fn set_split_layout(&mut self, layout: SplitLayout, now: u64) {
-        let current = self.win.browser.active_split_group().map_or(SplitLayout::Single, |group| group.layout);
+        let current = self
+            .win
+            .browser
+            .active_split_group()
+            .map_or(SplitLayout::Single, |group| group.layout);
         self.win.ui.split_popover_open = false;
         if self.win.browser.active_tab.is_none() || current == layout {
             return;
@@ -1032,18 +1256,36 @@ impl<'a> WindowContext<'a> {
         self.finish_split_change(Some(transition));
     }
 
-    fn split_tab_on_edge(&mut self, tab: TabId, partner: TabId, edge: SplitEdge, from_drop: bool, now: u64) -> bool {
+    fn split_tab_on_edge(
+        &mut self,
+        tab: TabId,
+        partner: TabId,
+        edge: SplitEdge,
+        from_drop: bool,
+        now: u64,
+    ) -> bool {
         let frame = self.win.last_frame.as_ref();
-        let preview = from_drop.then(|| imagine_ui::layout::split_drop_layout(
-            self.win.tab_drop_content, edge, frame.is_some_and(|frame| frame.compact_active),
-        ));
+        let preview = from_drop.then(|| {
+            imagine_ui::layout::split_drop_layout(
+                self.win.tab_drop_content,
+                edge,
+                frame.is_some_and(|frame| frame.compact_active),
+            )
+        });
         let mut transition = self.win.split_transition(preview.map(|(_, target)| target));
-        if let Some((remaining, _)) = preview.filter(|_| frame.is_some_and(|frame| !frame.split_active)) {
+        if let Some((remaining, _)) =
+            preview.filter(|_| frame.is_some_and(|frame| !frame.split_active))
+        {
             // Au dépôt, seuls les panneaux bougent. Le partenaire part du côté laissé libre
             // et l'onglet glissé part de la cible, même s'il était jusque-là la page active.
             transition.from = vec![(partner, remaining)];
         }
-        if self.win.browser.split_tab_with_active(tab, partner, edge, now).is_none() {
+        if self
+            .win
+            .browser
+            .split_tab_with_active(tab, partner, edge, now)
+            .is_none()
+        {
             return false;
         }
         self.leave_fullscreen(true);
@@ -1065,7 +1307,12 @@ impl<'a> WindowContext<'a> {
             self.dispatch(UiAction::CloseFindInPage);
         }
         if self.win.browser.activate_split_pane(tab, now) {
-            if self.win.browser.active_split_group().is_some_and(|group| Some(group.id) != old_group) {
+            if self
+                .win
+                .browser
+                .active_split_group()
+                .is_some_and(|group| Some(group.id) != old_group)
+            {
                 self.win.split_anim.cancel(&mut self.win.ui);
                 self.win.split_transition = None;
             }
@@ -1078,12 +1325,36 @@ impl<'a> WindowContext<'a> {
 
     fn start_split_divider_drag(&mut self, index: usize) {
         let Some((group, content)) = self.win.browser.active_split_group().zip(
-            self.win.last_frame.as_ref().filter(|frame| frame.split_active).map(|frame| frame.content_rect),
-        ) else { return };
-        let geometry = compute_split_geometry(split_inner(content), group.layout, group.primary_ratio, group.secondary_ratio);
-        let Some(divider) = geometry.dividers.iter().find(|divider| divider.index == index) else { return };
+            self.win
+                .last_frame
+                .as_ref()
+                .filter(|frame| frame.split_active)
+                .map(|frame| frame.content_rect),
+        ) else {
+            return;
+        };
+        let geometry = compute_split_geometry(
+            split_inner(content),
+            group.layout,
+            group.primary_ratio,
+            group.secondary_ratio,
+        );
+        let Some(divider) = geometry
+            .dividers
+            .iter()
+            .find(|divider| divider.index == index)
+        else {
+            return;
+        };
         let now = Instant::now();
-        if self.win.last_divider_click.take().is_some_and(|(previous, time)| previous == index && now.duration_since(time) < Duration::from_millis(400)) {
+        if self
+            .win
+            .last_divider_click
+            .take()
+            .is_some_and(|(previous, time)| {
+                previous == index && now.duration_since(time) < Duration::from_millis(400)
+            })
+        {
             let transition = self.win.split_transition(None);
             self.win.browser.equalize_split_group(group.id);
             self.finish_split_change(Some(transition));
@@ -1104,17 +1375,31 @@ impl<'a> WindowContext<'a> {
     }
 
     fn update_split_divider_drag(&mut self) -> bool {
-        let Some(mut drag) = self.win.ui.split_dragging_divider else { return false };
-        let Some(index) = self.win.dragging_split_divider else { return false };
+        let Some(mut drag) = self.win.ui.split_dragging_divider else {
+            return false;
+        };
+        let Some(index) = self.win.dragging_split_divider else {
+            return false;
+        };
         let Some((group, content)) = self.win.browser.active_split_group().zip(
-            self.win.last_frame.as_ref().filter(|frame| frame.split_active).map(|frame| frame.content_rect),
+            self.win
+                .last_frame
+                .as_ref()
+                .filter(|frame| frame.split_active)
+                .map(|frame| frame.content_rect),
         ) else {
             self.finish_split_divider_drag();
             return false;
         };
         let (x, y) = self.win.cursor;
         let (p, s, ratio_pair, snapped) = apply_divider_drag(
-            group.layout, index, split_inner(content), x, y, group.primary_ratio, group.secondary_ratio,
+            group.layout,
+            index,
+            split_inner(content),
+            x,
+            y,
+            group.primary_ratio,
+            group.secondary_ratio,
         );
         if (x - self.win.divider_drag_origin.0).hypot(y - self.win.divider_drag_origin.1) >= 4.0 {
             self.win.last_divider_click = None;
@@ -1140,16 +1425,46 @@ impl<'a> WindowContext<'a> {
     }
 
     fn scroll_split_reader(&mut self, dy: f32) {
-        let Some(frame) = &self.win.last_frame else { return };
-        let Some(tab) = split_reader_at(&self.win.browser, &frame.pane_rects, self.win.cursor) else { return };
-        let Some(meta) = self.win.browser.tabs.iter_mut().find(|meta| meta.id == tab) else { return };
-        let scroll = self.win.reader_scrolls.entry(tab).or_insert(meta.scroll_y as f32);
-        *scroll = (*scroll - dy).max(0.0);
-        meta.scroll_y = f64::from(*scroll);
+        let Some(frame) = &self.win.last_frame else {
+            return;
+        };
+        let Some(tab) = split_reader_at(&self.win.browser, &frame.pane_rects, self.win.cursor)
+        else {
+            return;
+        };
+        let Some(meta) = self.win.browser.tab(tab) else {
+            return;
+        };
+        let current = self
+            .win
+            .reader_scrolls
+            .get(&tab)
+            .copied()
+            .unwrap_or(meta.scroll_y as f32);
+        self.apply_reader_scroll(tab, (current - dy).max(0.0));
+    }
+
+    /// Molette Reader (vue unique ou panneau Split) : mémorise la position de l'onglet défilé,
+    /// met à jour son état « lecture » et signale une activité réelle à l'inactivité de la barre.
+    fn apply_reader_scroll(&mut self, tab: TabId, y: f32) {
+        if let Some(meta) = self.win.browser.tabs.iter_mut().find(|meta| meta.id == tab) {
+            meta.scroll_y = f64::from(y);
+        }
+        self.win.reader_scrolls.insert(tab, y);
+        if self.win.browser.active_tab == Some(tab) {
+            // Reste juste à la sortie du Split (vue unique lue depuis `ui.reader_scroll_y`).
+            self.win.ui.reader_scroll_y = y;
+        }
+        let scroll_changed = self.win.compact.update_reader_scroll(tab, y);
+        self.win.note_compact_activity(Instant::now());
+        if scroll_changed {
+            self.sync_compact_active_tab();
+        }
         self.win.dirty = true;
     }
 
     fn sync_compact_active_tab(&mut self) {
+        self.win.refresh_compact_idle_inputs();
         let active = self.win.browser.active_tab_meta().map(|t| (t.id, t.engine));
         let compact_active = self.win.is_compact_mode();
         let pinned = self.win.browser.settings.compact_tabs_pinned;
@@ -1194,7 +1509,12 @@ impl<'a> WindowContext<'a> {
     }
 
     pub(super) fn on_global_cursor(&mut self, x: f32, y: f32, in_bounds: bool) {
-        if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+        if self
+            .shared
+            .pointer_drag
+            .as_ref()
+            .is_some_and(|drag| drag.live_detached.is_some())
+        {
             return;
         }
         self.update_compact_pointer(x, y, in_bounds);
@@ -1205,7 +1525,10 @@ impl<'a> WindowContext<'a> {
     fn tick(&mut self) -> Duration {
         let now = Instant::now();
         let animating = self.win.tick_bookmark_animation();
-        let (split_dirty, split_animating) = self.win.split_anim.step(&mut self.win.ui, now, prefers_reduced_motion());
+        let (split_dirty, split_animating) =
+            self.win
+                .split_anim
+                .step(&mut self.win.ui, now, prefers_reduced_motion());
         self.win.dirty |= split_dirty;
         let compact_tick = self.win.tick_compact(now);
         if self.win.toast_until.is_some_and(|t| now >= t) {
@@ -1215,7 +1538,11 @@ impl<'a> WindowContext<'a> {
             self.win.dirty = true;
         }
 
-        let loading = self.win.browser.active_tab_meta().is_some_and(|t| t.is_loading);
+        let loading = self
+            .win
+            .browser
+            .active_tab_meta()
+            .is_some_and(|t| t.is_loading);
         if loading {
             let started = *self.win.load_started_at.get_or_insert_with(Instant::now);
             if started.elapsed() >= LOAD_TIMEOUT {
@@ -1240,8 +1567,13 @@ impl<'a> WindowContext<'a> {
         if self.win.dirty {
             self.win.window.request_redraw();
         }
-        let busy = self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        let mut delay = if animating || split_animating || compact_tick.animating || self.win.pip_drag.is_some() {
+        let busy =
+            self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
+        let mut delay = if animating
+            || split_animating
+            || compact_tick.animating
+            || self.win.pip_drag.is_some()
+        {
             self.win.frame_interval()
         } else if loading {
             TICK_LOADING
@@ -1258,7 +1590,9 @@ impl<'a> WindowContext<'a> {
 
     fn hibernate_background(&mut self) -> usize {
         let visible = self.win.browser.visible_tabs();
-        let ids: Vec<_> = self.win.browser
+        let ids: Vec<_> = self
+            .win
+            .browser
             .tabs
             .iter()
             .filter(|t| {
@@ -1269,7 +1603,10 @@ impl<'a> WindowContext<'a> {
             })
             .map(|t| t.id)
             .collect();
-        let count = ids.into_iter().filter(|&id| self.shared.tabs.hibernate(&mut self.win.browser, id)).count();
+        let count = ids
+            .into_iter()
+            .filter(|&id| self.shared.tabs.hibernate(&mut self.win.browser, id))
+            .count();
         self.trim_gpu();
         self.win.dirty = true;
         count
@@ -1293,19 +1630,40 @@ impl<'a> WindowContext<'a> {
 
     fn omnibox_refresh(&mut self) {
         let q = self.win.ui.omnibox_input.clone();
+        if crate::extensions::keyword_navigation(&self.win.ui, self.win.is_private, None).is_some()
+        {
+            // Recherche par mot-clé : rien n'est transmis au moteur de suggestions et toute
+            // réponse en vol pour une saisie précédente est ignorée.
+            self.win.ui.omnibox_suggestions.clear();
+            self.win.ui.omnibox_selected = 0;
+            self.win.omnibox_request = None;
+            return;
+        }
         let settings = &self.win.browser.settings;
         let recent = if self.win.is_private {
             Vec::new()
         } else {
-            self.shared.storage.search_recent_queries(&q, 6).unwrap_or_default()
+            self.shared
+                .storage
+                .search_recent_queries(&q, 6)
+                .unwrap_or_default()
         };
         let hits = if self.win.is_private || !settings.autocomplete_urls {
             Vec::new()
         } else if q.trim().is_empty() {
             self.shared.storage.recent_history(16).unwrap_or_default()
         } else {
-            let mut hits = self.shared.storage.search_history(&q, 16).unwrap_or_default();
-            for bookmark in self.shared.storage.search_bookmarks(&q, 8).unwrap_or_default() {
+            let mut hits = self
+                .shared
+                .storage
+                .search_history(&q, 16)
+                .unwrap_or_default();
+            for bookmark in self
+                .shared
+                .storage
+                .search_bookmarks(&q, 8)
+                .unwrap_or_default()
+            {
                 if !hits.iter().any(|entry| entry.url == bookmark.url) {
                     hits.push(HistoryEntry {
                         id: bookmark.id,
@@ -1318,7 +1676,12 @@ impl<'a> WindowContext<'a> {
             }
             hits
         };
-        let id = self.shared.omnibox.request(q, hits, recent, settings.google_suggestions_enabled && !self.win.is_private);
+        let id = self.shared.omnibox.request(
+            q,
+            hits,
+            recent,
+            settings.google_suggestions_enabled && !self.win.is_private,
+        );
         // Une validation avant la livraison du worker doit utiliser la saisie courante.
         self.win.ui.omnibox_suggestions.clear();
         self.win.ui.omnibox_selected = 0;
@@ -1332,12 +1695,19 @@ impl<'a> WindowContext<'a> {
         (l.x as f32, l.y as f32)
     }
 
-    fn main_event(&mut self, el: &ActiveEventLoop, event: WindowEvent, other_windows: &[(u32, String)]) {
+    fn main_event(
+        &mut self,
+        el: &ActiveEventLoop,
+        event: WindowEvent,
+        other_windows: &[(u32, String)],
+    ) {
         match event {
             WindowEvent::CloseRequested => self.command = Some(WindowCommand::Close),
             WindowEvent::Resized(size) => {
                 self.win.split_anim.cancel(&mut self.win.ui);
-                self.shared.gpu.resize_surface(&mut self.win.surface, size.width, size.height);
+                self.shared
+                    .gpu
+                    .resize_surface(&mut self.win.surface, size.width, size.height);
                 let scale = self.win.window.scale_factor();
                 self.win.resize_floating(size, scale, &self.shared.gpu);
                 if size.width == 0 || size.height == 0 {
@@ -1352,7 +1722,8 @@ impl<'a> WindowContext<'a> {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.win.split_anim.cancel(&mut self.win.ui);
                 let size = self.win.window.inner_size();
-                self.win.resize_floating(size, scale_factor, &self.shared.gpu);
+                self.win
+                    .resize_floating(size, scale_factor, &self.shared.gpu);
                 self.win.dirty = true;
             }
             WindowEvent::Moved(_) => {
@@ -1391,7 +1762,12 @@ impl<'a> WindowContext<'a> {
                     }
                     return;
                 }
-                if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+                if self
+                    .shared
+                    .pointer_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.live_detached.is_some())
+                {
                     return;
                 }
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
@@ -1403,53 +1779,91 @@ impl<'a> WindowContext<'a> {
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
                 self.set_hover(None, false);
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.on_left_press();
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.finish_split_divider_drag();
                 if self.win.dragging_opacity_slider.take().is_some() {
                     self.save_settings();
                     self.win.dirty = true;
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
                 self.win.title_bar_click = None;
                 self.on_right_click(other_windows);
             }
             WindowEvent::MouseWheel { delta, .. } if self.win.ui.onboarding.is_none() => {
                 let dy = scroll_delta(delta, self.win.window.scale_factor());
                 // Sur Windows, la molette peut être envoyée à la fenêtre qui conserve le focus.
-                let point = self.win.last_overlay_pos.and_then(|_| self.win.last_frame.as_ref()?.overlay_rect)
-                    .map_or(self.win.cursor, |r| (r.x + self.win.overlay_cursor.0, r.y + self.win.overlay_cursor.1));
-                if self.scroll_password_picker(point, dy) || self.scroll_bookmark_dropdown(point, dy) {
+                let point = self
+                    .win
+                    .last_overlay_pos
+                    .and_then(|_| self.win.last_frame.as_ref()?.overlay_rect)
+                    .map_or(self.win.cursor, |r| {
+                        (
+                            r.x + self.win.overlay_cursor.0,
+                            r.y + self.win.overlay_cursor.1,
+                        )
+                    });
+                if self.scroll_password_picker(point, dy)
+                    || self.scroll_bookmark_dropdown(point, dy)
+                {
                     self.win.window.request_redraw();
                     return;
                 }
-                if let Some(panel) = self.win.last_frame.as_ref().and_then(|frame| frame.customize_panel_rect)
+                if let Some(panel) = self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .and_then(|frame| frame.customize_panel_rect)
                     .filter(|panel| self.win.ui.customize_open && contains(*panel, self.win.cursor))
                 {
                     let limit = imagine_ui::customize::customize_scroll_limit(panel);
-                    self.win.ui.customize_scroll_y = (self.win.ui.customize_scroll_y - dy).clamp(0.0, limit);
+                    self.win.ui.customize_scroll_y =
+                        (self.win.ui.customize_scroll_y - dy).clamp(0.0, limit);
                     self.win.dirty = true;
-                } else if self.win.last_frame.as_ref().is_some_and(|frame| frame.split_active) {
+                } else if self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .is_some_and(|frame| frame.split_active)
+                {
                     self.scroll_split_reader(dy);
-                } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Reader) {
-                    self.win.ui.reader_scroll_y = (self.win.ui.reader_scroll_y - dy).max(0.0);
-                    let y = f64::from(self.win.ui.reader_scroll_y);
+                } else if self
+                    .win
+                    .browser
+                    .active_tab_meta()
+                    .is_some_and(|t| t.engine == EngineKind::Reader)
+                {
+                    let y = (self.win.ui.reader_scroll_y - dy).max(0.0);
+                    self.win.ui.reader_scroll_y = y;
                     if let Some(id) = self.win.browser.active_tab {
-                        if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
-                            t.scroll_y = y;
-                        }
-                        self.win.reader_scrolls.insert(id, y as f32);
-                        if self.win.compact.update_reader_scroll(id, self.win.ui.reader_scroll_y) {
-                            self.sync_compact_active_tab();
-                        }
+                        self.apply_reader_scroll(id, y);
                     }
                     self.win.dirty = true;
-                } else if self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Native) {
+                } else if self
+                    .win
+                    .browser
+                    .active_tab_meta()
+                    .is_some_and(|t| t.engine == EngineKind::Native)
+                {
                     let limit = if self.active_page() == Some(InternalPage::Settings) {
-                        self.win.last_frame.as_ref().map_or(f32::INFINITY, |f| imagine_ui::pages::settings_scroll_limit(f.content_rect))
+                        self.win.last_frame.as_ref().map_or(f32::INFINITY, |f| {
+                            imagine_ui::pages::settings_scroll_limit(f.content_rect)
+                        })
                     } else {
                         f32::INFINITY
                     };
@@ -1504,7 +1918,12 @@ impl<'a> WindowContext<'a> {
                     }
                     return;
                 }
-                if self.shared.pointer_drag.as_ref().is_some_and(|drag| drag.live_detached.is_some()) {
+                if self
+                    .shared
+                    .pointer_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.live_detached.is_some())
+                {
                     return;
                 }
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
@@ -1512,7 +1931,9 @@ impl<'a> WindowContext<'a> {
                 let hover = self.win.last_frame.as_ref().and_then(|frame| {
                     frame.hit_test_floating(x, y).or_else(|| {
                         // La marge d'ombre Windows peut recouvrir une partie de la gouttière.
-                        frame.hit_test_main(x, y).filter(|action| matches!(action, UiAction::StartSplitDividerDrag(_)))
+                        frame
+                            .hit_test_main(x, y)
+                            .filter(|action| matches!(action, UiAction::StartSplitDividerDrag(_)))
                     })
                 });
                 self.set_hover(hover, false);
@@ -1521,17 +1942,29 @@ impl<'a> WindowContext<'a> {
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
                 self.set_hover(None, false);
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.on_left_press();
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.finish_split_divider_drag();
                 if self.win.dragging_opacity_slider.take().is_some() {
                     self.save_settings();
                     self.win.dirty = true;
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } => {
                 self.win.title_bar_click = None;
                 self.on_right_click(other_windows);
             }
@@ -1552,14 +1985,19 @@ impl<'a> WindowContext<'a> {
             let hit = self.hit_main();
             let switch_folder = matches!(hit, Some(UiAction::OpenBookmarkBarFolder { folder_id, .. })
                 if self.win.ui.open_bookmark_folder.is_some_and(|(open, _)| open != folder_id));
-            let switch_to_address = self.win.ui.omnibox_from_newtab && hit == Some(UiAction::OpenOmnibox);
+            let switch_to_address =
+                self.win.ui.omnibox_from_newtab && hit == Some(UiAction::OpenOmnibox);
             if !switch_folder && !switch_to_address {
                 self.dismiss_popups();
                 return;
             }
         }
         let action = self.left_press_action();
-        let on_tab_bar = self.win.last_frame.as_ref().is_some_and(|frame| contains(frame.tab_bar_rect, self.win.cursor));
+        let on_tab_bar = self
+            .win
+            .last_frame
+            .as_ref()
+            .is_some_and(|frame| contains(frame.tab_bar_rect, self.win.cursor));
         let multiselect = self.win.modifiers == primary_modifier();
         if !multiselect && action != Some(UiAction::ToggleSplitPopover) {
             self.win.dirty |= !self.win.ui.split_selected_tabs.is_empty();
@@ -1568,7 +2006,10 @@ impl<'a> WindowContext<'a> {
         let mut partner = None;
         let kind = match action {
             Some(UiAction::StartWindowDrag) => {
-                let click = TitleBarClick { time: Instant::now(), position: self.win.cursor };
+                let click = TitleBarClick {
+                    time: Instant::now(),
+                    position: self.win.cursor,
+                };
                 if previous_title_click.is_some_and(|previous| click.follows(previous)) {
                     self.dispatch(UiAction::WindowMaximize);
                 } else {
@@ -1581,7 +2022,11 @@ impl<'a> WindowContext<'a> {
                 if on_tab_bar && self.win.browser.tab(tab).is_some() =>
             {
                 if multiselect {
-                    toggle_split_selection(&mut self.win.ui.split_selected_tabs, self.win.browser.active_tab, tab);
+                    toggle_split_selection(
+                        &mut self.win.ui.split_selected_tabs,
+                        self.win.browser.active_tab,
+                        tab,
+                    );
                     self.win.dirty = true;
                     return;
                 }
@@ -1589,8 +2034,13 @@ impl<'a> WindowContext<'a> {
                 DragKind::Tab(tab)
             }
             Some(UiAction::DragCurrentUrl) => {
-                let Some(tab) = self.win.browser.active_tab_meta() else { return };
-                DragKind::UrlBadge { url: tab.url.clone(), title: tab.title.clone() }
+                let Some(tab) = self.win.browser.active_tab_meta() else {
+                    return;
+                };
+                DragKind::UrlBadge {
+                    url: tab.url.clone(),
+                    title: tab.title.clone(),
+                }
             }
             Some(action @ UiAction::OpenBookmark { id, .. }) => {
                 let Some(preview) = self.bookmark_drag_preview(id) else {
@@ -1600,15 +2050,15 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.bookmarks_search_focused = false;
                 self.win.ui.settings_search_focused = false;
                 imagine_platform::focus_chrome(&self.win.window);
-                DragKind::Bookmark { preview, tab: self.win.browser.active_tab }
+                DragKind::Bookmark {
+                    preview,
+                    tab: self.win.browser.active_tab,
+                }
             }
             Some(UiAction::DragChromeOpacitySlider) => {
-                if let Some(track) = self
-                    .win
-                    .last_frame
-                    .as_ref()
-                    .and_then(|f| find_opacity_slider_track(&f.opacity_slider_rects, self.win.cursor))
-                {
+                if let Some(track) = self.win.last_frame.as_ref().and_then(|f| {
+                    find_opacity_slider_track(&f.opacity_slider_rects, self.win.cursor)
+                }) {
                     self.win.dragging_opacity_slider = Some(track);
                     let next = imagine_ui::opacity_from_slider_x(track, self.win.cursor.0);
                     if self.win.browser.settings.chrome_opacity != next {
@@ -1642,7 +2092,8 @@ impl<'a> WindowContext<'a> {
         let cursor = self.win.cursor;
         let bookmark = self.shared.bookmarks.iter().find(|b| b.id == id)?;
         let (surface, rect) = [BookmarkDragSurface::Bar, BookmarkDragSurface::Manager]
-            .into_iter().find_map(|surface| {
+            .into_iter()
+            .find_map(|surface| {
                 let area = drag::BookmarkDropArea::new(frame, surface);
                 let rest = area.rows.iter().find(|(row_id, _)| *row_id == id)?.1;
                 let mut drawn = rest;
@@ -1654,11 +2105,19 @@ impl<'a> WindowContext<'a> {
                 }
                 contains(drawn, cursor).then_some((surface, drawn))
             })?;
-        let width = if surface == BookmarkDragSurface::Manager { rect.width.min(320.0) } else { rect.width };
+        let width = if surface == BookmarkDragSurface::Manager {
+            rect.width.min(320.0)
+        } else {
+            rect.width
+        };
         let grab_x = (cursor.0 - rect.x).min(width - 1.0).max(0.0);
         Some(imagine_ui::BookmarkDragPreview {
             bookmark_id: id,
-            label: if bookmark.title.is_empty() { bookmark.url.clone() } else { bookmark.title.clone() },
+            label: if bookmark.title.is_empty() {
+                bookmark.url.clone()
+            } else {
+                bookmark.title.clone()
+            },
             monogram: imagine_core::extract_monogram(&bookmark.url, &bookmark.title),
             surface,
             cursor,
@@ -1672,13 +2131,22 @@ impl<'a> WindowContext<'a> {
     fn left_press_action(&self) -> Option<UiAction> {
         let hit = self.hit_main();
         // Le fond inline reprend l'action du dossier ouvert. La barre reste directement cliquable.
-        if self.win.overlay.is_none() && self.win.ui.open_bookmark_folder.is_some()
+        if self.win.overlay.is_none()
+            && self.win.ui.open_bookmark_folder.is_some()
             && matches!(hit, Some(UiAction::OpenBookmarkBarFolder { .. }))
         {
-            if let Some(button) = self.win.last_frame.as_ref()?.hit_boxes.iter().rev().find(|hit| {
-                matches!(hit.action, UiAction::OpenBookmarkBarFolder { .. })
-                    && contains(hit.rect, self.win.cursor)
-            }) {
+            if let Some(button) = self
+                .win
+                .last_frame
+                .as_ref()?
+                .hit_boxes
+                .iter()
+                .rev()
+                .find(|hit| {
+                    matches!(hit.action, UiAction::OpenBookmarkBarFolder { .. })
+                        && contains(hit.rect, self.win.cursor)
+                })
+            {
                 return Some(button.action.clone());
             }
         }
@@ -1694,9 +2162,15 @@ impl<'a> WindowContext<'a> {
         let (x, y) = self.win.cursor;
         let hit = self.win.last_frame.as_ref().and_then(|frame| {
             if self.win.ui.open_bookmark_folder.is_some()
-                && !frame.bookmark_dropdown_panels.iter().any(|panel| contains(panel.rect, (x, y)))
+                && !frame
+                    .bookmark_dropdown_panels
+                    .iter()
+                    .any(|panel| contains(panel.rect, (x, y)))
             {
-                frame.hit_boxes.iter().rfind(|hit| contains(hit.rect, (x, y)))
+                frame
+                    .hit_boxes
+                    .iter()
+                    .rfind(|hit| contains(hit.rect, (x, y)))
                     .map(|hit| hit.action.clone())
             } else {
                 frame
@@ -1715,15 +2189,22 @@ impl<'a> WindowContext<'a> {
     }
 
     fn context_items(
-        &self, hit: Option<UiAction>, point: (f32, f32), other_windows: &[(u32, String)],
+        &self,
+        hit: Option<UiAction>,
+        point: (f32, f32),
+        other_windows: &[(u32, String)],
     ) -> Vec<imagine_ui::ContextMenuItem> {
         let selection = &self.win.ui.bookmarks_selected_ids;
         let manager = self.active_page() == Some(InternalPage::Bookmarks);
         let bookmark_items = |id, url: &str| {
-            let manager_row = manager && self.win.last_frame.as_ref().is_some_and(|frame| {
-                contains(frame.manager_bookmark_drop_rect, point)
-                    && !frame.bookmark_dropdown_panels.iter().any(|panel| contains(panel.rect, point))
-            });
+            let manager_row = manager
+                && self.win.last_frame.as_ref().is_some_and(|frame| {
+                    contains(frame.manager_bookmark_drop_rect, point)
+                        && !frame
+                            .bookmark_dropdown_panels
+                            .iter()
+                            .any(|panel| contains(panel.rect, point))
+                });
             if manager_row && selection.contains(&id) {
                 ctxmenu::bookmarks_selection_menu(selection.len())
             } else {
@@ -1731,29 +2212,52 @@ impl<'a> WindowContext<'a> {
             }
         };
         match hit {
-            Some(UiAction::OpenBookmarkBarFolder { folder_id, .. }
+            Some(
+                UiAction::OpenBookmarkBarFolder { folder_id, .. }
                 | UiAction::SelectBookmarkFolder(folder_id)
                 | UiAction::ToggleSidebarFolder(folder_id)
-                | UiAction::HoverBookmarkSubfolder(folder_id)) => {
-                let can_delete = ![imagine_core::BOOKMARKS_BAR_FOLDER_ID, imagine_core::OTHER_BOOKMARKS_FOLDER_ID].contains(&folder_id);
+                | UiAction::HoverBookmarkSubfolder(folder_id),
+            ) => {
+                let can_delete = ![
+                    imagine_core::BOOKMARKS_BAR_FOLDER_ID,
+                    imagine_core::OTHER_BOOKMARKS_FOLDER_ID,
+                ]
+                .contains(&folder_id);
                 ctxmenu::bookmark_folder_menu(folder_id, can_delete)
             }
             Some(UiAction::OpenBookmark { id, url }) => bookmark_items(id, &url),
-            Some(UiAction::DeleteBookmark(id) | UiAction::ToggleSelectBookmark(id) | UiAction::OpenBookmarkRowMenu(id)) => {
-                self.shared.bookmarks.iter().find(|b| b.id == id)
-                    .map_or_else(Vec::new, |b| bookmark_items(id, &b.url))
-            }
+            Some(
+                UiAction::DeleteBookmark(id)
+                | UiAction::ToggleSelectBookmark(id)
+                | UiAction::OpenBookmarkRowMenu(id),
+            ) => self
+                .shared
+                .bookmarks
+                .iter()
+                .find(|b| b.id == id)
+                .map_or_else(Vec::new, |b| bookmark_items(id, &b.url)),
             Some(UiAction::ActivateTab(id) | UiAction::CloseTab(id)) => {
                 ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
             }
-            Some(UiAction::ActivateSplitPane(id)) if self.win.last_frame.as_ref().is_some_and(|frame| contains(frame.tab_bar_rect, point)) => {
+            Some(UiAction::ActivateSplitPane(id))
+                if self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .is_some_and(|frame| contains(frame.tab_bar_rect, point)) =>
+            {
                 ctxmenu::tab_menu(&self.win.browser, id, other_windows, &self.win.video_tabs)
             }
-            Some(UiAction::OpenOmnibox | UiAction::OpenNewTabSearch | UiAction::DragCurrentUrl | UiAction::ExpandCompactPill) => {
-                ctxmenu::omnibox_menu(&self.win.browser)
-            }
+            Some(
+                UiAction::OpenOmnibox
+                | UiAction::OpenNewTabSearch
+                | UiAction::DragCurrentUrl
+                | UiAction::ExpandCompactPill,
+            ) => ctxmenu::omnibox_menu(&self.win.browser),
             Some(UiAction::OpenUrl(url)) => ctxmenu::link_menu(&self.win.browser, &url),
-            _ if manager && !selection.is_empty() => ctxmenu::bookmarks_selection_menu(selection.len()),
+            _ if manager && !selection.is_empty() => {
+                ctxmenu::bookmarks_selection_menu(selection.len())
+            }
             _ => ctxmenu::page_menu(&self.win.browser),
         }
     }
@@ -1761,26 +2265,46 @@ impl<'a> WindowContext<'a> {
     fn open_context_menu(&mut self, (x, y): (f32, f32), items: Vec<imagine_ui::ContextMenuItem>) {
         if !items.is_empty() && self.save_bookmark_popover() {
             self.win.ui.move_bookmarks_menu_open = false;
-            self.win.ui.open_context_menu(ContextMenuState { x, y, items });
+            self.win
+                .ui
+                .open_context_menu(ContextMenuState { x, y, items });
             self.win.ui.hovered_action = None;
             self.win.dirty = true;
         }
     }
 
     fn scroll_bookmark_dropdown(&mut self, point: (f32, f32), dy: f32) -> bool {
-        let Some((root, _)) = self.win.ui.open_bookmark_folder else { return false };
-        let Some(panel) = self.win.last_frame.as_ref().and_then(|frame| {
-            frame.bookmark_dropdown_panels.iter().rfind(|panel| contains(panel.rect, point))
-        }).copied() else { return false };
+        let Some((root, _)) = self.win.ui.open_bookmark_folder else {
+            return false;
+        };
+        let Some(panel) = self
+            .win
+            .last_frame
+            .as_ref()
+            .and_then(|frame| {
+                frame
+                    .bookmark_dropdown_panels
+                    .iter()
+                    .rfind(|panel| contains(panel.rect, point))
+            })
+            .copied()
+        else {
+            return false;
+        };
         let value = if panel.folder_id == root {
             &mut self.win.ui.bookmark_dropdown_scroll_y
         } else {
-            self.win.ui.bookmark_subfolder_scroll_y.entry(panel.folder_id).or_default()
+            self.win
+                .ui
+                .bookmark_subfolder_scroll_y
+                .entry(panel.folder_id)
+                .or_default()
         };
         let scroll = (value.clamp(0.0, panel.scroll_limit) - dy).clamp(0.0, panel.scroll_limit);
         if *value != scroll {
             *value = scroll;
-            self.win.ui.open_bookmark_subfolder = (panel.folder_id != root).then_some(panel.folder_id);
+            self.win.ui.open_bookmark_subfolder =
+                (panel.folder_id != root).then_some(panel.folder_id);
             self.retain_open_subfolder_scroll();
             self.win.ui.hovered_action = None;
             self.win.dirty = true;
@@ -1794,9 +2318,15 @@ impl<'a> WindowContext<'a> {
         let mut path = Vec::new();
         while let Some(id) = open.filter(|id| !path.contains(id)) {
             path.push(id);
-            open = self.shared.bookmark_folders.iter().find(|folder| folder.id == id).and_then(|folder| folder.parent_id);
+            open = self
+                .shared
+                .bookmark_folders
+                .iter()
+                .find(|folder| folder.id == id)
+                .and_then(|folder| folder.parent_id);
         }
-        ui.bookmark_subfolder_scroll_y.retain(|id, _| path.contains(id));
+        ui.bookmark_subfolder_scroll_y
+            .retain(|id, _| path.contains(id));
     }
 
     fn overlay_event(&mut self, event: WindowEvent) {
@@ -1808,27 +2338,43 @@ impl<'a> WindowContext<'a> {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
                 if let Some(rect) = self.win.last_frame.as_ref().and_then(|f| f.overlay_rect) {
-                    let (x, y) = (rect.x + self.win.overlay_cursor.0, rect.y + self.win.overlay_cursor.1);
+                    let (x, y) = (
+                        rect.x + self.win.overlay_cursor.0,
+                        rect.y + self.win.overlay_cursor.1,
+                    );
                     self.update_compact_pointer(x, y, true);
                 }
-                let hover = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1));
+                let hover = self.win.last_frame.as_ref().and_then(|f| {
+                    f.hit_test_overlay(self.win.overlay_cursor.0, self.win.overlay_cursor.1)
+                });
                 self.set_hover(hover, true);
             }
             WindowEvent::CursorLeft { .. } => {
                 self.win.last_overlay_pos = None;
                 self.set_hover(None, true);
             }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. }
-                if matches!(button, MouseButton::Left | MouseButton::Right) =>
-            {
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button,
+                ..
+            } if matches!(button, MouseButton::Left | MouseButton::Right) => {
                 self.win.title_bar_click = None;
                 if let (Some(o), Some(position)) = (&self.win.overlay, self.win.last_overlay_pos) {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
                 let (x, y) = self.win.overlay_cursor;
-                let hit = self.win.last_frame.as_ref().and_then(|f| f.hit_test_overlay(x, y));
+                let hit = self
+                    .win
+                    .last_frame
+                    .as_ref()
+                    .and_then(|f| f.hit_test_overlay(x, y));
                 if button == MouseButton::Right {
-                    if let Some(rect) = self.win.last_frame.as_ref().and_then(|frame| frame.overlay_rect) {
+                    if let Some(rect) = self
+                        .win
+                        .last_frame
+                        .as_ref()
+                        .and_then(|frame| frame.overlay_rect)
+                    {
                         let point = (rect.x + x, rect.y + y);
                         let items = self.context_items(hit, point, &[]);
                         self.open_context_menu(point, items);
@@ -1840,7 +2386,11 @@ impl<'a> WindowContext<'a> {
                     self.dismiss_popups();
                 }
             }
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
                 self.finish_split_divider_drag();
                 if self.win.dragging_opacity_slider.take().is_some() {
                     self.save_settings();
@@ -1848,7 +2398,10 @@ impl<'a> WindowContext<'a> {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if let (Some(o), Some(rect)) = (&self.win.overlay, self.win.last_frame.as_ref().and_then(|f| f.overlay_rect)) {
+                if let (Some(o), Some(rect)) = (
+                    &self.win.overlay,
+                    self.win.last_frame.as_ref().and_then(|f| f.overlay_rect),
+                ) {
                     let (x, y) = self.win.overlay_cursor;
                     let point = (rect.x + x, rect.y + y);
                     let dy = scroll_delta(delta, o.scale);
@@ -1870,9 +2423,19 @@ impl<'a> WindowContext<'a> {
         let cursor = match hover {
             Some(UiAction::OpenNewTabSearch) => CursorIcon::Text,
             Some(UiAction::DragChromeOpacitySlider) => CursorIcon::Pointer,
-            Some(UiAction::StartSplitDividerDrag(index)) => self.win.last_frame.as_ref()
-                .and_then(|frame| frame.splitter_rects.iter().find(|&&(i, _, rect)| i == index && contains(rect, self.win.cursor)))
-                .map_or(CursorIcon::Default, |&(_, kind, _)| split_divider_cursor(kind)),
+            Some(UiAction::StartSplitDividerDrag(index)) => self
+                .win
+                .last_frame
+                .as_ref()
+                .and_then(|frame| {
+                    frame
+                        .splitter_rects
+                        .iter()
+                        .find(|&&(i, _, rect)| i == index && contains(rect, self.win.cursor))
+                })
+                .map_or(CursorIcon::Default, |&(_, kind, _)| {
+                    split_divider_cursor(kind)
+                }),
             _ => CursorIcon::Default,
         };
         if overlay {
@@ -1886,9 +2449,16 @@ impl<'a> WindowContext<'a> {
         let panel_id = self.win.last_frame.as_ref().and_then(|frame| {
             if overlay {
                 let rect = frame.overlay_rect?;
-                point = (rect.x + self.win.overlay_cursor.0, rect.y + self.win.overlay_cursor.1);
+                point = (
+                    rect.x + self.win.overlay_cursor.0,
+                    rect.y + self.win.overlay_cursor.1,
+                );
             }
-            frame.bookmark_dropdown_panels.iter().rfind(|panel| contains(panel.rect, point)).map(|panel| panel.folder_id)
+            frame
+                .bookmark_dropdown_panels
+                .iter()
+                .rfind(|panel| contains(panel.rect, point))
+                .map(|panel| panel.folder_id)
         });
         let previous = self.win.ui.open_bookmark_subfolder;
         let root = self.win.ui.open_bookmark_folder.map(|(id, _)| id);
@@ -1897,13 +2467,20 @@ impl<'a> WindowContext<'a> {
             || (!matches!(hover, Some(UiAction::NoOp | UiAction::ToggleMenu))
                 && self.win.last_frame.as_ref().is_some_and(|frame| {
                     (overlay || frame.overlay_rect.is_none())
-                        && frame.main_menu_rect.is_some_and(|panel| contains(panel, point))
+                        && frame
+                            .main_menu_rect
+                            .is_some_and(|panel| contains(panel, point))
                 }));
         self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder, over_main_menu);
-        if matches!(self.win.ui.hovered_action,
-            Some(UiAction::OpenBookmark { .. } | UiAction::DeleteBookmark(_)
-                | UiAction::OpenFolderInTabs(_) | UiAction::OpenFolderInNewWindow(_)))
-        {
+        if matches!(
+            self.win.ui.hovered_action,
+            Some(
+                UiAction::OpenBookmark { .. }
+                    | UiAction::DeleteBookmark(_)
+                    | UiAction::OpenFolderInTabs(_)
+                    | UiAction::OpenFolderInNewWindow(_)
+            )
+        ) {
             if let Some(id) = panel_id.filter(|id| Some(*id) != root) {
                 self.win.ui.open_bookmark_subfolder = Some(id);
             }
@@ -1915,7 +2492,11 @@ impl<'a> WindowContext<'a> {
     }
 
     fn scroll_password_picker(&mut self, point: (f32, f32), dy: f32) -> bool {
-        let Some((panel, limit)) = self.win.last_frame.as_ref().and_then(|frame| frame.password_picker_scroll)
+        let Some((panel, limit)) = self
+            .win
+            .last_frame
+            .as_ref()
+            .and_then(|frame| frame.password_picker_scroll)
         else {
             return false;
         };
@@ -1979,7 +2560,9 @@ impl<'a> WindowContext<'a> {
         let edit_cmd = map_edit_event(event, self.win.modifiers);
         if editing {
             // Copier / coller / couper / tout sélectionner passent AVANT les raccourcis globaux.
-            if let Some(e @ (EditCmd::Copy | EditCmd::Paste | EditCmd::Cut | EditCmd::SelectAll)) = edit_cmd.clone() {
+            if let Some(e @ (EditCmd::Copy | EditCmd::Paste | EditCmd::Cut | EditCmd::SelectAll)) =
+                edit_cmd.clone()
+            {
                 self.apply_edit(e);
                 return;
             }
@@ -1999,10 +2582,19 @@ impl<'a> WindowContext<'a> {
             }
         } else if edit_cmd == Some(EditCmd::Copy) {
             // Hors édition : Cmd/Ctrl+C copie l'URL de l'onglet actif.
-            let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).filter(|u| !u.is_empty());
+            let url = self
+                .win
+                .browser
+                .active_tab_meta()
+                .map(|t| t.url.clone())
+                .filter(|u| !u.is_empty());
             if let Some(url) = url {
                 let ok = imagine_platform::write_clipboard_text(&url);
-                self.show_toast(if ok { "URL copiée" } else { "Copie indisponible" });
+                self.show_toast(if ok {
+                    "URL copiée"
+                } else {
+                    "Copie indisponible"
+                });
             }
             return;
         }
@@ -2012,15 +2604,24 @@ impl<'a> WindowContext<'a> {
         {
             if editing && matches!(cmd, ShortcutCmd::Back | ShortcutCmd::Forward) {
                 // Cmd+←/→ : début / fin de ligne dans l'éditeur (standard macOS).
-                if matches!(event.logical_key, Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)) {
-                    translated = Some(if cmd == ShortcutCmd::Back { EditCmd::Home } else { EditCmd::End });
+                if matches!(
+                    event.logical_key,
+                    Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                ) {
+                    translated = Some(if cmd == ShortcutCmd::Back {
+                        EditCmd::Home
+                    } else {
+                        EditCmd::End
+                    });
                 }
             } else {
                 self.run_shortcut(cmd);
                 return;
             }
         }
-        let Some(edit) = translated.or(edit_cmd) else { return };
+        let Some(edit) = translated.or(edit_cmd) else {
+            return;
+        };
         self.apply_edit(edit);
     }
 
@@ -2042,7 +2643,11 @@ impl<'a> WindowContext<'a> {
             self.on_history_search_edit(edit);
         } else if self.win.ui.settings_search_focused || self.win.ui.bookmarks_search_focused {
             let ui = &mut self.win.ui;
-            let search = if ui.settings_search_focused { &mut ui.settings_search } else { &mut ui.bookmarks_search };
+            let search = if ui.settings_search_focused {
+                &mut ui.settings_search
+            } else {
+                &mut ui.bookmarks_search
+            };
             edit_text(search, &mut self.win.select_all_field, edit);
             ui.page_scroll_y = 0.0;
             self.win.dirty = true;
@@ -2058,7 +2663,9 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::NewTab => UiAction::NewTab,
             ShortcutCmd::NewWindow => UiAction::NewWindow,
             ShortcutCmd::CloseTab => match self.win.browser.active_tab {
-                Some(id) if self.win.browser.active_split_group().is_some() => UiAction::CloseSplitPane(id),
+                Some(id) if self.win.browser.active_split_group().is_some() => {
+                    UiAction::CloseSplitPane(id)
+                }
                 Some(id) => UiAction::CloseTab(id),
                 None => return,
             },
@@ -2068,7 +2675,9 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::ToggleLayout => UiAction::ToggleLayout,
             ShortcutCmd::ToggleSplitPopover => UiAction::ToggleSplitPopover,
             ShortcutCmd::CycleSplitPane(delta) => {
-                if self.win.browser.active_split_group().is_some() && !self.win.ui.content_fullscreen {
+                if self.win.browser.active_split_group().is_some()
+                    && !self.win.ui.content_fullscreen
+                {
                     let previous = self.win.browser.active_tab;
                     if self.win.ui.find_open {
                         self.dispatch(UiAction::CloseFindInPage);
@@ -2079,7 +2688,11 @@ impl<'a> WindowContext<'a> {
                         self.win.dirty = true;
                     }
                 } else if cfg!(target_os = "macos") {
-                    self.run_shortcut(if delta > 0 { ShortcutCmd::NextTab } else { ShortcutCmd::PrevTab });
+                    self.run_shortcut(if delta > 0 {
+                        ShortcutCmd::NextTab
+                    } else {
+                        ShortcutCmd::PrevTab
+                    });
                 }
                 return;
             }
@@ -2095,7 +2708,9 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::OpenMemory => UiAction::OpenInternalPage(InternalPage::Memory),
             ShortcutCmd::ToggleBookmark => UiAction::OpenBookmarkPopover,
             ShortcutCmd::OpenHistory => UiAction::OpenInternalPage(InternalPage::History),
-            ShortcutCmd::OpenBookmarksManager => UiAction::OpenInternalPage(InternalPage::Bookmarks),
+            ShortcutCmd::OpenBookmarksManager => {
+                UiAction::OpenInternalPage(InternalPage::Bookmarks)
+            }
             ShortcutCmd::NewPrivateWindow => UiAction::NewPrivateWindow,
             ShortcutCmd::ToggleBookmarksBar => UiAction::ToggleBookmarksBar,
             ShortcutCmd::BookmarkAllTabs => UiAction::BookmarkAllTabs,
@@ -2115,7 +2730,9 @@ impl<'a> WindowContext<'a> {
             ShortcutCmd::ReopenClosedTab => {
                 if let Some(id) = self.win.browser.reopen_closed_tab(now_ms()) {
                     self.leave_fullscreen(true);
-                    self.win.browser.set_active_zoom(default_zoom(&self.win.browser.settings));
+                    self.win
+                        .browser
+                        .set_active_zoom(default_zoom(&self.win.browser.settings));
                     self.register_tab(id);
                     self.reset_active_tab_ui();
                 }
@@ -2161,7 +2778,12 @@ impl<'a> WindowContext<'a> {
                     self.leave_fullscreen(true);
                 } else if self.finish_split_divider_drag() {
                     self.win.last_divider_click = None;
-                } else if let Some(drag) = self.shared.pointer_drag.as_mut().filter(|drag| drag.window_key == self.win.key) {
+                } else if let Some(drag) = self
+                    .shared
+                    .pointer_drag
+                    .as_mut()
+                    .filter(|drag| drag.window_key == self.win.key)
+                {
                     drag.cancelled = true;
                     self.win.clear_split_drop();
                 } else if self.win.ui.context_menu.is_some() {
@@ -2219,7 +2841,9 @@ impl<'a> WindowContext<'a> {
         let zoom = update_tab_zoom(&mut self.win.browser, action);
         if let Some(zoom) = zoom {
             if self.shared.tabs.active_is_webview(&self.win.browser) {
-                self.shared.tabs.with_active(&self.win.browser, |r| r.set_zoom(zoom));
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.set_zoom(zoom));
             }
             if !self.win.ui.menu_open {
                 self.show_toast(format!("Zoom {}%", (zoom * 100.0).round()));
@@ -2242,13 +2866,25 @@ impl<'a> WindowContext<'a> {
                     self.win.select_all_field = false;
                 }
                 EditCmd::Submit => self.dispatch(UiAction::SubmitAddBookmarkModal),
-                edit if ui.add_bookmark_field == 0 => edit_text(&mut ui.add_bookmark_title, &mut self.win.select_all_field, edit),
-                edit => edit_text(&mut ui.add_bookmark_url, &mut self.win.select_all_field, edit),
+                edit if ui.add_bookmark_field == 0 => edit_text(
+                    &mut ui.add_bookmark_title,
+                    &mut self.win.select_all_field,
+                    edit,
+                ),
+                edit => edit_text(
+                    &mut ui.add_bookmark_url,
+                    &mut self.win.select_all_field,
+                    edit,
+                ),
             }
         } else if edit == EditCmd::Submit {
             self.dispatch(UiAction::SubmitNewFolderModal);
         } else {
-            edit_text(&mut ui.new_folder_name, &mut self.win.select_all_field, edit);
+            edit_text(
+                &mut ui.new_folder_name,
+                &mut self.win.select_all_field,
+                edit,
+            );
         }
         self.win.dirty = true;
     }
@@ -2281,7 +2917,9 @@ impl<'a> WindowContext<'a> {
             }
             EditCmd::Paste => {
                 if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win.ui.omnibox_insert_str(&t.replace(['\r', '\n'], " "));
+                    self.win
+                        .ui
+                        .omnibox_insert_str(&t.replace(['\r', '\n'], " "));
                     self.omnibox_refresh();
                 }
             }
@@ -2310,9 +2948,15 @@ impl<'a> WindowContext<'a> {
                 self.dispatch(UiAction::SubmitAddShortcut);
                 return;
             }
-            EditCmd::Complete => self.win.ui.add_shortcut_focus_url = !self.win.ui.add_shortcut_focus_url,
+            EditCmd::Complete => {
+                self.win.ui.add_shortcut_focus_url = !self.win.ui.add_shortcut_focus_url
+            }
             EditCmd::Copy => {
-                let t = if self.win.ui.add_shortcut_focus_url { self.win.ui.add_shortcut_url.clone() } else { self.win.ui.add_shortcut_title.clone() };
+                let t = if self.win.ui.add_shortcut_focus_url {
+                    self.win.ui.add_shortcut_url.clone()
+                } else {
+                    self.win.ui.add_shortcut_title.clone()
+                };
                 let ok = imagine_platform::write_clipboard_text(&t);
                 self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
             }
@@ -2320,7 +2964,9 @@ impl<'a> WindowContext<'a> {
             EditCmd::Insert(s) => self.win.ui.add_shortcut_insert(&s),
             EditCmd::Paste => {
                 if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win.ui.add_shortcut_insert(&t.replace(['\r', '\n'], " "));
+                    self.win
+                        .ui
+                        .add_shortcut_insert(&t.replace(['\r', '\n'], " "));
                 }
             }
             _ => {}
@@ -2348,7 +2994,9 @@ impl<'a> WindowContext<'a> {
             EditCmd::Insert(s) => self.win.ui.add_password_insert(&s),
             EditCmd::Paste => {
                 if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win.ui.add_password_insert(&t.replace(['\r', '\n'], " "));
+                    self.win
+                        .ui
+                        .add_password_insert(&t.replace(['\r', '\n'], " "));
                 }
             }
             _ => {}
@@ -2359,10 +3007,14 @@ impl<'a> WindowContext<'a> {
     fn find_query_changed(&mut self) {
         self.win.ui.find_results = None;
         if self.win.ui.find_query.is_empty() {
-            self.shared.tabs.with_active(&self.win.browser, |r| r.clear_find_in_page());
+            self.shared
+                .tabs
+                .with_active(&self.win.browser, |r| r.clear_find_in_page());
         } else {
             let q = self.win.ui.find_query.clone();
-            self.shared.tabs.with_active(&self.win.browser, |r| r.find_in_page(&q, true));
+            self.shared
+                .tabs
+                .with_active(&self.win.browser, |r| r.find_in_page(&q, true));
         }
         // `window.find()` peut rendre le focus natif à la WebView.
         imagine_platform::focus_chrome(&self.win.window);
@@ -2417,7 +3069,9 @@ impl<'a> WindowContext<'a> {
             EditCmd::Insert(s) => self.win.ui.history_search_insert(&s),
             EditCmd::Paste => {
                 if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win.ui.history_search_insert(&t.replace(['\r', '\n'], " "));
+                    self.win
+                        .ui
+                        .history_search_insert(&t.replace(['\r', '\n'], " "));
                 }
             }
             _ => {}
@@ -2429,20 +3083,38 @@ impl<'a> WindowContext<'a> {
     // ---------- Actions ----------
 
     fn submit_omnibox(&mut self) {
-        self.navigate_omnibox(self.win.ui.omnibox_selected);
+        // L'index 0 est la sélection par défaut ; une flèche vers une autre suggestion est un choix.
+        let index = self.win.ui.omnibox_selected;
+        self.navigate_omnibox(index, index > 0);
     }
 
-    fn navigate_omnibox(&mut self, index: usize) {
-        let (raw, search_query) = if let Some(suggestion) = self.win.ui.omnibox_suggestions.get(index) {
-            (suggestion.target_url.clone(), suggestion.search_query().map(str::to_owned))
-        } else {
-            let input = self.win.ui.omnibox_input.clone();
-            let query = match classify_input(&input) {
-                InputIntent::Search { query, .. } => Some(query),
-                _ => None,
+    fn navigate_omnibox(&mut self, index: usize, explicit: bool) {
+        // Mot-clé d'extension (« yt chat noir ») : prioritaire sur la suggestion par défaut,
+        // jamais enregistré ni envoyé au moteur de suggestions.
+        let keyword = crate::extensions::keyword_navigation(
+            &self.win.ui,
+            self.win.is_private,
+            explicit.then_some(index),
+        );
+        if let Some(url) = keyword {
+            self.win.ui.close_omnibox();
+            self.navigate_active(&url);
+            return;
+        }
+        let (raw, search_query) =
+            if let Some(suggestion) = self.win.ui.omnibox_suggestions.get(index) {
+                (
+                    suggestion.target_url.clone(),
+                    suggestion.search_query().map(str::to_owned),
+                )
+            } else {
+                let input = self.win.ui.omnibox_input.clone();
+                let query = match classify_input(&input) {
+                    InputIntent::Search { query, .. } => Some(query),
+                    _ => None,
+                };
+                (input, query)
             };
-            (input, query)
-        };
         self.win.ui.close_omnibox();
         if let Some(query) = search_query {
             self.record_omnibox_search(&query);
@@ -2475,14 +3147,27 @@ impl<'a> WindowContext<'a> {
                 }
                 self.win.video_tabs.remove(&tab);
                 self.win.compact.reset_tab_reading(tab);
+                self.win.compact.reset_tab_idle(tab);
             }
             self.clear_internal_editors();
+            if InternalPage::is_catalog_alias(raw) && !self.win.is_private {
+                self.extension_action(ExtensionAction::SwitchView(
+                    imagine_ui::ExtensionsView::Catalog,
+                ));
+            }
             self.win.ui.reader_scroll_y = 0.0;
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.find_results = None;
-            self.shared.tabs.apply_navigation(&mut self.win.browser, &mut self.win.ui);
+            self.shared
+                .tabs
+                .apply_navigation(&mut self.win.browser, &mut self.win.ui);
             self.sync_compact_active_tab();
-            if self.win.browser.active_tab_meta().is_some_and(|t| t.engine != EngineKind::Native) {
+            if self
+                .win
+                .browser
+                .active_tab_meta()
+                .is_some_and(|t| t.engine != EngineKind::Native)
+            {
                 self.win.ui.load_progress = 0.12;
                 self.win.load_started_at = Some(Instant::now());
             }
@@ -2510,13 +3195,52 @@ impl<'a> WindowContext<'a> {
         if self.win.browser.activate_tab(id, now) {
             self.clear_internal_editors();
             self.win.ui.page_scroll_y = 0.0;
-            self.win.ui.reader_scroll_y = self.win.browser.tab(id).map_or(0.0, |t| t.scroll_y as f32);
+            self.win.ui.reader_scroll_y =
+                self.win.browser.tab(id).map_or(0.0, |t| t.scroll_y as f32);
             self.sync_compact_active_tab();
         }
     }
 
+    /// Action d'extension ; une modification enregistrée est publiée aux vues web de toutes
+    /// les fenêtres normales, puis à leur interface au prochain `sync_windows`.
+    fn extension_action(&mut self, action: ExtensionAction) {
+        let changed = crate::extensions::handle(
+            &mut self.win.ui,
+            self.win.is_private,
+            &mut self.shared.extensions,
+            &self.shared.storage,
+            &mut self.win.pending_webextension,
+            || {
+                imagine_platform::pick_file_dialog(
+                    crate::extensions::PICKER_TITLE,
+                    crate::extensions::PICKER_EXTENSIONS,
+                )
+            },
+            action,
+        );
+        if changed {
+            self.shared
+                .tabs
+                .set_extensions(self.shared.extensions.items());
+            if self.shared.extensions.web_changed() {
+                self.shared
+                    .extensions
+                    .publish_web(&self.shared.storage, &mut self.shared.tabs);
+                if let Some(error) = self.shared.extensions.web_status() {
+                    self.win.ui.extension_status = Some(error);
+                }
+            }
+            self.shared.extensions_changed = true;
+            self.win.apply_chrome_translucency();
+        }
+        self.win.dirty = true;
+        self.win.window.request_redraw();
+    }
+
     fn dispatch(&mut self, action: UiAction) {
-        if action != UiAction::NoOp { self.win.select_all_field = false; }
+        if action != UiAction::NoOp {
+            self.win.select_all_field = false;
+        }
         if matches!(
             action,
             UiAction::OpenOmnibox
@@ -2546,15 +3270,34 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.context_menu.is_some() && action != UiAction::NoOp {
             self.win.ui.close_context_menu();
         }
-        let keep_menu = matches!(action, UiAction::NoOp | UiAction::ToggleMenu
-            | UiAction::HoverMainSubmenu(_) | UiAction::KeepSubmenuOpen
-            | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom);
-        let keep_folder = matches!(action, UiAction::NoOp | UiAction::KeepSubmenuOpen
-            | UiAction::OpenBookmarkBarFolder { .. } | UiAction::HoverBookmarkSubfolder(_)
-            | UiAction::DeleteBookmark(_));
+        let keep_menu = matches!(
+            action,
+            UiAction::NoOp
+                | UiAction::ToggleMenu
+                | UiAction::HoverMainSubmenu(_)
+                | UiAction::KeepSubmenuOpen
+                | UiAction::ZoomIn
+                | UiAction::ZoomOut
+                | UiAction::ResetZoom
+        );
+        let keep_folder = matches!(
+            action,
+            UiAction::NoOp
+                | UiAction::KeepSubmenuOpen
+                | UiAction::OpenBookmarkBarFolder { .. }
+                | UiAction::HoverBookmarkSubfolder(_)
+                | UiAction::DeleteBookmark(_)
+        );
         if self.win.ui.bookmark_popover.is_some()
-            && !matches!(action, UiAction::NoOp | UiAction::CloseBookmarkPopover | UiAction::RemovePopoverBookmark
-                | UiAction::TogglePopoverFolderMenu | UiAction::SetPopoverBookmarkFolder(_) | UiAction::OpenBookmarkPopover)
+            && !matches!(
+                action,
+                UiAction::NoOp
+                    | UiAction::CloseBookmarkPopover
+                    | UiAction::RemovePopoverBookmark
+                    | UiAction::TogglePopoverFolderMenu
+                    | UiAction::SetPopoverBookmarkFolder(_)
+                    | UiAction::OpenBookmarkPopover
+            )
         {
             let folder = self.win.ui.bookmark_popover.as_ref().map(|p| p.folder_id);
             if !self.save_bookmark_popover() {
@@ -2573,10 +3316,15 @@ impl<'a> WindowContext<'a> {
             self.win.ui.close_bookmark_dropdown();
             self.win.ui.hovered_action = None;
         }
-        if matches!(action, UiAction::ToggleSelectBookmark(_) | UiAction::ToggleSelectAllBookmarks
-            | UiAction::OpenEditBookmarkPopover(_) | UiAction::OpenBookmarkRowMenu(_)
-            | UiAction::OpenAddBookmarkModal | UiAction::OpenNewFolderModal)
-        {
+        if matches!(
+            action,
+            UiAction::ToggleSelectBookmark(_)
+                | UiAction::ToggleSelectAllBookmarks
+                | UiAction::OpenEditBookmarkPopover(_)
+                | UiAction::OpenBookmarkRowMenu(_)
+                | UiAction::OpenAddBookmarkModal
+                | UiAction::OpenNewFolderModal
+        ) {
             self.win.ui.bookmarks_search_focused = false;
         }
         if !matches!(action, UiAction::FocusHistorySearch | UiAction::NoOp) {
@@ -2592,14 +3340,46 @@ impl<'a> WindowContext<'a> {
     fn dispatch_inner(&mut self, action: UiAction) {
         let now = now_ms();
         match action {
+            UiAction::AddExtension => self.extension_action(ExtensionAction::Add),
+            UiAction::ConfirmExtensionInstall => {
+                self.extension_action(ExtensionAction::ConfirmInstall)
+            }
+            UiAction::CancelExtensionInstall => {
+                self.extension_action(ExtensionAction::CancelInstall)
+            }
+            UiAction::ToggleExtension(id) => self.extension_action(ExtensionAction::Toggle(id)),
+            UiAction::RequestRemoveExtension(id) => {
+                self.extension_action(ExtensionAction::RequestRemove(id))
+            }
+            UiAction::ConfirmRemoveExtension => {
+                self.extension_action(ExtensionAction::ConfirmRemove)
+            }
+            UiAction::CancelRemoveExtension => self.extension_action(ExtensionAction::CancelRemove),
+            UiAction::ExtensionsPage(page) => self.extension_action(ExtensionAction::Page(page)),
+            UiAction::ExtensionConsentPage(page) => {
+                self.extension_action(ExtensionAction::ConsentPage(page))
+            }
+            UiAction::SetExtensionsView(view) => {
+                self.extension_action(ExtensionAction::SwitchView(view))
+            }
+            UiAction::InstallCatalogExtension(id) => {
+                self.extension_action(ExtensionAction::SelectCatalogInstall(id))
+            }
             UiAction::ActivateTab(id) => self.activate(id),
-            UiAction::ActivateSplitPane(id) => { self.activate_split_pane(id, now); }
+            UiAction::ActivateSplitPane(id) => {
+                self.activate_split_pane(id, now);
+            }
             UiAction::ToggleSplitPopover => {
                 if !self.win.ui.content_fullscreen {
                     if self.win.ui.split_selected_tabs.len() >= 2 {
                         let transition = self.win.split_transition(None);
                         let selected = std::mem::take(&mut self.win.ui.split_selected_tabs);
-                        if self.win.browser.split_tabs_together(&selected, None, now).is_some() {
+                        if self
+                            .win
+                            .browser
+                            .split_tabs_together(&selected, None, now)
+                            .is_some()
+                        {
                             self.finish_split_change(Some(transition));
                         }
                     } else {
@@ -2612,14 +3392,24 @@ impl<'a> WindowContext<'a> {
             UiAction::SetSplitLayout(layout) => self.set_split_layout(layout, now),
             UiAction::ExitSplitView => self.set_split_layout(SplitLayout::Single, now),
             UiAction::CloseSplitGroup(id) => {
-                if let Some(group) = self.win.browser.split_groups.iter().find(|group| group.id == id) {
+                if let Some(group) = self
+                    .win
+                    .browser
+                    .split_groups
+                    .iter()
+                    .find(|group| group.id == id)
+                {
                     for tab in group.panes.clone() {
                         self.close_tab(tab, now);
                     }
                 }
             }
             UiAction::StartSplitDividerDrag(index) => self.start_split_divider_drag(index),
-            UiAction::PaneGoBack(tab) => { self.shared.tabs.with_tab(tab, |renderer| renderer.go_back()); }
+            UiAction::PaneGoBack(tab) => {
+                self.shared
+                    .tabs
+                    .with_tab(tab, |renderer| renderer.go_back());
+            }
             UiAction::PaneReload(tab) => {
                 if !self.shared.tabs.with_tab(tab, |renderer| renderer.reload()) {
                     self.win.browser.mark_tab_live(tab);
@@ -2642,7 +3432,11 @@ impl<'a> WindowContext<'a> {
                 self.win.close_popups();
                 if !was_open {
                     self.win.ui.split_pane_menu = self.win.last_frame.as_ref().and_then(|frame| {
-                        frame.pane_dots_rects.iter().find(|&&(id, _)| id == tab).copied()
+                        frame
+                            .pane_dots_rects
+                            .iter()
+                            .find(|&&(id, _)| id == tab)
+                            .copied()
                     });
                 }
             }
@@ -2673,7 +3467,11 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::SplitPickerChooseTab { picker, chosen } => {
                 let transition = self.win.split_transition(None);
-                if self.win.browser.replace_split_pane_with_tab(picker, chosen, now) {
+                if self
+                    .win
+                    .browser
+                    .replace_split_pane_with_tab(picker, chosen, now)
+                {
                     self.unregister_tab(picker);
                     self.finish_split_change(Some(transition));
                 }
@@ -2697,7 +3495,10 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::NewWindow | UiAction::NewPrivateWindow => {
                 self.win.close_popups();
-                self.command = Some(WindowCommand::Open { urls: Vec::new(), private: action == UiAction::NewPrivateWindow });
+                self.command = Some(WindowCommand::Open {
+                    urls: Vec::new(),
+                    private: action == UiAction::NewPrivateWindow,
+                });
             }
             UiAction::CheckForUpdates => {
                 self.win.close_popups();
@@ -2723,23 +3524,37 @@ impl<'a> WindowContext<'a> {
                 }
             }
             UiAction::OpenUrlInNewWindow(url) => {
-                self.command = Some(WindowCommand::Open { urls: vec![url], private: self.win.is_private });
+                self.command = Some(WindowCommand::Open {
+                    urls: vec![url],
+                    private: self.win.is_private,
+                });
             }
             UiAction::DetachTabToNewWindow(tab) => self.command = Some(WindowCommand::Detach(tab)),
             UiAction::MoveTabToWindow { tab, window_key } => {
-                self.command = Some(WindowCommand::MoveTab { tab, target: window_key });
+                self.command = Some(WindowCommand::MoveTab {
+                    tab,
+                    target: window_key,
+                });
             }
             UiAction::GoBack => {
                 self.leave_fullscreen(true);
-                self.shared.tabs.with_active(&self.win.browser, |r| r.go_back());
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.go_back());
             }
             UiAction::GoForward => {
                 self.leave_fullscreen(true);
-                self.shared.tabs.with_active(&self.win.browser, |r| r.go_forward());
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.go_forward());
             }
             UiAction::Reload => {
                 self.leave_fullscreen(true);
-                if !self.shared.tabs.with_active(&self.win.browser, |r| r.reload()) {
+                if !self
+                    .shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.reload())
+                {
                     if let Some(id) = self.win.browser.active_tab {
                         self.win.browser.mark_tab_live(id);
                     }
@@ -2748,7 +3563,14 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenOmnibox | UiAction::DragCurrentUrl => {
                 self.leave_fullscreen(true);
                 let initial = match self.win.browser.active_tab_meta() {
-                    Some(t) if !matches!(InternalPage::from_url(&t.url), Some(InternalPage::NewTab | InternalPage::SplitPicker)) => t.url.clone(),
+                    Some(t)
+                        if !matches!(
+                            InternalPage::from_url(&t.url),
+                            Some(InternalPage::NewTab | InternalPage::SplitPicker)
+                        ) =>
+                    {
+                        t.url.clone()
+                    }
                     _ => String::new(),
                 };
                 self.win.ui.open_omnibox(&initial);
@@ -2764,16 +3586,21 @@ impl<'a> WindowContext<'a> {
             UiAction::CloseOmnibox => self.win.ui.close_omnibox(),
             UiAction::SelectSuggestion(i) => {
                 if i < self.win.ui.omnibox_suggestions.len() {
-                    self.navigate_omnibox(i);
+                    self.navigate_omnibox(i, true);
                 }
                 self.destroy_overlay();
                 self.win.dirty = true;
                 self.win.window.request_redraw();
             }
-            UiAction::OpenUrl(url) | UiAction::OpenBookmark { url, .. } => self.navigate_active(&url),
+            UiAction::OpenUrl(url) | UiAction::OpenBookmark { url, .. } => {
+                self.navigate_active(&url)
+            }
             UiAction::OpenAddShortcut => self.win.ui.open_add_shortcut(),
             UiAction::SubmitAddShortcut => {
-                let (t, u) = (self.win.ui.add_shortcut_title.clone(), self.win.ui.add_shortcut_url.clone());
+                let (t, u) = (
+                    self.win.ui.add_shortcut_title.clone(),
+                    self.win.ui.add_shortcut_url.clone(),
+                );
                 if self.win.browser.add_shortcut(&t, &u).is_some() {
                     self.save_shortcuts();
                     self.win.ui.close_add_shortcut();
@@ -2803,7 +3630,11 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenInternalPage(p) => {
                 self.win.close_popups();
                 self.clear_internal_editors();
-                let on_native = self.win.browser.active_tab_meta().is_some_and(|t| t.engine == EngineKind::Native);
+                let on_native = self
+                    .win
+                    .browser
+                    .active_tab_meta()
+                    .is_some_and(|t| t.engine == EngineKind::Native);
                 if on_native {
                     self.navigate_active(p.url());
                 } else {
@@ -2812,7 +3643,9 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::ToggleReaderMode => {
                 self.win.ui.menu_open = false;
-                let Some(meta) = self.win.browser.active_tab_meta() else { return };
+                let Some(meta) = self.win.browser.active_tab_meta() else {
+                    return;
+                };
                 let target = match meta.engine {
                     EngineKind::WebView => EngineKind::Reader,
                     EngineKind::Reader => EngineKind::WebView,
@@ -2827,6 +3660,7 @@ impl<'a> WindowContext<'a> {
                     self.win.reader_scrolls.remove(&id);
                     self.win.ui.reader_scroll_y = 0.0;
                     self.win.compact.reset_tab_reading(id);
+                    self.win.compact.reset_tab_idle(id);
                     self.sync_compact_active_tab();
                 }
             }
@@ -2892,15 +3726,21 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::AdjustMaxLiveWebviews(d) => {
                 let p = &mut self.win.browser.settings.memory_policy;
-                p.max_live_webviews = (p.max_live_webviews as i64 + i64::from(d)).clamp(1, 16) as usize;
+                p.max_live_webviews =
+                    (p.max_live_webviews as i64 + i64::from(d)).clamp(1, 16) as usize;
                 self.save_settings();
             }
             UiAction::WindowMinimize => self.win.window.set_minimized(true),
-            UiAction::WindowMaximize => self.win.window.set_maximized(!self.win.window.is_maximized()),
+            UiAction::WindowMaximize => self
+                .win
+                .window
+                .set_maximized(!self.win.window.is_maximized()),
             UiAction::WindowClose => self.command = Some(WindowCommand::Close),
             UiAction::NoOp => {}
             UiAction::StopLoading => {
-                self.shared.tabs.with_active(&self.win.browser, |r| r.stop());
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.stop());
                 if let Some(id) = self.win.browser.active_tab {
                     if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
                         t.is_loading = false;
@@ -2932,7 +3772,10 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenEditBookmarkPopover(id) => self.open_edit_bookmark_popover(id),
             UiAction::OpenBookmarkRowMenu(id) => {
                 if let Some(bookmark) = self.shared.bookmarks.iter().find(|b| b.id == id) {
-                    self.open_context_menu(self.win.cursor, ctxmenu::bookmark_item_menu(id, &bookmark.url));
+                    self.open_context_menu(
+                        self.win.cursor,
+                        ctxmenu::bookmark_item_menu(id, &bookmark.url),
+                    );
                 }
             }
             UiAction::DeleteBookmark(id) => {
@@ -2941,7 +3784,11 @@ impl<'a> WindowContext<'a> {
                 self.bookmark_result(result);
             }
             UiAction::DeleteHistoryEntry(id) => {
-                self.shared.history_changed |= self.shared.storage.delete_history_entry(id).unwrap_or(false);
+                self.shared.history_changed |= self
+                    .shared
+                    .storage
+                    .delete_history_entry(id)
+                    .unwrap_or(false);
             }
             UiAction::ClearHistory => {
                 if self.shared.storage.clear_history().is_ok() {
@@ -2952,10 +3799,19 @@ impl<'a> WindowContext<'a> {
             UiAction::FocusHistorySearch => self.win.ui.history_search_focused = true,
             UiAction::SavePendingPassword => {
                 if let Some(p) = self.win.ui.pending_password.take() {
-                    match self.shared.storage.save_password(&p.origin, &p.username, &p.password, now) {
+                    match self.shared.storage.save_password(
+                        &p.origin,
+                        &p.username,
+                        &p.password,
+                        now,
+                    ) {
                         Ok(_) => {
                             if self.win.browser.settings.sync_os_keychain {
-                                let _ = imagine_platform::os_vault_save(&p.origin, &p.username, &p.password);
+                                let _ = imagine_platform::os_vault_save(
+                                    &p.origin,
+                                    &p.username,
+                                    &p.password,
+                                );
                             }
                             self.show_toast("Mot de passe enregistré");
                         }
@@ -2969,30 +3825,64 @@ impl<'a> WindowContext<'a> {
             UiAction::DismissPendingPassword => self.win.ui.pending_password = None,
             UiAction::AutofillPassword(id) => self.autofill(id),
             UiAction::TogglePasswordPicker => {
-                let open = !self.win.ui.password_picker_open && !self.win.matching_passwords.is_empty();
+                let open =
+                    !self.win.ui.password_picker_open && !self.win.matching_passwords.is_empty();
                 self.win.close_popups();
                 self.win.ui.password_picker_open = open;
             }
             UiAction::ToggleRevealPassword(id) => {
-                if self.win.ui.revealed_password.as_ref().is_some_and(|(rid, _)| *rid == id) {
+                if self
+                    .win
+                    .ui
+                    .revealed_password
+                    .as_ref()
+                    .is_some_and(|(rid, _)| *rid == id)
+                {
                     self.win.ui.revealed_password = None;
                 } else {
-                    self.win.ui.revealed_password = self.shared.storage.reveal_password(id).ok().flatten().map(|s| (id, s));
+                    self.win.ui.revealed_password = self
+                        .shared
+                        .storage
+                        .reveal_password(id)
+                        .ok()
+                        .flatten()
+                        .map(|s| (id, s));
                 }
             }
             UiAction::CopyPassword(id) => {
-                let ok = self.shared.storage.reveal_password(id).ok().flatten().is_some_and(|s| imagine_platform::write_clipboard_text(&s));
-                self.show_toast(if ok { "Mot de passe copié" } else { "Copie indisponible" });
+                let ok = self
+                    .shared
+                    .storage
+                    .reveal_password(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| imagine_platform::write_clipboard_text(&s));
+                self.show_toast(if ok {
+                    "Mot de passe copié"
+                } else {
+                    "Copie indisponible"
+                });
             }
             UiAction::DeletePassword(id) => {
                 let _ = self.shared.storage.delete_password(id);
-                if self.win.ui.revealed_password.as_ref().is_some_and(|(rid, _)| *rid == id) {
+                if self
+                    .win
+                    .ui
+                    .revealed_password
+                    .as_ref()
+                    .is_some_and(|(rid, _)| *rid == id)
+                {
                     self.win.ui.revealed_password = None;
                 }
                 self.show_toast("Mot de passe supprimé");
             }
             UiAction::OpenAddPassword => {
-                let origin = self.win.browser.active_tab_meta().map(|t| origin_of(&t.url)).unwrap_or_default();
+                let origin = self
+                    .win
+                    .browser
+                    .active_tab_meta()
+                    .map(|t| origin_of(&t.url))
+                    .unwrap_or_default();
                 self.win.ui.open_add_password(&origin);
             }
             UiAction::CancelAddPassword => self.win.ui.close_add_password(),
@@ -3001,7 +3891,11 @@ impl<'a> WindowContext<'a> {
                 let origin = self.win.ui.add_password_origin.clone();
                 let user = self.win.ui.add_password_user.clone();
                 let secret = std::mem::take(&mut self.win.ui.add_password_secret);
-                match self.shared.storage.save_password(&origin, &user, &secret, now) {
+                match self
+                    .shared
+                    .storage
+                    .save_password(&origin, &user, &secret, now)
+                {
                     Ok(_) => {
                         if self.win.browser.settings.sync_os_keychain {
                             let _ = imagine_platform::os_vault_save(&origin, &user, &secret);
@@ -3029,13 +3923,17 @@ impl<'a> WindowContext<'a> {
             },
             UiAction::CloseFindInPage => {
                 self.win.ui.close_find();
-                self.shared.tabs.with_active(&self.win.browser, |r| r.clear_find_in_page());
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.clear_find_in_page());
             }
             UiAction::FindNext | UiAction::FindPrev => {
                 let forward = action == UiAction::FindNext;
                 let q = self.win.ui.find_query.clone();
                 if !q.is_empty() {
-                    self.shared.tabs.with_active(&self.win.browser, |r| r.find_in_page(&q, forward));
+                    self.shared
+                        .tabs
+                        .with_active(&self.win.browser, |r| r.find_in_page(&q, forward));
                     imagine_platform::focus_chrome(&self.win.window);
                 }
                 self.win.focus_chrome_pending = true;
@@ -3054,8 +3952,13 @@ impl<'a> WindowContext<'a> {
                     self.leave_fullscreen(true);
                 }
                 if let Some(tab) = self.win.ui.pip_tab {
-                    if tab != id && self.win.browser.tab(id).is_some()
-                        && self.win.browser.tab(tab).is_some_and(|t| !t.protection.pinned)
+                    if tab != id
+                        && self.win.browser.tab(id).is_some()
+                        && self
+                            .win
+                            .browser
+                            .tab(tab)
+                            .is_some_and(|t| !t.protection.pinned)
                     {
                         self.stop_pip(tab, true);
                     }
@@ -3082,7 +3985,9 @@ impl<'a> WindowContext<'a> {
                 self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
             }
             UiAction::PasteIntoOmnibox => {
-                let text = imagine_platform::read_clipboard_text().unwrap_or_default().replace(['\r', '\n'], " ");
+                let text = imagine_platform::read_clipboard_text()
+                    .unwrap_or_default()
+                    .replace(['\r', '\n'], " ");
                 self.win.ui.open_omnibox(&text);
                 self.win.ui.omnibox_all_selected = false;
                 self.omnibox_refresh();
@@ -3099,27 +4004,34 @@ impl<'a> WindowContext<'a> {
                     self.navigate_active(&text);
                 }
             }
-            UiAction::PasteIntoPage => match imagine_platform::read_clipboard_text().filter(|t| !t.is_empty()) {
-                Some(text) => {
-                    self.shared.tabs.with_active(&self.win.browser, |r| r.paste_text(&text));
+            UiAction::PasteIntoPage => {
+                match imagine_platform::read_clipboard_text().filter(|t| !t.is_empty()) {
+                    Some(text) => {
+                        self.shared
+                            .tabs
+                            .with_active(&self.win.browser, |r| r.paste_text(&text));
+                    }
+                    None => self.show_toast("Presse-papiers vide"),
                 }
-                None => self.show_toast("Presse-papiers vide"),
-            },
+            }
             UiAction::ReplaceMisspelledWord(replacement) => {
                 if let Some(tab) = self.win.browser.active_tab {
                     self.shared.tabs.replace_spell_word(tab, &replacement);
                 }
             }
             UiAction::CloseContextMenu => self.win.ui.close_context_menu(),
-            UiAction::ImportBrowserProfile(idx) => match self.win.detected_browsers.get(idx).cloned() {
-                Some(b) => {
-                    let rep = imagine_storage::import_browser_profile(&self.shared.storage, &b, now);
-                    // L'import peut avoir écrit des favoris avant de produire un avertissement.
-                    self.shared.reload_bookmarks();
-                    self.finish_import(rep);
+            UiAction::ImportBrowserProfile(idx) => {
+                match self.win.detected_browsers.get(idx).cloned() {
+                    Some(b) => {
+                        let rep =
+                            imagine_storage::import_browser_profile(&self.shared.storage, &b, now);
+                        // L'import peut avoir écrit des favoris avant de produire un avertissement.
+                        self.shared.reload_bookmarks();
+                        self.finish_import(rep);
+                    }
+                    None => self.show_toast("Navigateur introuvable"),
                 }
-                None => self.show_toast("Navigateur introuvable"),
-            },
+            }
             UiAction::OpenGooglePasswordManager => {
                 self.open_url_in_new_tab("https://passwords.google.com/options", now);
                 self.win.ui.page_scroll_y = 0.0;
@@ -3138,8 +4050,10 @@ impl<'a> WindowContext<'a> {
             UiAction::OnboardingNext | UiAction::OnboardingBack | UiAction::OnboardingSkip => {
                 self.change_onboarding_step(action);
             }
-            UiAction::OnboardingSelectImportSource(_) | UiAction::OnboardingToggleImportBookmarks
-            | UiAction::OnboardingToggleImportHistory | UiAction::OnboardingToggleImportPasswords => {
+            UiAction::OnboardingSelectImportSource(_)
+            | UiAction::OnboardingToggleImportBookmarks
+            | UiAction::OnboardingToggleImportHistory
+            | UiAction::OnboardingToggleImportPasswords => {
                 self.change_onboarding_import(action);
             }
             UiAction::OnboardingRunImport => self.run_onboarding_import(now),
@@ -3151,34 +4065,53 @@ impl<'a> WindowContext<'a> {
                 s.sync_os_keychain = !s.sync_os_keychain;
                 let (on, name) = (s.sync_os_keychain, imagine_platform::os_vault_name());
                 self.save_settings();
-                self.show_toast(format!("Synchronisation {name} : {}", if on { "activée" } else { "désactivée" }));
+                self.show_toast(format!(
+                    "Synchronisation {name} : {}",
+                    if on { "activée" } else { "désactivée" }
+                ));
             }
             UiAction::LookupOsKeychain => self.lookup_os_keychain(now),
             UiAction::ImportFromOsKeychain => self.import_from_os_keychain(now),
-            UiAction::HoverMainSubmenu(submenu) => self.win.ui.set_hovered_action(Some(UiAction::HoverMainSubmenu(submenu))),
+            UiAction::HoverMainSubmenu(submenu) => self
+                .win
+                .ui
+                .set_hovered_action(Some(UiAction::HoverMainSubmenu(submenu))),
             UiAction::KeepSubmenuOpen => {}
             UiAction::ToggleWindowFullscreen => {
                 self.stop_current_pip();
-                let mode = self.win.window.fullscreen().is_none()
+                let mode = self
+                    .win
+                    .window
+                    .fullscreen()
+                    .is_none()
                     .then_some(winit::window::Fullscreen::Borderless(None));
                 self.win.window.set_fullscreen(mode);
             }
             UiAction::PrintPage => {
-                self.shared.tabs.with_active(&self.win.browser, |r| r.print_page());
+                self.shared
+                    .tabs
+                    .with_active(&self.win.browser, |r| r.print_page());
             }
             UiAction::OpenDevTools => {
                 let browser = &self.win.browser;
                 if self.shared.tabs.active_webview(browser).is_some() {
-                    self.shared.tabs.with_active(browser, |r| r.toggle_devtools().map(|_| ()));
+                    self.shared
+                        .tabs
+                        .with_active(browser, |r| r.toggle_devtools().map(|_| ()));
                 } else {
-                    self.show_toast("Ouvrez une page Web pour utiliser les outils de développement");
+                    self.show_toast(
+                        "Ouvrez une page Web pour utiliser les outils de développement",
+                    );
                 }
             }
             UiAction::SavePage | UiAction::ViewPageSource | UiAction::TakeScreenshot => {
                 self.run_page_tool(action);
             }
             UiAction::CreateShortcutFromActive => {
-                if let Some((title, url)) = self.win.browser.active_tab_meta()
+                if let Some((title, url)) = self
+                    .win
+                    .browser
+                    .active_tab_meta()
                     .filter(|t| bookmarks::is_web_url(&t.url))
                     .map(|t| (t.title.clone(), t.url.clone()))
                 {
@@ -3213,14 +4146,28 @@ impl<'a> WindowContext<'a> {
             UiAction::ReportIssue => self.open_url_in_new_tab(page_tools::ISSUES_URL, now),
             UiAction::OpenWhatsNew => self.open_url_in_new_tab(page_tools::RELEASES_URL, now),
             UiAction::QuitApp => self.shared.quit = true,
-            UiAction::SetLayout(_) | UiAction::SetTheme(_) | UiAction::SetAccent(_) | UiAction::ToggleHomeButton | UiAction::ToggleDownloadsButton
-            | UiAction::ToggleBookmarksBar | UiAction::SetBookmarksBarMode(_)
-            | UiAction::ToggleChromeTranslucency | UiAction::SetChromeOpacity(_)
-            | UiAction::ToggleNewTabShortcuts | UiAction::ToggleNewTabTintedBg
-            | UiAction::ResetAppearanceDefaults | UiAction::SetSearchEngine(_) | UiAction::ToggleAutocompleteUrls
-            | UiAction::CycleFontSize | UiAction::CycleDefaultZoom | UiAction::ToggleThirdPartyCookies
-            | UiAction::CycleSafeBrowsing | UiAction::ToggleAlwaysHttps | UiAction::ToggleDoNotTrack
-            | UiAction::CycleStartupBehavior | UiAction::ToggleRestoreTabs => self.update_preferences(action),
+            UiAction::SetLayout(_)
+            | UiAction::SetTheme(_)
+            | UiAction::SetAccent(_)
+            | UiAction::ToggleHomeButton
+            | UiAction::ToggleDownloadsButton
+            | UiAction::ToggleBookmarksBar
+            | UiAction::SetBookmarksBarMode(_)
+            | UiAction::ToggleChromeTranslucency
+            | UiAction::SetChromeOpacity(_)
+            | UiAction::ToggleNewTabShortcuts
+            | UiAction::ToggleNewTabTintedBg
+            | UiAction::ResetAppearanceDefaults
+            | UiAction::SetSearchEngine(_)
+            | UiAction::ToggleAutocompleteUrls
+            | UiAction::CycleFontSize
+            | UiAction::CycleDefaultZoom
+            | UiAction::ToggleThirdPartyCookies
+            | UiAction::CycleSafeBrowsing
+            | UiAction::ToggleAlwaysHttps
+            | UiAction::ToggleDoNotTrack
+            | UiAction::CycleStartupBehavior
+            | UiAction::ToggleRestoreTabs => self.update_preferences(action),
             UiAction::DragChromeOpacitySlider => {}
             UiAction::GoHome => self.navigate_active(InternalPage::NewTab.url()),
             UiAction::ClearBrowsingData => self.clear_browsing_data(),
@@ -3240,21 +4187,34 @@ impl<'a> WindowContext<'a> {
                     popover.folder_menu_open = false;
                 }
             }
-            UiAction::OpenBookmarkBarFolder { folder_id, anchor_x } => {
-                let open = self.win.ui.open_bookmark_folder.is_none_or(|(id, _)| id != folder_id);
+            UiAction::OpenBookmarkBarFolder {
+                folder_id,
+                anchor_x,
+            } => {
+                let open = self
+                    .win
+                    .ui
+                    .open_bookmark_folder
+                    .is_none_or(|(id, _)| id != folder_id);
                 self.win.close_popups();
                 self.win.ui.open_bookmark_folder = open.then_some((folder_id, anchor_x));
             }
             UiAction::HoverBookmarkSubfolder(id) => {
-                self.win.ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(id)));
+                self.win
+                    .ui
+                    .set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(id)));
                 self.retain_open_subfolder_scroll();
             }
             UiAction::OpenFolderInTabs(id) => self.open_folder_urls(id, false, now),
             UiAction::OpenFolderInNewWindow(id) => self.open_folder_urls(id, true, now),
-            UiAction::ToggleSidebarFolder(id) => toggle_id(&mut self.win.ui.expanded_sidebar_folders, id),
+            UiAction::ToggleSidebarFolder(id) => {
+                toggle_id(&mut self.win.ui.expanded_sidebar_folders, id)
+            }
             UiAction::SelectBookmarkFolder(id) => self.select_bookmark_folder(id),
             UiAction::FocusBookmarksSearch => self.win.ui.bookmarks_search_focused = true,
-            UiAction::ToggleSelectBookmark(id) => toggle_id(&mut self.win.ui.bookmarks_selected_ids, id),
+            UiAction::ToggleSelectBookmark(id) => {
+                toggle_id(&mut self.win.ui.bookmarks_selected_ids, id)
+            }
             UiAction::ToggleSelectAllBookmarks => self.toggle_select_all_bookmarks(),
             UiAction::ClearBookmarkSelection => self.clear_bookmark_selection(),
             UiAction::OpenSelectedBookmarksInTabs
@@ -3262,7 +4222,8 @@ impl<'a> WindowContext<'a> {
             | UiAction::OpenSelectedBookmarksPrivate => {
                 let urls = self.selected_bookmark_urls();
                 let new_window = action != UiAction::OpenSelectedBookmarksInTabs;
-                let private = self.win.is_private || action == UiAction::OpenSelectedBookmarksPrivate;
+                let private =
+                    self.win.is_private || action == UiAction::OpenSelectedBookmarksPrivate;
                 self.open_bookmark_urls(urls, new_window, private, now);
             }
             UiAction::CopySelectedBookmarksUrls => {
@@ -3270,7 +4231,10 @@ impl<'a> WindowContext<'a> {
                 self.dispatch_inner(UiAction::CopyText(urls));
             }
             UiAction::DeleteSelectedBookmarks => {
-                let result = self.shared.storage.delete_bookmarks(&self.win.ui.bookmarks_selected_ids);
+                let result = self
+                    .shared
+                    .storage
+                    .delete_bookmarks(&self.win.ui.bookmarks_selected_ids);
                 if self.bookmark_result(result) {
                     self.clear_bookmark_selection();
                 }
@@ -3340,7 +4304,10 @@ impl<'a> WindowContext<'a> {
         if change_preferences(&mut self.win.browser.settings, action) {
             self.save_settings();
             if cycle_bookmarks_bar {
-                self.show_toast(format!("Barre de favoris : {}", self.win.browser.settings.bookmarks_bar_mode.label()));
+                self.show_toast(format!(
+                    "Barre de favoris : {}",
+                    self.win.browser.settings.bookmarks_bar_mode.label()
+                ));
                 self.win.ui.dock_toast = true;
             }
         }
@@ -3353,8 +4320,11 @@ impl<'a> WindowContext<'a> {
         self.shared.history_changed |= history.is_ok();
         self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
 
-        let errors = [history.err().map(|e| e.to_string()), cookies.err().map(|e| e.to_string()),
-            web_data.err().map(|e| e.to_string())];
+        let errors = [
+            history.err().map(|e| e.to_string()),
+            cookies.err().map(|e| e.to_string()),
+            web_data.err().map(|e| e.to_string()),
+        ];
         for error in errors.iter().flatten() {
             tracing::warn!("effacement des données de navigation : {error}");
         }
@@ -3368,11 +4338,20 @@ impl<'a> WindowContext<'a> {
     }
 
     fn autofill(&mut self, id: i64) {
-        let Some(account) = self.win.matching_passwords.iter().find(|meta| meta.id == id) else {
+        let Some(account) = self
+            .win
+            .matching_passwords
+            .iter()
+            .find(|meta| meta.id == id)
+        else {
             return;
         };
-        let Ok(Some(secret)) = self.shared.storage.reveal_password(id) else { return };
-        if self.shared.tabs.with_active(&self.win.browser, |r| r.autofill_credentials(&account.username, &secret)) {
+        let Ok(Some(secret)) = self.shared.storage.reveal_password(id) else {
+            return;
+        };
+        if self.shared.tabs.with_active(&self.win.browser, |r| {
+            r.autofill_credentials(&account.username, &secret)
+        }) {
             self.show_toast("Identifiants remplis");
         }
     }
@@ -3401,7 +4380,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn import_passwords_csv(&mut self, now: u64) {
-        let Some(txt) = self.read_picked_file("Importer des mots de passe (CSV)", &["csv"]) else { return };
+        let Some(txt) = self.read_picked_file("Importer des mots de passe (CSV)", &["csv"]) else {
+            return;
+        };
         match imagine_storage::import_passwords_csv(&self.shared.storage, &txt, now) {
             Ok(n) => {
                 self.shared.last_import_report = Some(ImportReport {
@@ -3422,7 +4403,9 @@ impl<'a> WindowContext<'a> {
     }
 
     fn import_cookies_file(&mut self) {
-        let Some(txt) = self.read_picked_file("Importer des cookies", &["txt", "json"]) else { return };
+        let Some(txt) = self.read_picked_file("Importer des cookies", &["txt", "json"]) else {
+            return;
+        };
         match imagine_storage::import_cookies_content(&self.shared.storage, &txt) {
             Ok(n) => {
                 self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
@@ -3446,7 +4429,12 @@ impl<'a> WindowContext<'a> {
     /// Cherche les identifiants du site actif dans le coffre du système, les copie dans le coffre local et remplit la page.
     fn lookup_os_keychain(&mut self, now: u64) {
         let name = imagine_platform::os_vault_name();
-        let url = self.win.browser.active_tab_meta().map(|t| t.url.clone()).unwrap_or_default();
+        let url = self
+            .win
+            .browser
+            .active_tab_meta()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
         let origin = origin_of(&url);
         if origin.is_empty() {
             self.show_toast("Ouvrez d'abord un site web");
@@ -3455,10 +4443,16 @@ impl<'a> WindowContext<'a> {
         match imagine_platform::os_vault_lookup(&url) {
             Ok(found) if !found.is_empty() => {
                 let (user, secret) = found[0].clone();
-                if let Err(e) = self.shared.storage.save_password(&origin, &user, &secret, now) {
+                if let Err(e) = self
+                    .shared
+                    .storage
+                    .save_password(&origin, &user, &secret, now)
+                {
                     tracing::warn!("copie dans le coffre local : {e}");
                 }
-                self.shared.tabs.with_active(&self.win.browser, |r| r.autofill_credentials(&user, &secret));
+                self.shared.tabs.with_active(&self.win.browser, |r| {
+                    r.autofill_credentials(&user, &secret)
+                });
                 self.show_toast(format!("Rempli depuis {name}"));
             }
             Ok(_) => self.show_toast(format!("Aucun identifiant trouvé dans {name}")),
@@ -3478,7 +4472,12 @@ impl<'a> WindowContext<'a> {
             Ok(list) => {
                 let n = list
                     .iter()
-                    .filter(|(origin, user, pass)| self.shared.storage.save_password(origin, user, pass, now).is_ok())
+                    .filter(|(origin, user, pass)| {
+                        self.shared
+                            .storage
+                            .save_password(origin, user, pass, now)
+                            .is_ok()
+                    })
                     .count();
                 if let Err(e) = self.shared.storage.checkpoint() {
                     tracing::warn!("checkpoint après import du trousseau : {e}");
@@ -3506,9 +4505,15 @@ impl<'a> WindowContext<'a> {
             return;
         }
         let host = imagine_platform::extract_host(url);
-        let cookies = self.shared.storage.cookies_for_host(&host).unwrap_or_default();
+        let cookies = self
+            .shared
+            .storage
+            .cookies_for_host(&host)
+            .unwrap_or_default();
         if !cookies.is_empty() {
-            self.shared.tabs.with_tab(tab, |r| r.inject_cookies(&cookies));
+            self.shared
+                .tabs
+                .with_tab(tab, |r| r.inject_cookies(&cookies));
         }
     }
 
@@ -3527,7 +4532,13 @@ impl<'a> WindowContext<'a> {
         native_glass_active: bool,
     ) -> FrameOutput {
         let readers = self.win.pane_readers();
-        build_frame(&self.render_input(inline, (w, h), floating_separate_layer, native_glass_active, &readers))
+        build_frame(&self.render_input(
+            inline,
+            (w, h),
+            floating_separate_layer,
+            native_glass_active,
+            &readers,
+        ))
     }
 
     fn render_input<'frame>(
@@ -3555,7 +4566,9 @@ impl<'a> WindowContext<'a> {
             resize_inset: self.win.resize_inset(),
             inline_overlay: inline,
             overlay_opaque: self.win.overlay_opaque
-                || (self.win.overlay_failed && self.win.ui.split_drop_edge.is_some() && !self.win.wants_overlay()),
+                || (self.win.overlay_failed
+                    && self.win.ui.split_drop_edge.is_some()
+                    && !self.win.wants_overlay()),
             floating_separate_layer,
             native_glass_active,
             data: imagine_ui::PageData {
@@ -3588,38 +4601,59 @@ impl<'a> WindowContext<'a> {
             return Ok(());
         }
         let scale = self.win.window.scale_factor();
-        let (w, h) = ((f64::from(size.width) / scale) as f32, (f64::from(size.height) / scale) as f32);
+        let (w, h) = (
+            (f64::from(size.width) / scale) as f32,
+            (f64::from(size.height) / scale) as f32,
+        );
 
         let ui = &mut self.win.ui;
-        if ui.omnibox_from_newtab && !self.win.browser.active_tab_meta().is_some_and(|tab| {
-            tab.engine == EngineKind::Native
-                && (tab.url.is_empty() || InternalPage::from_url(&tab.url) == Some(InternalPage::NewTab))
-        }) {
+        if ui.omnibox_from_newtab
+            && !self.win.browser.active_tab_meta().is_some_and(|tab| {
+                tab.engine == EngineKind::Native
+                    && (tab.url.is_empty()
+                        || InternalPage::from_url(&tab.url) == Some(InternalPage::NewTab))
+            })
+        {
             ui.close_omnibox();
         }
         if ui.omnibox_open {
             let font = imagine_ui::layout::omnibox_input_font_size(&self.win.browser, ui);
-            ui.omnibox_cursor_x_px = self.shared.gpu.measure_text_width(ui.omnibox_text_before_cursor(), font, FontWeight::Regular);
+            ui.omnibox_cursor_x_px = self.shared.gpu.measure_text_width(
+                ui.omnibox_text_before_cursor(),
+                font,
+                FontWeight::Regular,
+            );
         }
 
         // Recherche dans la page et bannière mot de passe sont dockées dans la chrome : seuls
         // l'omnibox et le menu utilisent l'overlay.
         let onboarding = self.win.ui.onboarding.is_some();
-        let wants_overlay = !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
-        let active_is_webview = !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
-        let split = !onboarding && !self.win.ui.content_fullscreen && self.win.browser.active_split_group().is_some();
+        let wants_overlay =
+            !onboarding && !self.win.ui.content_fullscreen && self.win.wants_overlay();
+        let active_is_webview =
+            !onboarding && self.shared.tabs.active_is_webview(&self.win.browser);
+        let split = !onboarding
+            && !self.win.ui.content_fullscreen
+            && self.win.browser.active_split_group().is_some();
         let visible_tabs = self.win.browser.visible_tabs();
         let visible_has_webview = if split {
-            visible_tabs.iter().any(|&id| self.win.browser.tab(id)
-                .is_some_and(|tab| tab.engine == EngineKind::WebView))
+            visible_tabs.iter().any(|&id| {
+                self.win
+                    .browser
+                    .tab(id)
+                    .is_some_and(|tab| tab.engine == EngineKind::WebView)
+            })
         } else {
             active_is_webview
         };
-        let drag_overlays_allowed = !onboarding && !self.win.ui.content_fullscreen && !wants_overlay;
+        let drag_overlays_allowed =
+            !onboarding && !self.win.ui.content_fullscreen && !wants_overlay;
         let split_drop_preview = drag_overlays_allowed && self.win.ui.split_drop_edge.is_some();
         let tab_drag_overlay = tab_drag_overlay_active(drag_overlays_allowed, &self.win.ui);
-        let drag_overlay = drag_overlays_allowed && (tab_drag_overlay
-            || self.win.ui.bookmark_drag.is_some() || self.win.ui.split_dragging_divider.is_some());
+        let drag_overlay = drag_overlays_allowed
+            && (tab_drag_overlay
+                || self.win.ui.bookmark_drag.is_some()
+                || self.win.ui.split_dragging_divider.is_some());
         let overlay_requested = wants_overlay || drag_overlay;
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
@@ -3627,6 +4661,7 @@ impl<'a> WindowContext<'a> {
 
         let compact_wanted = self.win.is_compact_mode();
         {
+            self.win.refresh_compact_idle_inputs();
             let active = self.win.browser.active_tab_meta().map(|t| (t.id, t.engine));
             self.win.compact.sync_active_tab(
                 &mut self.win.ui,
@@ -3671,10 +4706,21 @@ impl<'a> WindowContext<'a> {
         let mut native_glass_active = cfg!(target_os = "macos") && floating_separate_layer;
 
         for id in visible_tabs {
-            if let Some(tab) = self.win.browser.tab(id).filter(|tab| tab.engine == EngineKind::Reader) {
-                self.win.reader_scrolls.entry(id).or_insert(tab.scroll_y as f32);
+            if let Some(tab) = self
+                .win
+                .browser
+                .tab(id)
+                .filter(|tab| tab.engine == EngineKind::Reader)
+            {
+                self.win
+                    .reader_scrolls
+                    .entry(id)
+                    .or_insert(tab.scroll_y as f32);
                 if let Some(doc) = self.shared.tabs.reader_doc(Some(id)) {
-                    self.win.reader_docs.entry(id).or_insert_with(|| doc.clone());
+                    self.win
+                        .reader_docs
+                        .entry(id)
+                        .or_insert_with(|| doc.clone());
                 }
             }
         }
@@ -3683,13 +4729,28 @@ impl<'a> WindowContext<'a> {
         if self.win.split_transition.is_some() {
             self.win.split_anim.cancel(&mut self.win.ui);
         } else {
-            self.win.split_anim.step(&mut self.win.ui, now, reduce_motion);
+            self.win
+                .split_anim
+                .step(&mut self.win.ui, now, reduce_motion);
         }
         let readers = self.win.pane_readers();
-        let mut input = self.render_input(false, (w, h), floating_separate_layer, native_glass_active, &readers);
-        let pip_can_cover_overlay = overlay_requested && !active_is_webview && !self.win.overlay_failed
+        let mut input = self.render_input(
+            false,
+            (w, h),
+            floating_separate_layer,
+            native_glass_active,
+            &readers,
+        );
+        let pip_can_cover_overlay = overlay_requested
+            && !active_is_webview
+            && !self.win.overlay_failed
             && self.win.ui.pip_tab.is_some()
-            && pip_target(&self.win.browser, &self.win.ui, imagine_ui::layout::content_bounds(&input)).is_some();
+            && pip_target(
+                &self.win.browser,
+                &self.win.ui,
+                imagine_ui::layout::content_bounds(&input),
+            )
+            .is_some();
         let mac_floating_covers_overlay = cfg!(target_os = "macos")
             && overlay_requested
             && floating_separate_layer
@@ -3712,25 +4773,56 @@ impl<'a> WindowContext<'a> {
         let mut out = build_frame(&input);
         if let Some(transition) = self.win.split_transition.take() {
             let to = split_frame_rects(&out, self.win.browser.active_tab, None);
-            self.win.split_anim.start(&transition.from, &to, transition.spawn, now, reduce_motion);
-            if self.win.split_anim.step(&mut self.win.ui, now, reduce_motion).0 {
-                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
+            self.win
+                .split_anim
+                .start(&transition.from, &to, transition.spawn, now, reduce_motion);
+            if self
+                .win
+                .split_anim
+                .step(&mut self.win.ui, now, reduce_motion)
+                .0
+            {
+                out = self.build_with_floating(
+                    inline,
+                    w,
+                    h,
+                    floating_separate_layer,
+                    native_glass_active,
+                );
             }
         }
         if use_window {
             let was_opaque = self.win.overlay_opaque;
             let mut ok = out.overlay_rect.is_some_and(|rect| {
-                self.ensure_overlay(el, rect, &out.overlay_panels, scale, out.overlay_pointer_passthrough)
+                self.ensure_overlay(
+                    el,
+                    rect,
+                    &out.overlay_panels,
+                    scale,
+                    out.overlay_pointer_passthrough,
+                )
             });
             if ok && self.win.overlay_opaque != was_opaque {
-                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
+                out = self.build_with_floating(
+                    inline,
+                    w,
+                    h,
+                    floating_separate_layer,
+                    native_glass_active,
+                );
                 if tab_drag_overlay && self.win.overlay_opaque {
                     // Le repli de l'aperçu Split est dessiné dans la fenêtre principale.
                     self.destroy_overlay();
                     self.win.overlay_opaque = true;
                 } else {
                     ok = out.overlay_rect.is_some_and(|rect| {
-                        self.ensure_overlay(el, rect, &out.overlay_panels, scale, out.overlay_pointer_passthrough)
+                        self.ensure_overlay(
+                            el,
+                            rect,
+                            &out.overlay_panels,
+                            scale,
+                            out.overlay_pointer_passthrough,
+                        )
                     });
                 }
             }
@@ -3738,12 +4830,22 @@ impl<'a> WindowContext<'a> {
                 self.win.overlay_failed = true;
                 self.destroy_overlay();
                 inline = !tab_drag_overlay;
-                tracing::warn!(split_drop_preview, inline, "overlay transparent indisponible");
+                tracing::warn!(
+                    split_drop_preview,
+                    inline,
+                    "overlay transparent indisponible"
+                );
                 if inline && floating_separate_layer {
                     floating_separate_layer = false;
                     native_glass_active = false;
                 }
-                out = self.build_with_floating(inline, w, h, floating_separate_layer, native_glass_active);
+                out = self.build_with_floating(
+                    inline,
+                    w,
+                    h,
+                    floating_separate_layer,
+                    native_glass_active,
+                );
             } else if !ok {
                 self.destroy_overlay();
             }
@@ -3752,10 +4854,14 @@ impl<'a> WindowContext<'a> {
         }
 
         if self.win.ui.pip_custom_rect.is_some()
-            && self.win.last_frame.as_ref().map(|frame| frame.content_rect) != Some(out.content_rect)
+            && self.win.last_frame.as_ref().map(|frame| frame.content_rect)
+                != Some(out.content_rect)
         {
             let rect = imagine_ui::resolve_pip_rect(
-                out.content_rect, self.win.ui.pip_corner, self.win.ui.pip_custom_rect, self.win.ui.pip_aspect,
+                out.content_rect,
+                self.win.ui.pip_corner,
+                self.win.ui.pip_custom_rect,
+                self.win.ui.pip_aspect,
             );
             if rect.width > 0.0 {
                 self.win.ui.pip_custom_rect = Some(rect);
@@ -3772,16 +4878,40 @@ impl<'a> WindowContext<'a> {
         }
         if !onboarding {
             let active = self.win.browser.active_tab;
-            let single = active.map(|id| (id, self.win.ui.split_animated_panes.get(&id).copied().unwrap_or(out.content_rect)));
-            let panes = if out.split_active { &out.pane_webview_rects[..] } else { single.as_slice() };
+            let single = active.map(|id| {
+                (
+                    id,
+                    self.win
+                        .ui
+                        .split_animated_panes
+                        .get(&id)
+                        .copied()
+                        .unwrap_or(out.content_rect),
+                )
+            });
+            let panes = if out.split_active {
+                &out.pane_webview_rects[..]
+            } else {
+                single.as_slice()
+            };
             self.created_webview = self.shared.tabs.sync_visible(
-                &mut self.win.browser, &self.win.window, panes, active, pip_target, hide, self.win.is_private,
+                &mut self.win.browser,
+                &self.win.window,
+                panes,
+                active,
+                pip_target,
+                hide,
+                self.win.is_private,
             );
         }
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
         if self.win.focus_chrome_pending {
             self.win.focus_chrome_pending = false;
-            if self.win.ui.find_open || self.win.ui.omnibox_open || self.win.ui.bookmark_popover.is_some() || !active_is_webview {
+            if self.win.ui.find_open
+                || self.win.ui.omnibox_open
+                || self.win.ui.bookmark_popover.is_some()
+                || !active_is_webview
+            {
                 imagine_platform::focus_chrome(&self.win.window);
             }
         }
@@ -3844,7 +4974,10 @@ impl<'a> WindowContext<'a> {
                     floating.regions = regions;
                     floating.scale = scale;
                 }
-                imagine_platform::bind_owner_floating_overlay(&self.win.window, Some(&floating.window));
+                imagine_platform::bind_owner_floating_overlay(
+                    &self.win.window,
+                    Some(&floating.window),
+                );
                 if !floating.visible {
                     floating.window.set_visible(true);
                     floating.visible = true;
@@ -3854,7 +4987,8 @@ impl<'a> WindowContext<'a> {
             self.win.hide_floating_layer();
         }
 
-        self.win.sync_window_buttons(out.compact_active, out.compact_tabs_visible);
+        self.win
+            .sync_window_buttons(out.compact_active, out.compact_tabs_visible);
 
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
@@ -3864,19 +4998,35 @@ impl<'a> WindowContext<'a> {
         {
             self.shared.ensure_mascot_texture()?;
         }
-        let main_res = self.shared.gpu.render(&mut self.win.surface, &out.main_list, scale as f32);
+        let main_res = self
+            .shared
+            .gpu
+            .render(&mut self.win.surface, &out.main_list, scale as f32);
         #[cfg(target_os = "macos")]
         if out.compact_active && floating_separate_layer {
-            if let (Some(floating), Some(list)) = (self.win.floating.as_mut(), out.floating_list.as_ref()) {
-                if let Err(e) = self.shared.gpu.render(&mut floating.surface, list, scale as f32) {
+            if let (Some(floating), Some(list)) =
+                (self.win.floating.as_mut(), out.floating_list.as_ref())
+            {
+                if let Err(e) = self
+                    .shared
+                    .gpu
+                    .render(&mut floating.surface, list, scale as f32)
+                {
                     tracing::warn!("rendu couche flottante : {e}");
                 }
             }
         }
         #[cfg(target_os = "windows")]
         if out.compact_active && floating_separate_layer {
-            if let (Some(floating), Some(list)) = (self.win.floating_overlay.as_mut(), out.floating_list.as_ref()) {
-                if let Err(e) = self.shared.gpu.render(&mut floating.surface, list, scale as f32) {
+            if let (Some(floating), Some(list)) = (
+                self.win.floating_overlay.as_mut(),
+                out.floating_list.as_ref(),
+            ) {
+                if let Err(e) = self
+                    .shared
+                    .gpu
+                    .render(&mut floating.surface, list, scale as f32)
+                {
                     tracing::warn!("rendu overlay flottant : {e}");
                 }
             }
@@ -3887,10 +5037,20 @@ impl<'a> WindowContext<'a> {
             }
         }
         if let Some(panel) = out.customize_panel_rect {
-            self.win.ui.customize_scroll_y = self.win.ui.customize_scroll_y.clamp(0.0, imagine_ui::customize::customize_scroll_limit(panel));
+            self.win.ui.customize_scroll_y = self
+                .win
+                .ui
+                .customize_scroll_y
+                .clamp(0.0, imagine_ui::customize::customize_scroll_limit(panel));
         }
-        if !onboarding && self.active_page() == Some(InternalPage::Settings) && !self.win.ui.content_fullscreen {
-            self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(0.0, imagine_ui::pages::settings_scroll_limit(out.content_rect));
+        if !onboarding
+            && self.active_page() == Some(InternalPage::Settings)
+            && !self.win.ui.content_fullscreen
+        {
+            self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(
+                0.0,
+                imagine_ui::pages::settings_scroll_limit(out.content_rect),
+            );
         }
         // Seule la géométrie interactive est relue. Libère aussi la capacité des listes.
         out.main_list = Default::default();
@@ -3899,7 +5059,10 @@ impl<'a> WindowContext<'a> {
         self.win.frame_tab = self.win.browser.active_tab;
         self.win.tab_drop_content = out.tab_drop_content;
         self.win.last_frame = Some(out);
-        if self.win.bookmark_animation_active() || self.win.compact.is_animating() || self.win.split_anim.is_animating() {
+        if self.win.bookmark_animation_active()
+            || self.win.compact.is_animating()
+            || self.win.split_anim.is_animating()
+        {
             // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
             self.win.window.request_redraw();
         }
@@ -4060,10 +5223,16 @@ impl<'a> WindowContext<'a> {
     }
 
     fn ensure_overlay(
-        &mut self, el: &ActiveEventLoop, rect: Rect, panels: &[(Rect, f32)], scale: f64,
+        &mut self,
+        el: &ActiveEventLoop,
+        rect: Rect,
+        panels: &[(Rect, f32)],
+        scale: f64,
         pointer_passthrough: bool,
     ) -> bool {
-        let Ok(ip) = self.win.window.inner_position() else { return false };
+        let Ok(ip) = self.win.window.inner_position() else {
+            return false;
+        };
         let pos = PhysicalPosition::new(
             ip.x + (f64::from(rect.x) * scale).round() as i32,
             ip.y + (f64::from(rect.y) * scale).round() as i32,
@@ -4072,12 +5241,19 @@ impl<'a> WindowContext<'a> {
             ((f64::from(rect.width) * scale).ceil() as u32).max(1),
             ((f64::from(rect.height) * scale).ceil() as u32).max(1),
         );
-        let clip_panels = || panels.iter().map(|(r, radius)| (r.x, r.y, r.width, r.height, *radius)).collect::<Vec<_>>();
+        let clip_panels = || {
+            panels
+                .iter()
+                .map(|(r, radius)| (r.x, r.y, r.width, r.height, *radius))
+                .collect::<Vec<_>>()
+        };
         if let Some(o) = self.win.overlay.as_mut() {
             let scale_changed = o.scale != scale;
             if o.surface.config.width != size.width || o.surface.config.height != size.height {
                 let _ = o.window.request_inner_size(size);
-                self.shared.gpu.resize_surface(&mut o.surface, size.width, size.height);
+                self.shared
+                    .gpu
+                    .resize_surface(&mut o.surface, size.width, size.height);
             }
             if self.win.overlay_opaque {
                 let panels = clip_panels();
@@ -4111,9 +5287,14 @@ impl<'a> WindowContext<'a> {
             use winit::platform::windows::WindowAttributesExtWindows;
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-            let Ok(handle) = self.win.window.window_handle() else { return false };
-            let RawWindowHandle::Win32(raw) = handle.as_raw() else { return false };
-            attrs.with_skip_taskbar(true)
+            let Ok(handle) = self.win.window.window_handle() else {
+                return false;
+            };
+            let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+                return false;
+            };
+            attrs
+                .with_skip_taskbar(true)
                 .with_owner_window(raw.hwnd.get())
                 .with_undecorated_shadow(false)
                 .with_no_redirection_bitmap(true)
@@ -4143,7 +5324,11 @@ impl<'a> WindowContext<'a> {
                     Vec::new()
                 };
                 self.win.overlay = Some(OverlayWin {
-                    surface, window: win, pos, scale, clip_panels: panels,
+                    surface,
+                    window: win,
+                    pos,
+                    scale,
+                    clip_panels: panels,
                     #[cfg(not(target_os = "windows"))]
                     pointer_passthrough,
                 });
@@ -4161,7 +5346,11 @@ impl<'a> WindowContext<'a> {
     }
 
     fn destroy_overlay(&mut self) {
-        let was_focused = self.win.overlay.as_ref().is_some_and(|o| o.window.has_focus());
+        let was_focused = self
+            .win
+            .overlay
+            .as_ref()
+            .is_some_and(|o| o.window.has_focus());
         self.win.destroy_overlay();
         if was_focused {
             self.win.window.focus_window();
@@ -4188,17 +5377,34 @@ fn split_divider_cursor(kind: SplitDividerKind) -> CursorIcon {
     }
 }
 
-fn split_frame_rects(frame: &FrameOutput, active: Option<TabId>, single: Option<Rect>) -> Vec<(TabId, Rect)> {
+fn split_frame_rects(
+    frame: &FrameOutput,
+    active: Option<TabId>,
+    single: Option<Rect>,
+) -> Vec<(TabId, Rect)> {
     if frame.split_active {
         frame.pane_rects.clone()
     } else {
-        active.into_iter().map(|tab| (tab, single.unwrap_or(frame.content_rect))).collect()
+        active
+            .into_iter()
+            .map(|tab| (tab, single.unwrap_or(frame.content_rect)))
+            .collect()
     }
 }
 
-fn split_reader_at(browser: &BrowserState, panes: &[(TabId, Rect)], point: (f32, f32)) -> Option<TabId> {
-    let &(id, _) = panes.iter().rev().find(|&&(_, rect)| contains(rect, point))?;
-    browser.tab(id).is_some_and(|tab| tab.engine == EngineKind::Reader).then_some(id)
+fn split_reader_at(
+    browser: &BrowserState,
+    panes: &[(TabId, Rect)],
+    point: (f32, f32),
+) -> Option<TabId> {
+    let &(id, _) = panes
+        .iter()
+        .rev()
+        .find(|&&(_, rect)| contains(rect, point))?;
+    browser
+        .tab(id)
+        .is_some_and(|tab| tab.engine == EngineKind::Reader)
+        .then_some(id)
 }
 
 fn toggle_split_selection(selection: &mut Vec<TabId>, active: Option<TabId>, tab: TabId) {
@@ -4226,7 +5432,13 @@ fn find_opacity_slider_track(tracks: &[Rect], point: (f32, f32)) -> Option<Rect>
         .or_else(|| tracks.first().copied())
 }
 
-fn update_pip_aspect(ui: &mut UiState, tab: TabId, width: u32, height: u32, content: Option<Rect>) -> bool {
+fn update_pip_aspect(
+    ui: &mut UiState,
+    tab: TabId,
+    width: u32,
+    height: u32,
+    content: Option<Rect>,
+) -> bool {
     if ui.pip_tab != Some(tab) {
         return false;
     }
@@ -4246,8 +5458,12 @@ fn update_pip_aspect(ui: &mut UiState, tab: TabId, width: u32, height: u32, cont
 
 fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(TabId, Rect)> {
     let tab = ui.pip_tab?;
-    if browser.visible_tabs().contains(&tab) || !browser.tab(tab).is_some_and(|t| t.engine == EngineKind::WebView)
-        || ui.content_fullscreen || ui.onboarding.is_some()
+    if browser.visible_tabs().contains(&tab)
+        || !browser
+            .tab(tab)
+            .is_some_and(|t| t.engine == EngineKind::WebView)
+        || ui.content_fullscreen
+        || ui.onboarding.is_some()
     {
         return None;
     }
@@ -4258,23 +5474,78 @@ fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(Ta
 }
 
 fn tab_drag_overlay_active(drag_overlays_allowed: bool, ui: &UiState) -> bool {
-    drag_overlays_allowed && (ui.split_drop_edge.is_some()
-        || (ui.dragging_tab.is_some() && ui.split_drop_cursor.is_some()))
+    drag_overlays_allowed
+        && (ui.split_drop_edge.is_some()
+            || (ui.dragging_tab.is_some() && ui.split_drop_cursor.is_some()))
 }
 
-fn use_overlay_window(requested: bool, active_is_webview: bool, pip_visible: bool, failed: bool) -> bool {
+fn use_overlay_window(
+    requested: bool,
+    active_is_webview: bool,
+    pip_visible: bool,
+    failed: bool,
+) -> bool {
     requested && (active_is_webview || pip_visible) && !failed
 }
 
 impl WinState {
-    fn tick_compact(&mut self, now: Instant) -> CompactTickOutput {
-        let active = self.is_compact_mode();
+    /// Saisie, glissement ou panneau en cours : l'inactivité de la barre URL est suspendue.
+    fn refresh_compact_idle_inputs(&mut self) {
+        let blocked = self.ui.find_open
+            || self.ui.customize_open
+            || self.ui.bookmark_drag.is_some()
+            || self.ui.split_dragging_divider.is_some()
+            || self.dragging_split_divider.is_some();
+        self.compact.set_idle_input_blocked(blocked);
+    }
+
+    /// Activité réelle sans position (molette Reader) : reporte l'inactivité ou réaffiche la barre.
+    fn note_compact_activity(&mut self, now: Instant) {
+        if !self.is_compact_mode() {
+            return;
+        }
+        self.refresh_compact_idle_inputs();
         let pinned = self.browser.settings.compact_tabs_pinned;
         let overlay_open = self.wants_overlay();
-        let keep = self.last_frame.as_ref()
+        self.dirty |= self.compact.on_activity(
+            &mut self.ui,
+            pinned,
+            overlay_open,
+            now,
+            prefers_reduced_motion(),
+        );
+    }
+
+    fn tick_compact(&mut self, now: Instant) -> CompactTickOutput {
+        self.refresh_compact_idle_inputs();
+        // Détecte changement d'onglet/moteur/mode même sans événement dédié.
+        // Mode, épinglage et menus ne dépendent pas de l'état compact : calculés une seule fois.
+        let active_tab = self.browser.active_tab_meta().map(|t| (t.id, t.engine));
+        let compact_mode = self.is_compact_mode();
+        let pinned = self.browser.settings.compact_tabs_pinned;
+        let overlay_open = self.wants_overlay();
+        let reduce_motion = prefers_reduced_motion();
+        self.dirty |= self.compact.sync_active_tab(
+            &mut self.ui,
+            active_tab,
+            compact_mode,
+            pinned,
+            overlay_open,
+            now,
+            reduce_motion,
+        );
+        let keep = self
+            .last_frame
+            .as_ref()
             .map_or(&[][..], |frame| frame.compact_hover_keep_rects.as_slice());
         let tick = self.compact.tick(
-            &mut self.ui, active, pinned, overlay_open, keep, now, prefers_reduced_motion(),
+            &mut self.ui,
+            compact_mode,
+            pinned,
+            overlay_open,
+            keep,
+            now,
+            reduce_motion,
         );
         self.dirty |= tick.dirty;
         tick
@@ -4338,9 +5609,11 @@ impl WinState {
                 floating.visible = false;
             }
             floating.layer.set_hit_regions(&[]);
-            floating
-                .layer
-                .set_backdrop_regions(&[], imagine_platform::FloatingBackdrop::None, false);
+            floating.layer.set_backdrop_regions(
+                &[],
+                imagine_platform::FloatingBackdrop::None,
+                false,
+            );
         }
         #[cfg(target_os = "windows")]
         if let Some(floating) = self.floating_overlay.as_mut() {
@@ -4406,14 +5679,23 @@ impl WinState {
     }
 
     fn sync_video_presence(&mut self) {
-        self.video_tabs.retain(|&id| self.browser.tab(id).is_some_and(|t| {
-            t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated
-        }));
-        self.ui.active_tab_has_video = self.browser.active_tab.is_some_and(|id| self.video_tabs.contains(&id));
+        self.video_tabs.retain(|&id| {
+            self.browser.tab(id).is_some_and(|t| {
+                t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated
+            })
+        });
+        self.ui.active_tab_has_video = self
+            .browser
+            .active_tab
+            .is_some_and(|id| self.video_tabs.contains(&id));
     }
 
     fn resize_inset(&self) -> f32 {
-        if cfg!(target_os = "windows") && !self.window.is_maximized() && !self.ui.content_fullscreen && self.window.fullscreen().is_none() {
+        if cfg!(target_os = "windows")
+            && !self.window.is_maximized()
+            && !self.ui.content_fullscreen
+            && self.window.fullscreen().is_none()
+        {
             imagine_platform::WINDOWS_RESIZE_BORDER as f32
         } else {
             0.0
@@ -4422,7 +5704,9 @@ impl WinState {
 
     fn frame_interval(&self) -> Duration {
         frame_interval_from_millihertz(
-            self.window.current_monitor().and_then(|monitor| monitor.refresh_rate_millihertz()),
+            self.window
+                .current_monitor()
+                .and_then(|monitor| monitor.refresh_rate_millihertz()),
         )
     }
 
@@ -4449,7 +5733,11 @@ impl WinState {
             return false;
         }
         *last = now;
-        drag::advance_bookmark_offsets(&mut self.ui.bookmark_anim_offsets, &self.bookmark_anim_targets, elapsed.as_secs_f32());
+        drag::advance_bookmark_offsets(
+            &mut self.ui.bookmark_anim_offsets,
+            &self.bookmark_anim_targets,
+            elapsed.as_secs_f32(),
+        );
         true
     }
 
@@ -4463,11 +5751,39 @@ impl WinState {
 
     fn resolved_theme(&self) -> imagine_core::ResolvedTheme {
         use imagine_core::{ResolvedTheme, ThemeMode};
-        match self.browser.settings.theme {
+        // Thème imposé par une extension active, sans toucher aux préférences enregistrées.
+        let extension_theme = if self.is_private {
+            None
+        } else {
+            crate::extensions::theme_override(&self.ui.extensions)
+        };
+        match extension_theme.unwrap_or(self.browser.settings.theme) {
             ThemeMode::Light => ResolvedTheme::Light,
             ThemeMode::Dark => ResolvedTheme::Dark,
-            ThemeMode::System => self.window.theme().map_or_else(detect_system_theme, |t| theme_from_winit(Some(t))),
+            ThemeMode::System => self
+                .window
+                .theme()
+                .map_or_else(detect_system_theme, |t| theme_from_winit(Some(t))),
         }
+    }
+
+    /// Aligne l'interface de la fenêtre sur la liste publiée (vide et figée en privé).
+    fn sync_extensions(&mut self, registry: &ExtensionRegistry) {
+        let theme = self.resolved_theme();
+        crate::extensions::sync_window(&mut self.ui, self.is_private, registry);
+        if self.ui.webextension_pending.is_none() {
+            self.pending_webextension = None;
+        }
+        if self.resolved_theme() != theme {
+            self.apply_chrome_translucency();
+        }
+        self.dirty = true;
+    }
+
+    /// Fixe le mode privé avant tout rendu, avec l'état d'extensions correspondant.
+    fn set_private(&mut self, private: bool, registry: &ExtensionRegistry) {
+        self.is_private = private;
+        self.sync_extensions(registry);
     }
 
     fn apply_chrome_translucency(&mut self) {
@@ -4479,15 +5795,22 @@ impl WinState {
     }
 
     fn wants_overlay(&self) -> bool {
-        self.ui.omnibox_open || self.ui.menu_open || self.ui.context_menu.is_some()
-            || self.ui.bookmark_popover.is_some() || self.ui.open_bookmark_folder.is_some()
-            || self.ui.password_picker_open || self.ui.split_popover_open || self.ui.split_pane_menu.is_some()
+        self.ui.omnibox_open
+            || self.ui.menu_open
+            || self.ui.context_menu.is_some()
+            || self.ui.bookmark_popover.is_some()
+            || self.ui.open_bookmark_folder.is_some()
+            || self.ui.password_picker_open
+            || self.ui.split_popover_open
+            || self.ui.split_pane_menu.is_some()
     }
 
     fn split_transition(&self, spawn: Option<Rect>) -> SplitTransition {
         SplitTransition {
             from: self.last_frame.as_ref().map_or_else(Vec::new, |frame| {
-                let single = self.frame_tab.and_then(|id| self.ui.split_animated_panes.get(&id).copied());
+                let single = self
+                    .frame_tab
+                    .and_then(|id| self.ui.split_animated_panes.get(&id).copied());
                 split_frame_rects(frame, self.frame_tab, single)
             }),
             spawn,
@@ -4495,7 +5818,10 @@ impl WinState {
     }
 
     fn pane_readers(&self) -> PaneReaders<'_> {
-        let mut readers = PaneReaders { docs: Vec::new(), scrolls: Vec::new() };
+        let mut readers = PaneReaders {
+            docs: Vec::new(),
+            scrolls: Vec::new(),
+        };
         if let Some(group) = self.browser.active_split_group() {
             for id in &group.panes {
                 if let Some(doc) = self.reader_docs.get(id) {
@@ -4545,7 +5871,9 @@ impl WinState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use imagine_core::{AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode};
+    use imagine_core::{
+        AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode,
+    };
 
     #[test]
     fn compact_split_tabs_hide_after_leaving_the_floating_controls() {
@@ -4572,50 +5900,86 @@ mod tests {
         let picker = browser.active_tab.unwrap();
         assert_eq!(browser.tab(picker).unwrap().engine, EngineKind::Native);
 
-        let frame = |ui: &UiState| build_frame(&RenderInput {
-            browser: &browser,
-            ui,
-            theme: imagine_core::ResolvedTheme::Light,
-            chrome_translucent_effective: true,
-            platform: PlatformChrome::current(),
-            memory: MemorySnapshot {
-                app_bytes: 0,
-                web_subprocesses_bytes: 0,
-                total_bytes: 0,
-                subprocess_count: 0,
-                pressure: imagine_core::MemoryPressure::Normal,
-                metric_name: "test",
-            },
-            reader_doc: None,
-            pane_reader_docs: &[],
-            pane_reader_scrolls: &[],
-            width: 1280.0,
-            height: 800.0,
-            resize_inset: 0.0,
-            inline_overlay: false,
-            overlay_opaque: false,
-            floating_separate_layer: true,
-            native_glass_active: false,
-            data: imagine_ui::PageData::default(),
-        });
+        let frame = |ui: &UiState| {
+            build_frame(&RenderInput {
+                browser: &browser,
+                ui,
+                theme: imagine_core::ResolvedTheme::Light,
+                chrome_translucent_effective: true,
+                platform: PlatformChrome::current(),
+                memory: MemorySnapshot {
+                    app_bytes: 0,
+                    web_subprocesses_bytes: 0,
+                    total_bytes: 0,
+                    subprocess_count: 0,
+                    pressure: imagine_core::MemoryPressure::Normal,
+                    metric_name: "test",
+                },
+                reader_doc: None,
+                pane_reader_docs: &[],
+                pane_reader_scrolls: &[],
+                width: 1280.0,
+                height: 800.0,
+                resize_inset: 0.0,
+                inline_overlay: false,
+                overlay_opaque: false,
+                floating_separate_layer: true,
+                native_glass_active: false,
+                data: imagine_ui::PageData::default(),
+            })
+        };
         let now = Instant::now();
         let mut controller = CompactController::new(now);
         let mut ui = UiState::default();
         let hidden = frame(&ui);
         assert!(hidden.split_active && hidden.compact_active && !hidden.compact_tabs_visible);
-        controller.on_pointer(&mut ui, point(&hidden, (640.0, imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H), now));
+        controller.on_pointer(
+            &mut ui,
+            point(
+                &hidden,
+                (640.0, imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H),
+                now,
+            ),
+        );
         let revealed = frame(&ui);
         assert!(revealed.compact_tabs_visible);
-        let (_, pill) = revealed.pane_url_rects.iter().find(|(id, _)| *id == picker).unwrap();
-        controller.on_pointer(&mut ui, point(&revealed, (pill.x + pill.width / 2.0, pill.y + pill.height / 2.0), now));
+        let (_, pill) = revealed
+            .pane_url_rects
+            .iter()
+            .find(|(id, _)| *id == picker)
+            .unwrap();
+        controller.on_pointer(
+            &mut ui,
+            point(
+                &revealed,
+                (pill.x + pill.width / 2.0, pill.y + pill.height / 2.0),
+                now,
+            ),
+        );
         let keeps = &revealed.compact_hover_keep_rects;
         let leave = now + Duration::from_millis(500);
-        controller.tick(&mut ui, revealed.compact_active, false, false, keeps, leave, true);
+        controller.tick(
+            &mut ui,
+            revealed.compact_active,
+            false,
+            false,
+            keeps,
+            leave,
+            true,
+        );
         assert!(frame(&ui).compact_tabs_visible);
 
         controller.on_pointer(&mut ui, point(&revealed, (640.0, 400.0), leave));
         for (elapsed, visible) in [(349, true), (350, false)] {
-            controller.tick(&mut ui, revealed.compact_active, false, false, keeps, leave + Duration::from_millis(elapsed), true);
+            controller.tick(
+                &mut ui,
+                revealed.compact_active,
+                false,
+                false,
+                keeps,
+                leave + Duration::from_millis(elapsed),
+                true,
+            );
             assert_eq!(frame(&ui).compact_tabs_visible, visible);
         }
     }
@@ -4639,18 +6003,32 @@ mod tests {
         browser.switch_active_engine(EngineKind::Reader);
         let web = browser.open_url_in_new_tab("https://web.example", 0);
         browser.split_tabs_together(&[reader, web], None, 1);
-        let bounds = Rect { x: 0.0, y: 0.0, width: 400.0, height: 600.0 };
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 400.0,
+            height: 600.0,
+        };
         let panes = [(reader, bounds), (web, Rect { x: 410.0, ..bounds })];
         assert_eq!(browser.active_tab, Some(web));
-        assert_eq!(split_reader_at(&browser, &panes, (180.0, 60.0)), Some(reader));
+        assert_eq!(
+            split_reader_at(&browser, &panes, (180.0, 60.0)),
+            Some(reader)
+        );
         assert_eq!(split_reader_at(&browser, &panes, (405.0, 60.0)), None);
         assert_eq!(split_reader_at(&browser, &panes, (420.0, 60.0)), None);
     }
 
     #[test]
     fn title_bar_double_click_requires_two_quick_nearby_presses() {
-        let first = TitleBarClick { time: Instant::now(), position: (40.0, 20.0) };
-        let second = |ms, position| TitleBarClick { time: first.time + Duration::from_millis(ms), position };
+        let first = TitleBarClick {
+            time: Instant::now(),
+            position: (40.0, 20.0),
+        };
+        let second = |ms, position| TitleBarClick {
+            time: first.time + Duration::from_millis(ms),
+            position,
+        };
         assert!(second(399, (43.0, 24.0)).follows(first));
         assert!(!second(400, first.position).follows(first));
         assert!(!second(100, (46.0, 20.0)).follows(first));
@@ -4670,10 +6048,22 @@ mod tests {
         let start = Some((-24.0, 52.0));
         let current = Some((51.0, 22.0));
         let fallback = (8.5, 9.5);
-        assert_eq!(pip_cursor_delta(start, current, PlatformChrome::MacOs, 2.0, fallback), (75.0, -30.0));
-        assert_eq!(pip_cursor_delta(start, current, PlatformChrome::Windows, 1.5, fallback), (50.0, -20.0));
-        assert_eq!(pip_cursor_delta(start, None, PlatformChrome::Windows, 1.5, fallback), fallback);
-        assert_eq!(pip_cursor_delta(None, current, PlatformChrome::MacOs, 2.0, fallback), fallback);
+        assert_eq!(
+            pip_cursor_delta(start, current, PlatformChrome::MacOs, 2.0, fallback),
+            (75.0, -30.0)
+        );
+        assert_eq!(
+            pip_cursor_delta(start, current, PlatformChrome::Windows, 1.5, fallback),
+            (50.0, -20.0)
+        );
+        assert_eq!(
+            pip_cursor_delta(start, None, PlatformChrome::Windows, 1.5, fallback),
+            fallback
+        );
+        assert_eq!(
+            pip_cursor_delta(None, current, PlatformChrome::MacOs, 2.0, fallback),
+            fallback
+        );
     }
 
     #[test]
@@ -4681,22 +6071,53 @@ mod tests {
         let mut browser = BrowserState::new_with_defaults(0);
         let source = browser.open_url_in_new_tab("https://example.com/video", 1);
         let other = browser.open_new_tab(2);
-        let mut ui = UiState { pip_tab: Some(source), ..UiState::default() };
-        let content = Rect { x: 0.0, y: 100.0, width: 1280.0, height: 720.0 };
-        let custom = Rect { x: 500.0, y: 350.0, width: 384.0, height: 216.0 };
+        let mut ui = UiState {
+            pip_tab: Some(source),
+            ..UiState::default()
+        };
+        let content = Rect {
+            x: 0.0,
+            y: 100.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+        let custom = Rect {
+            x: 500.0,
+            y: 350.0,
+            width: 384.0,
+            height: 216.0,
+        };
         ui.pip_custom_rect = Some(custom);
 
-        assert!(!update_pip_aspect(&mut ui, other, 2560, 1080, Some(content)));
+        assert!(!update_pip_aspect(
+            &mut ui,
+            other,
+            2560,
+            1080,
+            Some(content)
+        ));
         assert_eq!(ui.pip_aspect, imagine_ui::DEFAULT_PIP_ASPECT);
         assert_eq!(ui.pip_custom_rect, Some(custom));
 
-        assert!(update_pip_aspect(&mut ui, source, 2560, 1080, Some(content)));
+        assert!(update_pip_aspect(
+            &mut ui,
+            source,
+            2560,
+            1080,
+            Some(content)
+        ));
         assert_eq!(ui.pip_aspect, 2560.0 / 1080.0);
         let rect = ui.pip_custom_rect.unwrap();
         assert_eq!((rect.x, rect.y), (custom.x, custom.y));
         assert!((rect.width / rect.height - ui.pip_aspect).abs() < 0.001);
         assert_eq!(pip_target(&browser, &ui, content), Some((source, rect)));
-        assert!(!update_pip_aspect(&mut ui, source, 5120, 2160, Some(content)));
+        assert!(!update_pip_aspect(
+            &mut ui,
+            source,
+            5120,
+            2160,
+            Some(content)
+        ));
 
         ui.pip_custom_rect = None;
         assert!(update_pip_aspect(&mut ui, source, 1080, 1920, None));
@@ -4737,12 +6158,23 @@ mod tests {
     fn floating_pip_uses_an_overlay_window_even_above_native_content() {
         let mut browser = BrowserState::new_with_defaults(0);
         let source = browser.open_url_in_new_tab("https://example.com/video", 1);
-        let mut ui = UiState { pip_tab: Some(source), ..UiState::default() };
-        let content = Rect { x: 0.0, y: 100.0, width: 1000.0, height: 650.0 };
+        let mut ui = UiState {
+            pip_tab: Some(source),
+            ..UiState::default()
+        };
+        let content = Rect {
+            x: 0.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 650.0,
+        };
         assert!(pip_target(&browser, &ui, content).is_none());
 
         browser.open_new_tab(2);
-        assert_eq!(browser.active_tab_meta().unwrap().engine, EngineKind::Native);
+        assert_eq!(
+            browser.active_tab_meta().unwrap().engine,
+            EngineKind::Native
+        );
         let target = pip_target(&browser, &ui, content);
         assert_eq!(target.map(|(tab, _)| tab), Some(source));
         assert!(use_overlay_window(true, false, target.is_some(), false));
@@ -4752,7 +6184,12 @@ mod tests {
         browser.split_tabs_together(&[active, source], None, 2);
         assert!(pip_target(&browser, &ui, content).is_none());
         browser.set_active_split_layout(SplitLayout::Single, 2);
-        let moved = Rect { x: 8.0, y: 120.0, width: 160.0, height: 90.0 };
+        let moved = Rect {
+            x: 8.0,
+            y: 120.0,
+            width: 160.0,
+            height: 90.0,
+        };
         ui.pip_custom_rect = Some(moved);
         assert_eq!(pip_target(&browser, &ui, content), Some((source, moved)));
         ui.content_fullscreen = true;
@@ -4777,38 +6214,74 @@ mod tests {
             (Some(360_000), 2_778),
             (Some(1_500_000), 1_000),
         ] {
-            assert_eq!(frame_interval_from_millihertz(rate), Duration::from_micros(expected_micros), "{rate:?}");
+            assert_eq!(
+                frame_interval_from_millihertz(rate),
+                Duration::from_micros(expected_micros),
+                "{rate:?}"
+            );
         }
     }
 
     #[test]
     fn submenu_hover_retains_each_side_panel_until_a_main_action_is_hovered() {
         use imagine_ui::MainSubmenu;
-        let mut ui = UiState { menu_open: true, ..UiState::default() };
+        let mut ui = UiState {
+            menu_open: true,
+            ..UiState::default()
+        };
         for (submenu, row) in [
             (MainSubmenu::Bookmarks, UiAction::OpenBookmarkPopover),
             (MainSubmenu::History, UiAction::ReopenClosedTabAt(0)),
-            (MainSubmenu::Passwords, UiAction::OpenInternalPage(InternalPage::Passwords)),
+            (
+                MainSubmenu::Passwords,
+                UiAction::OpenInternalPage(InternalPage::Passwords),
+            ),
             (MainSubmenu::MoreTools, UiAction::SavePage),
             (MainSubmenu::Help, UiAction::OpenHelpCenter),
         ] {
-            assert!(update_hover(&mut ui, Some(UiAction::HoverMainSubmenu(submenu)), false, true));
-            for hover in [None, Some(UiAction::KeepSubmenuOpen), Some(row), Some(UiAction::NewTab)] {
+            assert!(update_hover(
+                &mut ui,
+                Some(UiAction::HoverMainSubmenu(submenu)),
+                false,
+                true
+            ));
+            for hover in [
+                None,
+                Some(UiAction::KeepSubmenuOpen),
+                Some(row),
+                Some(UiAction::NewTab),
+            ] {
                 update_hover(&mut ui, hover, false, false);
                 assert_eq!(ui.active_submenu, Some(submenu));
             }
             update_hover(&mut ui, None, false, true);
             assert_eq!(ui.active_submenu, Some(submenu));
-            assert!(update_hover(&mut ui, Some(UiAction::NewWindow), false, true));
+            assert!(update_hover(
+                &mut ui,
+                Some(UiAction::NewWindow),
+                false,
+                true
+            ));
             assert_eq!(ui.active_submenu, None);
         }
     }
 
     #[test]
     fn a_bookmark_row_only_closes_subfolders_when_hovered_in_the_parent() {
-        let mut ui = UiState { open_bookmark_folder: Some((3, 10.0)), ..UiState::default() };
-        assert!(update_hover(&mut ui, Some(UiAction::HoverBookmarkSubfolder(4)), true, false));
-        let link = UiAction::OpenBookmark { id: 1, url: "https://example.org".into() };
+        let mut ui = UiState {
+            open_bookmark_folder: Some((3, 10.0)),
+            ..UiState::default()
+        };
+        assert!(update_hover(
+            &mut ui,
+            Some(UiAction::HoverBookmarkSubfolder(4)),
+            true,
+            false
+        ));
+        let link = UiAction::OpenBookmark {
+            id: 1,
+            url: "https://example.org".into(),
+        };
         update_hover(&mut ui, Some(link.clone()), false, false);
         assert_eq!(ui.open_bookmark_subfolder, Some(4));
         update_hover(&mut ui, Some(link), true, false);
@@ -4818,18 +6291,34 @@ mod tests {
     #[test]
     fn bookmarks_modes_cycle_and_mirror_the_legacy_setting() {
         let mut settings = AppSettings::default();
-        for mode in [BookmarksBarMode::Always, BookmarksBarMode::Never, BookmarksBarMode::NewTabOnly] {
-            assert!(change_preferences(&mut settings, UiAction::ToggleBookmarksBar));
+        for mode in [
+            BookmarksBarMode::Always,
+            BookmarksBarMode::Never,
+            BookmarksBarMode::NewTabOnly,
+        ] {
+            assert!(change_preferences(
+                &mut settings,
+                UiAction::ToggleBookmarksBar
+            ));
             assert_eq!(settings.bookmarks_bar_mode, mode);
             assert_eq!(settings.show_bookmarks_bar, mode != BookmarksBarMode::Never);
         }
-        assert!(change_preferences(&mut settings, UiAction::SetBookmarksBarMode(BookmarksBarMode::Never)));
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::SetBookmarksBarMode(BookmarksBarMode::Never)
+        ));
         assert!(!settings.show_bookmarks_bar);
         assert_eq!(settings.bookmarks_bar_mode, BookmarksBarMode::Never);
-        assert!(change_preferences(&mut settings, UiAction::ToggleChromeTranslucency));
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ToggleChromeTranslucency
+        ));
         assert!(!settings.chrome_translucent);
         for (requested, retained) in [(0, 20), (20, 20), (68, 68), (92, 92), (255, 100)] {
-            assert!(change_preferences(&mut settings, UiAction::SetChromeOpacity(requested)));
+            assert!(change_preferences(
+                &mut settings,
+                UiAction::SetChromeOpacity(requested)
+            ));
             assert_eq!(settings.chrome_opacity, retained);
         }
     }
@@ -4837,31 +6326,53 @@ mod tests {
     #[test]
     fn zoom_actions_work_on_a_native_tab() {
         let mut browser = BrowserState::new_with_defaults(0);
-        assert_eq!(browser.active_tab_meta().unwrap().engine, EngineKind::Native);
+        assert_eq!(
+            browser.active_tab_meta().unwrap().engine,
+            EngineKind::Native
+        );
         assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomIn), Some(1.1));
         assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomOut), Some(1.0));
         assert_eq!(update_tab_zoom(&mut browser, &UiAction::ZoomOut), Some(0.9));
-        assert_eq!(update_tab_zoom(&mut browser, &UiAction::ResetZoom), Some(1.0));
+        assert_eq!(
+            update_tab_zoom(&mut browser, &UiAction::ResetZoom),
+            Some(1.0)
+        );
     }
 
     #[test]
     fn appearance_controls_change_only_appearance_and_reset_to_defaults() {
-        let mut settings = AppSettings { default_zoom: 125, ..AppSettings::default() };
+        let mut settings = AppSettings {
+            default_zoom: 125,
+            ..AppSettings::default()
+        };
         for action in [
-            UiAction::SetTheme(ThemeMode::Dark), UiAction::SetLayout(LayoutMode::Vertical),
-            UiAction::ToggleHomeButton, UiAction::ToggleDownloadsButton, UiAction::ToggleBookmarksBar,
-            UiAction::ToggleNewTabShortcuts, UiAction::ToggleNewTabTintedBg,
+            UiAction::SetTheme(ThemeMode::Dark),
+            UiAction::SetLayout(LayoutMode::Vertical),
+            UiAction::ToggleHomeButton,
+            UiAction::ToggleDownloadsButton,
+            UiAction::ToggleBookmarksBar,
+            UiAction::ToggleNewTabShortcuts,
+            UiAction::ToggleNewTabTintedBg,
         ] {
             let previous = settings.clone();
             assert!(change_preferences(&mut settings, action));
             assert_ne!(settings, previous);
         }
         for accent in AccentColor::ALL {
-            assert!(change_preferences(&mut settings, UiAction::SetAccent(accent)));
+            assert!(change_preferences(
+                &mut settings,
+                UiAction::SetAccent(accent)
+            ));
             assert_eq!(settings.accent, accent);
         }
-        let defaults = AppSettings { default_zoom: 125, ..AppSettings::default() };
-        assert!(change_preferences(&mut settings, UiAction::ResetAppearanceDefaults));
+        let defaults = AppSettings {
+            default_zoom: 125,
+            ..AppSettings::default()
+        };
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ResetAppearanceDefaults
+        ));
         assert_eq!(settings, defaults);
     }
 
@@ -4870,11 +6381,20 @@ mod tests {
         let mut settings = AppSettings::default();
         assert!(!settings.compact_tabs_pinned);
         assert!(!settings.compact_hint_dismissed);
-        assert!(change_preferences(&mut settings, UiAction::ToggleCompactTabsPinned));
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ToggleCompactTabsPinned
+        ));
         assert!(settings.compact_tabs_pinned);
-        assert!(change_preferences(&mut settings, UiAction::ToggleCompactTabsPinned));
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ToggleCompactTabsPinned
+        ));
         assert!(!settings.compact_tabs_pinned);
-        assert!(change_preferences(&mut settings, UiAction::DismissCompactHint));
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::DismissCompactHint
+        ));
         assert!(settings.compact_hint_dismissed);
     }
 
@@ -4882,9 +6402,14 @@ mod tests {
     fn settings_controls_feed_the_saved_browser_preferences() {
         let mut settings = AppSettings::default();
         for action in [
-            UiAction::SetSearchEngine(SearchEngineId::Qwant), UiAction::ToggleAutocompleteUrls,
-            UiAction::CycleFontSize, UiAction::CycleDefaultZoom, UiAction::ToggleThirdPartyCookies,
-            UiAction::CycleSafeBrowsing, UiAction::ToggleAlwaysHttps, UiAction::ToggleDoNotTrack,
+            UiAction::SetSearchEngine(SearchEngineId::Qwant),
+            UiAction::ToggleAutocompleteUrls,
+            UiAction::CycleFontSize,
+            UiAction::CycleDefaultZoom,
+            UiAction::ToggleThirdPartyCookies,
+            UiAction::CycleSafeBrowsing,
+            UiAction::ToggleAlwaysHttps,
+            UiAction::ToggleDoNotTrack,
             UiAction::CycleStartupBehavior,
         ] {
             assert!(change_preferences(&mut settings, action));
@@ -4905,7 +6430,11 @@ mod tests {
         let mut title = "Ancien favori".to_owned();
         let mut selected = false;
         edit_text(&mut title, &mut selected, EditCmd::SelectAll);
-        edit_text(&mut title, &mut selected, EditCmd::Insert("Rust\n é".into()));
+        edit_text(
+            &mut title,
+            &mut selected,
+            EditCmd::Insert("Rust\n é".into()),
+        );
         assert_eq!(title, "Rust é");
         edit_text(&mut title, &mut selected, EditCmd::Backspace);
         assert_eq!(title, "Rust ");

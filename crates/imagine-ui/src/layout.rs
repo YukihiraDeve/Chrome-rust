@@ -4,17 +4,22 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use imagine_core::{
-    extract_monogram, split_display_url, Bookmark, BookmarkFolder, BrowserState, DownloadItem, EngineKind, InternalPage,
-    LayoutMode, Lifecycle, PasswordMeta, PipCorner, PipDragMode, ResolvedTheme, TabId, TabMeta, UpdateStatus, BOOKMARKS_BAR_FOLDER_ID,
-    MAX_CHROME_OPACITY, MIN_CHROME_OPACITY, OTHER_BOOKMARKS_FOLDER_ID, SplitDividerKind, SplitEdge, SplitGroup,
+    extract_monogram, split_display_url, AccentColor, Bookmark, BookmarkFolder, BrowserState,
+    DownloadItem, EngineKind, InternalPage, LayoutMode, Lifecycle, PasswordMeta, PipCorner,
+    PipDragMode, ResolvedTheme, SplitDividerKind, SplitEdge, SplitGroup, TabId, TabMeta,
+    UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, MAX_CHROME_OPACITY, MIN_CHROME_OPACITY,
+    OTHER_BOOKMARKS_FOLDER_ID,
 };
-use imagine_engine::{Rect, ReaderDocument};
+use imagine_engine::{ReaderDocument, Rect};
 use imagine_gpu::{Color, DrawList, FontWeight, Quad, QuadIcon, TextAlign, TextSpan};
 use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
 use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
-use crate::state::{BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction, UiState, DEFAULT_PIP_ASPECT};
+use crate::state::{
+    BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction,
+    UiState, DEFAULT_PIP_ASPECT,
+};
 use crate::theme::ThemePalette;
 use crate::{customize, menu, omnibox, pages, split_ui};
 
@@ -150,13 +155,19 @@ pub struct FrameOutput {
 }
 
 fn hit_in(boxes: &[HitBox], x: f32, y: f32) -> Option<UiAction> {
-    boxes.iter().rev().find(|h| contains(&h.rect, x, y)).map(|h| h.action.clone())
+    boxes
+        .iter()
+        .rev()
+        .find(|h| contains(&h.rect, x, y))
+        .map(|h| h.action.clone())
 }
 
 impl FrameOutput {
     /// Action située sous `(x, y)` (coordonnées fenêtre) ; le dernier dessiné gagne.
     pub fn hit_test_main(&self, x: f32, y: f32) -> Option<UiAction> {
-        if let Some((_, start, dismiss)) = self.inline_menu_backdrop.as_ref()
+        if let Some((_, start, dismiss)) = self
+            .inline_menu_backdrop
+            .as_ref()
             .filter(|(rect, _, _)| contains(rect, x, y))
         {
             return hit_in(&self.hit_boxes[*start..], x, y).or_else(|| Some(dismiss.clone()));
@@ -208,18 +219,22 @@ pub fn pip_rect_for_aspect(content: Rect, corner: PipCorner, aspect: f32) -> Rec
     };
     let y = match corner {
         PipCorner::TopLeft | PipCorner::TopRight => content.y + MARGIN,
-        PipCorner::BottomLeft | PipCorner::BottomRight => content.y + content.height - MARGIN - height,
+        PipCorner::BottomLeft | PipCorner::BottomRight => {
+            content.y + content.height - MARGIN - height
+        }
     };
     r(x, y, width, height)
 }
 
 fn pip_drag_area(content: Rect) -> Option<Rect> {
-    (content.width >= 180.0 && content.height >= 110.0).then(|| r(
-        content.x + PIP_DRAG_MARGIN,
-        content.y + PIP_DRAG_MARGIN,
-        content.width - 2.0 * PIP_DRAG_MARGIN,
-        content.height - 2.0 * PIP_DRAG_MARGIN,
-    ))
+    (content.width >= 180.0 && content.height >= 110.0).then(|| {
+        r(
+            content.x + PIP_DRAG_MARGIN,
+            content.y + PIP_DRAG_MARGIN,
+            content.width - 2.0 * PIP_DRAG_MARGIN,
+            content.height - 2.0 * PIP_DRAG_MARGIN,
+        )
+    })
 }
 
 fn pip_max_width(content: Rect, aspect: f32) -> f32 {
@@ -229,16 +244,29 @@ fn pip_max_width(content: Rect, aspect: f32) -> f32 {
 fn clamp_pip_position(rect: Rect, area: Rect) -> Rect {
     r(
         clamp_safe(rect.x, area.x, area.x + (area.width - rect.width).max(0.0)),
-        clamp_safe(rect.y, area.y, area.y + (area.height - rect.height).max(0.0)),
+        clamp_safe(
+            rect.y,
+            area.y,
+            area.y + (area.height - rect.height).max(0.0),
+        ),
         rect.width,
         rect.height,
     )
 }
 
 /// Adapte la géométrie personnalisée à la zone de contenu et au format vidéo.
-pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>, aspect: f32) -> Rect {
-    let Some(rect) = custom else { return pip_rect_for_aspect(content, corner, aspect) };
-    let Some(area) = pip_drag_area(content) else { return Rect::default() };
+pub fn resolve_pip_rect(
+    content: Rect,
+    corner: PipCorner,
+    custom: Option<Rect>,
+    aspect: f32,
+) -> Rect {
+    let Some(rect) = custom else {
+        return pip_rect_for_aspect(content, corner, aspect);
+    };
+    let Some(area) = pip_drag_area(content) else {
+        return Rect::default();
+    };
     let aspect = normalize_pip_aspect(aspect);
     let ideal_w = if (rect.width / rect.height - aspect).abs() <= 0.01 {
         rect.width
@@ -252,8 +280,17 @@ pub fn resolve_pip_rect(content: Rect, corner: PipCorner, custom: Option<Rect>, 
 }
 
 /// Applique le delta total d'un geste à son rectangle de départ, en points logiques.
-pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content: Rect, aspect: f32) -> Rect {
-    let Some(area) = pip_drag_area(content) else { return Rect::default() };
+pub fn apply_pip_drag(
+    start: Rect,
+    mode: PipDragMode,
+    dx: f32,
+    dy: f32,
+    content: Rect,
+    aspect: f32,
+) -> Rect {
+    let Some(area) = pip_drag_area(content) else {
+        return Rect::default();
+    };
     let aspect = normalize_pip_aspect(aspect);
     let start = if start.width > area.width || start.height > area.height {
         let width = area.width.min(area.height * aspect);
@@ -279,9 +316,13 @@ pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content:
         SouthEast => (1, 1, (dx + dy * aspect) * 0.5),
     };
     let start = clamp_pip_position(start, area);
-    let (anchor_x, width_limit) = pip_resize_anchor(start.x, start.width, area.x, area.width, horizontal);
-    let (anchor_y, height_limit) = pip_resize_anchor(start.y, start.height, area.y, area.height, vertical);
-    let max_width = pip_max_width(content, aspect).min(width_limit).min(height_limit * aspect);
+    let (anchor_x, width_limit) =
+        pip_resize_anchor(start.x, start.width, area.x, area.width, horizontal);
+    let (anchor_y, height_limit) =
+        pip_resize_anchor(start.y, start.height, area.y, area.height, vertical);
+    let max_width = pip_max_width(content, aspect)
+        .min(width_limit)
+        .min(height_limit * aspect);
     let min_width = 160.0_f32.max(PIP_MIN_SIDE * aspect).min(max_width);
     let width = clamp_safe(start.width + width_delta, min_width, max_width);
     let height = width / aspect;
@@ -291,7 +332,13 @@ pub fn apply_pip_drag(start: Rect, mode: PipDragMode, dx: f32, dy: f32, content:
 }
 
 /// Position fixe et espace disponible dans l'axe du geste.
-fn pip_resize_anchor(origin: f32, size: f32, area_origin: f32, area_size: f32, direction: i8) -> (f32, f32) {
+fn pip_resize_anchor(
+    origin: f32,
+    size: f32,
+    area_origin: f32,
+    area_size: f32,
+    direction: i8,
+) -> (f32, f32) {
     match direction {
         -1 => {
             let far = origin + size;
@@ -307,20 +354,47 @@ pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
     address_bar_rect_ex(width, show_reader, false, false, false, 0.0)
 }
 
-fn address_bar_rect_ex(width: f32, show_reader: bool, show_zoom: bool, show_home: bool, show_downloads: bool, reserved_right: f32) -> Rect {
-    let right = toolbar_menu_rect(width).x - reserved_right
+fn address_bar_rect_ex(
+    width: f32,
+    show_reader: bool,
+    show_zoom: bool,
+    show_home: bool,
+    show_downloads: bool,
+    reserved_right: f32,
+) -> Rect {
+    let right = toolbar_menu_rect(width).x
+        - reserved_right
         - if show_downloads { 32.0 } else { 0.0 }
-        - if show_zoom && width >= 560.0 { ZOOM_W + 8.0 } else { 0.0 }
-        - if show_reader && width >= 560.0 { READER_W + 8.0 } else { 0.0 };
+        - if show_zoom && width >= 560.0 {
+            ZOOM_W + 8.0
+        } else {
+            0.0
+        }
+        - if show_reader && width >= 560.0 {
+            READER_W + 8.0
+        } else {
+            0.0
+        };
     let end = (right - 8.0).max(0.0);
     let left = (20.0 + (toolbar_nav_count(width) + usize::from(show_home)) as f32 * 32.0).min(end);
     let avail = end - left;
     let w = avail.min(660.0);
-    r(left + (avail - w) / 2.0, TAB_BAR_H + (TOOLBAR_H - 30.0) / 2.0, w, 30.0)
+    r(
+        left + (avail - w) / 2.0,
+        TAB_BAR_H + (TOOLBAR_H - 30.0) / 2.0,
+        w,
+        30.0,
+    )
 }
 
 fn toolbar_nav_count(w: f32) -> usize {
-    if w >= 400.0 { 3 } else if w >= 300.0 { 2 } else { 0 }
+    if w >= 400.0 {
+        3
+    } else if w >= 300.0 {
+        2
+    } else {
+        0
+    }
 }
 
 fn toolbar_menu_rect(w: f32) -> Rect {
@@ -338,7 +412,9 @@ pub(crate) fn uses_compact_layout(input: &RenderInput<'_>) -> bool {
 }
 
 pub(crate) fn uses_vertical_layout(input: &RenderInput<'_>) -> bool {
-    input.browser.settings.layout == LayoutMode::Vertical && input.width >= 640.0 && input.height >= 360.0
+    input.browser.settings.layout == LayoutMode::Vertical
+        && input.width >= 640.0
+        && input.height >= 360.0
 }
 
 /// Taille de police du champ de saisie Omnibox actif, utilisée pour mesurer la position du curseur.
@@ -370,50 +446,135 @@ struct ChromeLayout {
     customize: Option<Rect>,
 }
 
-fn chrome_layout(input: &RenderInput<'_>, w: f32, h: f32, inset: f32, compact: bool, vertical: bool) -> ChromeLayout {
+/// Vrai quand la barre d'onglets compacte est affichée (épinglée, révélée, popover Split View ou animation).
+fn compact_tabs_shown(input: &RenderInput<'_>) -> bool {
+    input.ui.split_popover_open
+        || input.browser.settings.compact_tabs_pinned
+        || input.ui.compact_tabs_revealed
+        || input.ui.compact_tabs_anim > 0.02
+}
+
+fn chrome_layout(
+    input: &RenderInput<'_>,
+    w: f32,
+    h: f32,
+    inset: f32,
+    compact: bool,
+    vertical: bool,
+) -> ChromeLayout {
     let active_tab = input.browser.active_tab_meta();
     let active_is_newtab = active_tab_is_newtab(active_tab);
     let split_active = input.browser.active_split_group().is_some();
     let mut content = if compact {
-        let pinned_h = if input.browser.settings.compact_tabs_pinned { TAB_BAR_H } else { 0.0 };
-        let top = if split_active || active_is_newtab || active_tab.is_some_and(|t| t.engine != EngineKind::Native) {
+        let pinned_h = if input.browser.settings.compact_tabs_pinned {
+            TAB_BAR_H
+        } else {
+            0.0
+        };
+        let top = if split_active
+            || active_is_newtab
+            || active_tab.is_some_and(|t| t.engine != EngineKind::Native)
+        {
             pinned_h
         } else {
             pinned_h + COMPACT_TOP_SAFE_H
         };
         r(inset, top, w - 2.0 * inset, (h - top - inset).max(0.0))
     } else if vertical {
-        r(SIDEBAR_W + 8.0, 8.0, w - SIDEBAR_W - 16.0 - inset, h - 16.0 - inset)
+        r(
+            SIDEBAR_W + 8.0,
+            8.0,
+            w - SIDEBAR_W - 16.0 - inset,
+            h - 16.0 - inset,
+        )
     } else if split_active {
         r(inset, TAB_BAR_H, w - 2.0 * inset, h - TAB_BAR_H - inset)
     } else {
-        r(inset, TAB_BAR_H + TOOLBAR_H, w - 2.0 * inset, h - TAB_BAR_H - TOOLBAR_H - inset)
+        r(
+            inset,
+            TAB_BAR_H + TOOLBAR_H,
+            w - 2.0 * inset,
+            h - TAB_BAR_H - TOOLBAR_H - inset,
+        )
     };
     // Les bandeaux réduisent la zone de la WebView pour rester visibles.
-    let bookmarks_visible = !vertical && !compact && !split_active && input.browser.settings.bookmarks_bar_mode.is_visible(active_is_newtab)
+    let bookmarks_visible = !vertical
+        && !compact
+        && !split_active
+        && input
+            .browser
+            .settings
+            .bookmarks_bar_mode
+            .is_visible(active_is_newtab)
         && content.height >= BOOKMARKS_BAR_H + 40.0;
-    let mut dock_top = |visible: bool, height: f32| visible.then(|| {
-        let rect = r(content.x, content.y, content.width, height);
-        content.y += height;
-        content.height = (content.height - height).max(0.0);
-        rect
-    });
-    let bookmarks = dock_top(bookmarks_visible, BOOKMARKS_BAR_H);
-    let find = dock_top(input.ui.find_open, FIND_BAR_H);
-    let password = dock_top(input.ui.pending_password.is_some(), PASSWORD_BAR_H);
+    // En Compact, la pilule et les onglets flottent au-dessus de la page : les bandeaux se posent
+    // en bas pour que leurs boutons ne soient ni masqués ni interceptés par la chrome flottante.
+    let mut dock = |visible: bool, height: f32, bottom: bool| {
+        visible.then(|| {
+            let height = height.min(content.height);
+            if bottom {
+                content.height -= height;
+                r(content.x, content.y + content.height, content.width, height)
+            } else {
+                let rect = r(content.x, content.y, content.width, height);
+                content.y += height;
+                content.height -= height;
+                rect
+            }
+        })
+    };
+    let bookmarks = dock(bookmarks_visible, BOOKMARKS_BAR_H, false);
+    let find = dock(input.ui.find_open, FIND_BAR_H, compact);
+    let password = dock(input.ui.pending_password.is_some(), PASSWORD_BAR_H, compact);
 
     let toast_dock_h = if content.width < 450.0 { 54.0 } else { 38.0 };
-    let toast_dock = (input.ui.dock_toast && input.ui.toast.is_some() && content.height >= toast_dock_h
-        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView)).then(|| {
+    let toast_dock = (input.ui.dock_toast
+        && input.ui.toast.is_some()
+        && content.height >= toast_dock_h
+        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView))
+    .then(|| {
         content.height -= toast_dock_h;
-        r(content.x, content.y + content.height, content.width, toast_dock_h)
+        r(
+            content.x,
+            content.y + content.height,
+            content.width,
+            toast_dock_h,
+        )
     });
-    let customize = (input.ui.customize_open && content.width > 0.0 && content.height > 0.0).then(|| {
-        let width = customize::CUSTOMIZE_PANEL_W.min((w - 16.0).max(200.0)).min(content.width);
-        content.width -= width;
-        r(content.x + content.width, content.y, width, content.height)
-    });
-    ChromeLayout { content, bookmarks, find, password, toast_dock, customize }
+    let customize =
+        (input.ui.customize_open && content.width > 0.0 && content.height > 0.0).then(|| {
+            let width = customize::CUSTOMIZE_PANEL_W
+                .min((w - 16.0).max(200.0))
+                .min(content.width);
+            content.width -= width;
+            // En Compact (hors Split View), l'en-tête du panneau reste sous la pilule flottante et ses bulles.
+            let top = if compact && !split_active {
+                // Position stable : dès que les onglets sont affichés (épinglés, révélés, popover ou animation
+                // en cours), la pilule descend d'une barre d'onglets ; le panneau suit sans glisser pendant l'animation.
+                let tabs_h = if compact_tabs_shown(input) {
+                    TAB_BAR_H
+                } else {
+                    0.0
+                };
+                (tabs_h + COMPACT_TOP_SAFE_H).clamp(content.y, content.y + content.height)
+            } else {
+                content.y
+            };
+            r(
+                content.x + content.width,
+                top,
+                width,
+                content.y + content.height - top,
+            )
+        });
+    ChromeLayout {
+        content,
+        bookmarks,
+        find,
+        password,
+        toast_dock,
+        customize,
+    }
 }
 
 pub(crate) fn clamp_safe(value: f32, lo: f32, hi: f32) -> f32 {
@@ -460,9 +621,48 @@ pub fn content_bounds(input: &RenderInput<'_>) -> Rect {
     }
 }
 
+/// Accent appliqué à la palette de l'interface : celui de la dernière extension activée qui
+/// en fournit un, sinon la préférence de l'utilisateur. Toujours la préférence en navigation
+/// privée. Les réglages sauvegardés ne sont jamais modifiés : retirer ou désactiver
+/// l'extension rétablit immédiatement la préférence.
+pub(crate) fn effective_accent(input: &RenderInput<'_>) -> AccentColor {
+    let preference = input.browser.settings.accent;
+    if input.ui.extension_private {
+        return preference;
+    }
+    input
+        .ui
+        .extensions
+        .iter()
+        .rev()
+        .filter(|e| e.enabled)
+        .find_map(|e| e.manifest.accent)
+        .unwrap_or(preference)
+}
+
+/// Vrai si le gestionnaire d'extensions est affiché dans l'onglet actif ou dans un volet visible.
+fn extensions_manager_visible(input: &RenderInput<'_>) -> bool {
+    let is_manager = |t: &TabMeta| {
+        t.engine == EngineKind::Native
+            && InternalPage::from_url(&t.url) == Some(InternalPage::Extensions)
+    };
+    if input.browser.active_tab_meta().is_some_and(is_manager) {
+        return true;
+    }
+    input.browser.active_split_group().is_some_and(|g| {
+        g.panes.iter().any(|id| {
+            input
+                .browser
+                .tabs
+                .iter()
+                .any(|t| t.id == *id && is_manager(t))
+        })
+    })
+}
+
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let settings = &input.browser.settings;
-    let pal = ThemePalette::for_theme_and_accent(input.theme, settings.accent)
+    let pal = ThemePalette::for_theme_and_accent(input.theme, effective_accent(input))
         .with_chrome_translucency(
             input.chrome_translucent_effective,
             settings.chrome_opacity,
@@ -532,7 +732,10 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
 
     // Chaque zone de chrome est peinte une fois pour conserver son alpha.
     let clear = if compact {
-        if input.chrome_translucent_effective && settings.compact_tabs_pinned && !input.floating_separate_layer {
+        if input.chrome_translucent_effective
+            && settings.compact_tabs_pinned
+            && !input.floating_separate_layer
+        {
             imagine_gpu::Color::TRANSPARENT
         } else {
             pal.content_bg
@@ -545,12 +748,12 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let mut p = Painter::new(clear, pal, input.ui.hovered_action.clone());
 
     let compact_metrics = compact.then(|| CompactMetrics::compute(input, w));
-    let tabs_anim = compact_metrics.as_ref().map_or(0.0, |metrics| metrics.tabs_anim);
+    let tabs_anim = compact_metrics
+        .as_ref()
+        .map_or(0.0, |metrics| metrics.tabs_anim);
     let anchor = if let Some(metrics) = &compact_metrics {
         out.compact_active = true;
-        out.compact_tabs_visible = input.ui.split_popover_open || settings.compact_tabs_pinned
-            || input.ui.compact_tabs_revealed
-            || input.ui.compact_tabs_anim > 0.02;
+        out.compact_tabs_visible = compact_tabs_shown(input);
         if !out.split_active && input.ui.split_drop_edge.is_none() {
             out.compact_pill_rect = metrics.pill_rect;
         }
@@ -575,8 +778,15 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         };
         p.quad(r(0.0, y, inset, h - y), pal.chrome_bg, 0.0);
         p.quad(r(w - inset, y, inset, h - y), pal.chrome_bg, 0.0);
-        p.quad(r(inset, h - inset, w - 2.0 * inset, inset), pal.chrome_bg, 0.0);
-        Anchor::Horizontal { bar, dots: menu.unwrap_or_else(|| toolbar_menu_rect(w)) }
+        p.quad(
+            r(inset, h - inset, w - 2.0 * inset, inset),
+            pal.chrome_bg,
+            0.0,
+        );
+        Anchor::Horizontal {
+            bar,
+            dots: menu.unwrap_or_else(|| toolbar_menu_rect(w)),
+        }
     };
 
     let chrome = chrome_layout(input, w, h, inset, compact, vertical);
@@ -610,7 +820,10 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         if let Some(group) = split_group {
             split_ui::draw_split_view(&mut p, input, out.content_rect, group, tabs_anim, &mut out);
         } else {
-            let page_rect = input.browser.active_tab.and_then(|tab| input.ui.split_animated_panes.get(&tab).copied())
+            let page_rect = input
+                .browser
+                .active_tab
+                .and_then(|tab| input.ui.split_animated_panes.get(&tab).copied())
                 .unwrap_or(out.content_rect);
             draw_content(&mut p, input, page_rect, vertical, &mut out);
         }
@@ -624,23 +837,33 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         let mut fp = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
         if tabs_anim > 0.01 {
             draw_compact_tab_bar(&mut fp, input, w, tabs_anim, &mut out);
-            out.compact_hover_keep_rects.push(r(0.0, 0.0, w, TAB_BAR_H + 6.0));
+            out.compact_hover_keep_rects
+                .push(r(0.0, 0.0, w, TAB_BAR_H + 6.0));
         }
         if out.split_active {
             split_ui::draw_compact_pane_controls(&mut fp, input, tabs_anim, &mut out);
         }
         (metrics, fp)
     });
-    let newtab_search_bar = if input.ui.omnibox_open && input.ui.omnibox_from_newtab
+    let newtab_search_bar = if input.ui.omnibox_open
+        && input.ui.omnibox_from_newtab
         && active_tab_is_newtab(input.browser.active_tab_meta())
     {
-        let body = out.pane_rects.iter().find(|&&(id, _)| Some(id) == input.browser.active_tab)
-            .map_or(out.content_rect, |&(_, pane)| split_ui::pane_page_rect(input, pane, tabs_anim, &out));
+        let body = out
+            .pane_rects
+            .iter()
+            .find(|&&(id, _)| Some(id) == input.browser.active_tab)
+            .map_or(out.content_rect, |&(_, pane)| {
+                split_ui::pane_page_rect(input, pane, tabs_anim, &out)
+            });
         pages::newtab_search_bar_rect(input, body)
     } else {
         None
     };
-    let pane_url = out.pane_url_rects.iter().find(|&&(id, _)| Some(id) == input.browser.active_tab);
+    let pane_url = out
+        .pane_url_rects
+        .iter()
+        .find(|&&(id, _)| Some(id) == input.browser.active_tab);
     let anchor = if let Some(bar) = newtab_search_bar {
         Anchor::NewTabSearch(bar)
     } else if (input.ui.omnibox_open && !input.ui.omnibox_from_newtab)
@@ -655,7 +878,9 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let split_drop_overlay = !input.overlay_opaque
         && (input.ui.split_drop_edge.is_some()
             || (input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some()))
-        && overlay.as_ref().is_some_and(|overlay| overlay.dismiss == UiAction::NoOp);
+        && overlay
+            .as_ref()
+            .is_some_and(|overlay| overlay.dismiss == UiAction::NoOp);
     let inline_overlay = input.inline_overlay && !split_drop_overlay;
     if let Some((metrics, mut fp)) = floating {
         if input.ui.split_drop_edge.is_none() {
@@ -676,7 +901,14 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         }
     }
 
-    if let Some(Overlay { rect, panel, mut painter, dismiss, mut panels }) = overlay {
+    if let Some(Overlay {
+        rect,
+        panel,
+        mut painter,
+        dismiss,
+        mut panels,
+    }) = overlay
+    {
         out.overlay_pointer_passthrough = dismiss == UiAction::NoOp;
         if inline_overlay {
             // Fond cliquable : un clic hors du panneau ferme l'overlay (omnibox / menu).
@@ -684,21 +916,32 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
             if input.ui.omnibox_open && !ctx && newtab_search_bar.is_none() && !out.split_active {
                 // Scrim subtil dans la couche overlay (sous le panneau, au-dessus de la page).
                 let alpha = if compact {
-                    if input.theme == ResolvedTheme::Dark { 0.34 } else { 0.16 }
+                    if input.theme == ResolvedTheme::Dark {
+                        0.34
+                    } else {
+                        0.16
+                    }
                 } else if input.theme == ResolvedTheme::Dark {
                     0.30
                 } else {
                     0.08
                 };
                 let mut scrim = Painter::new(Color::TRANSPARENT, pal, None);
-                scrim.quad(r(0.0, 0.0, w, h), Color::from_hex_alpha(0x000000, alpha), 0.0);
+                scrim.quad(
+                    r(0.0, 0.0, w, h),
+                    Color::from_hex_alpha(0x000000, alpha),
+                    0.0,
+                );
                 p.append_as_overlay(scrim);
             }
             if ctx {
                 p.hit(content_rect, UiAction::CloseContextMenu);
             } else if input.ui.omnibox_open {
                 let address = newtab_search_bar.and_then(|_| {
-                    p.hits.iter().rfind(|hit| hit.action == UiAction::OpenOmnibox).map(|hit| hit.rect)
+                    p.hits
+                        .iter()
+                        .rfind(|hit| hit.action == UiAction::OpenOmnibox)
+                        .map(|hit| hit.rect)
                 });
                 p.hit(content_rect, UiAction::CloseOmnibox);
                 if let Some(address) = address {
@@ -739,23 +982,46 @@ enum Anchor {
 
 fn bookmark_bar_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
     let pal = p.pal;
-    let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.surface_alt };
+    let fill = if p.is_hovered(&action) {
+        pal.surface_hover
+    } else {
+        pal.surface_alt
+    };
     p.bordered(rc, fill, 7.0, pal.border);
     p.centered(rc, label, 11.5, pal.text_secondary, FontWeight::Medium);
     p.hit(rc, action);
 }
 
-fn bookmark_bar_folder(p: &mut Painter, rc: Rect, label: &str, action: UiAction, open: bool, targeted: bool) {
+fn bookmark_bar_folder(
+    p: &mut Painter,
+    rc: Rect,
+    label: &str,
+    action: UiAction,
+    open: bool,
+    targeted: bool,
+) {
     let pal = p.pal;
     if targeted {
         p.bordered(rc, pal.accent_soft, 7.0, pal.accent_bright);
     } else if open || p.is_hovered(&action) {
-        p.quad(rc, if open { pal.accent_soft } else { pal.surface_hover }, 7.0);
+        p.quad(
+            rc,
+            if open {
+                pal.accent_soft
+            } else {
+                pal.surface_hover
+            },
+            7.0,
+        );
     }
     menu::folder_icon(p, r(rc.x + 5.0, rc.y, 18.0, rc.height), pal.text_secondary);
     let text_w = rc.width - 30.0;
-    p.label(r(rc.x + 26.0, rc.y, text_w, rc.height),
-        &truncate(label, (text_w / 6.4) as usize), 12.0, pal.text_primary);
+    p.label(
+        r(rc.x + 26.0, rc.y, text_w, rc.height),
+        &truncate(label, (text_w / 6.4) as usize),
+        12.0,
+        pal.text_primary,
+    );
     p.hit(rc, action);
 }
 
@@ -771,40 +1037,82 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: 
     let mut x = bar.x + 8.0;
     let mut right = bar.x + bar.width - 8.0;
     let open_manager = UiAction::OpenInternalPage(InternalPage::Bookmarks);
-    let drag = input.ui.bookmark_drag.as_ref().filter(|drag| drag.surface == BookmarkDragSurface::Bar);
-    let targeted = |id, rect: Rect| input.ui.bookmark_drag.as_ref().is_some_and(|drag| {
-        drag.target_folder_drop == Some(id) && contains(&rect, drag.cursor.0, drag.cursor.1)
-    });
-    let open_folder = |id| input.ui.open_bookmark_folder.is_some_and(|(folder, _)| folder == id);
-    let has_other = menu::bookmarks_in(OTHER_BOOKMARKS_FOLDER_ID, input.data.bookmarks).next().is_some()
-        || input.data.bookmark_folders.iter().any(|folder| folder.parent_id == Some(OTHER_BOOKMARKS_FOLDER_ID));
+    let drag = input
+        .ui
+        .bookmark_drag
+        .as_ref()
+        .filter(|drag| drag.surface == BookmarkDragSurface::Bar);
+    let targeted = |id, rect: Rect| {
+        input.ui.bookmark_drag.as_ref().is_some_and(|drag| {
+            drag.target_folder_drop == Some(id) && contains(&rect, drag.cursor.0, drag.cursor.1)
+        })
+    };
+    let open_folder = |id| {
+        input
+            .ui
+            .open_bookmark_folder
+            .is_some_and(|(folder, _)| folder == id)
+    };
+    let has_other = menu::bookmarks_in(OTHER_BOOKMARKS_FOLDER_ID, input.data.bookmarks)
+        .next()
+        .is_some()
+        || input
+            .data
+            .bookmark_folders
+            .iter()
+            .any(|folder| folder.parent_id == Some(OTHER_BOOKMARKS_FOLDER_ID));
     if bar.width >= 136.0 {
         right -= 122.0;
         let action = if has_other {
-            UiAction::OpenBookmarkBarFolder { folder_id: OTHER_BOOKMARKS_FOLDER_ID, anchor_x: right }
+            UiAction::OpenBookmarkBarFolder {
+                folder_id: OTHER_BOOKMARKS_FOLDER_ID,
+                anchor_x: right,
+            }
         } else {
             open_manager.clone()
         };
         let chip = r(right, y, 122.0, 24.0);
-        out.bookmark_bar_folder_rects.push((OTHER_BOOKMARKS_FOLDER_ID, chip));
-        bookmark_bar_folder(p, chip, "Autres favoris", action,
-            open_folder(OTHER_BOOKMARKS_FOLDER_ID), targeted(OTHER_BOOKMARKS_FOLDER_ID, chip));
+        out.bookmark_bar_folder_rects
+            .push((OTHER_BOOKMARKS_FOLDER_ID, chip));
+        bookmark_bar_folder(
+            p,
+            chip,
+            "Autres favoris",
+            action,
+            open_folder(OTHER_BOOKMARKS_FOLDER_ID),
+            targeted(OTHER_BOOKMARKS_FOLDER_ID, chip),
+        );
         right -= 8.0;
     }
 
-    let folders: Vec<_> = input.data.bookmark_folders.iter()
-        .filter(|folder| folder.parent_id == Some(BOOKMARKS_BAR_FOLDER_ID)).collect();
-    let bookmarks: Vec<_> = menu::bookmarks_in(BOOKMARKS_BAR_FOLDER_ID, input.data.bookmarks).collect();
+    let folders: Vec<_> = input
+        .data
+        .bookmark_folders
+        .iter()
+        .filter(|folder| folder.parent_id == Some(BOOKMARKS_BAR_FOLDER_ID))
+        .collect();
+    let bookmarks: Vec<_> =
+        menu::bookmarks_in(BOOKMARKS_BAR_FOLDER_ID, input.data.bookmarks).collect();
     if folders.is_empty() && bookmarks.is_empty() {
         let label = "Ajoutez des sites avec ☆ ou importez vos favoris";
         let show_import = right - x >= 136.0;
-        let text_w = (right - x - if show_import { 74.0 } else { 0.0 }).min(approx_text_width(label, 12.0));
+        let text_w =
+            (right - x - if show_import { 74.0 } else { 0.0 }).min(approx_text_width(label, 12.0));
         if text_w >= 7.0 {
-            p.label(r(x, y, text_w, 24.0), &truncate(label, (text_w / 6.72).round() as usize), 12.0, pal.text_muted);
+            p.label(
+                r(x, y, text_w, 24.0),
+                &truncate(label, (text_w / 6.72).round() as usize),
+                12.0,
+                pal.text_muted,
+            );
         }
         if show_import {
-            bookmark_bar_button(p, r(x + text_w + 8.0, y, 66.0, 24.0), "Importer",
-                UiAction::OpenInternalPage(InternalPage::Import));
+            bookmark_bar_button(
+                p,
+                r(x + text_w + 8.0, y, 66.0, 24.0),
+                "Importer",
+                UiAction::OpenInternalPage(InternalPage::Import),
+            );
         }
         return;
     }
@@ -812,8 +1120,12 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: 
     let count = folders.len() + bookmarks.len();
     let overflow_w = approx_text_width(&format!("+{count}"), 11.5) + 16.0;
     let desired_width = |label| (approx_text_width(label, 12.0) + 32.0).clamp(40.0, 188.0);
-    let total_width: f32 = folders.iter().map(|f| f.name.as_str())
-        .chain(bookmarks.iter().map(|b| menu::bookmark_label(b))).map(desired_width).sum();
+    let total_width: f32 = folders
+        .iter()
+        .map(|f| f.name.as_str())
+        .chain(bookmarks.iter().map(|b| menu::bookmark_label(b)))
+        .map(desired_width)
+        .sum();
     let primary_right = if total_width + (count - 1) as f32 * GAP <= right - x {
         right
     } else {
@@ -827,10 +1139,20 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: 
             if x + width > primary_right {
                 break;
             }
-            let action = UiAction::OpenBookmarkBarFolder { folder_id: folder.id, anchor_x: x };
+            let action = UiAction::OpenBookmarkBarFolder {
+                folder_id: folder.id,
+                anchor_x: x,
+            };
             let chip = r(x, y, width, 24.0);
             out.bookmark_bar_folder_rects.push((folder.id, chip));
-            bookmark_bar_folder(p, chip, &folder.name, action, open_folder(folder.id), targeted(folder.id, chip));
+            bookmark_bar_folder(
+                p,
+                chip,
+                &folder.name,
+                action,
+                open_folder(folder.id),
+                targeted(folder.id, chip),
+            );
             x += width + GAP;
             shown += 1;
         }
@@ -850,7 +1172,8 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: 
             if drag.is_some_and(|drag| drag.bookmark_id == bookmark.id) {
                 continue;
             }
-            let chip = animated_bookmark_rect(input.ui, BookmarkDragSurface::Bar, bookmark.id, rest);
+            let chip =
+                animated_bookmark_rect(input.ui, BookmarkDragSurface::Bar, bookmark.id, rest);
             let action = menu::bookmark_action(bookmark);
             if p.is_hovered(&action) {
                 chips.quad(chip, pal.surface_hover, 7.0);
@@ -873,14 +1196,27 @@ fn draw_bookmarks_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, out: 
 fn draw_bookmark_chip(p: &mut Painter, chip: Rect, label: &str, mono: &str, badge: f32) {
     let badge = badge.min((chip.width - 12.0).max(0.0));
     let x = chip.x + 6.0;
-    p.monogram(r(x, chip.y + (chip.height - badge) / 2.0, badge, badge), mono, 10.0);
+    p.monogram(
+        r(x, chip.y + (chip.height - badge) / 2.0, badge, badge),
+        mono,
+        10.0,
+    );
     let text_x = x + badge + 4.0;
     let text_w = chip.x + chip.width - 6.0 - text_x;
-    p.label(r(text_x, chip.y, text_w, chip.height),
-        &truncate(label, (text_w / 6.72).round() as usize), 12.0, p.pal.text_primary);
+    p.label(
+        r(text_x, chip.y, text_w, chip.height),
+        &truncate(label, (text_w / 6.72).round() as usize),
+        12.0,
+        p.pal.text_primary,
+    );
 }
 
-pub(crate) fn animated_bookmark_rect(ui: &UiState, surface: BookmarkDragSurface, id: i64, mut rect: Rect) -> Rect {
+pub(crate) fn animated_bookmark_rect(
+    ui: &UiState,
+    surface: BookmarkDragSurface,
+    id: i64,
+    mut rect: Rect,
+) -> Rect {
     if ui.bookmark_anim_surface == Some(surface) {
         if let Some(&(x, y)) = ui.bookmark_anim_offsets.get(&id) {
             rect.x += x;
@@ -891,14 +1227,21 @@ pub(crate) fn animated_bookmark_rect(ui: &UiState, surface: BookmarkDragSurface,
 }
 
 pub(crate) fn bookmark_slot(drag: &BookmarkDragPreview, rects: &[(i64, Rect)]) -> Option<Rect> {
-    let target = drag.target_index.filter(|_| drag.target_folder_drop.is_none())?;
+    let target = drag
+        .target_index
+        .filter(|_| drag.target_folder_drop.is_none())?;
     let from = rects.iter().position(|(id, _)| *id == drag.bookmark_id)?;
     let mut slot = rects[from].1;
     if target != from {
         let other = rects.get(target)?.1;
         match drag.surface {
             BookmarkDragSurface::Bar => {
-                slot.x = other.x + if target > from { other.width - slot.width } else { 0.0 };
+                slot.x = other.x
+                    + if target > from {
+                        other.width - slot.width
+                    } else {
+                        0.0
+                    };
             }
             BookmarkDragSurface::Manager => slot.y = other.y,
         }
@@ -916,11 +1259,27 @@ pub(crate) fn draw_bookmark_slot(p: &mut Painter, slot: Rect) {
         while offset < length - 4.0 {
             let dash = 5.0_f32.min(length - 4.0 - offset);
             if horizontal {
-                p.quad(r(slot.x + offset, slot.y, dash, 1.0), pal.accent_bright, 0.0);
-                p.quad(r(slot.x + offset, bottom - 1.0, dash, 1.0), pal.accent_bright, 0.0);
+                p.quad(
+                    r(slot.x + offset, slot.y, dash, 1.0),
+                    pal.accent_bright,
+                    0.0,
+                );
+                p.quad(
+                    r(slot.x + offset, bottom - 1.0, dash, 1.0),
+                    pal.accent_bright,
+                    0.0,
+                );
             } else {
-                p.quad(r(slot.x, slot.y + offset, 1.0, dash), pal.accent_bright, 0.0);
-                p.quad(r(right - 1.0, slot.y + offset, 1.0, dash), pal.accent_bright, 0.0);
+                p.quad(
+                    r(slot.x, slot.y + offset, 1.0, dash),
+                    pal.accent_bright,
+                    0.0,
+                );
+                p.quad(
+                    r(right - 1.0, slot.y + offset, 1.0, dash),
+                    pal.accent_bright,
+                    0.0,
+                );
             }
             offset += 9.0;
         }
@@ -938,12 +1297,19 @@ struct Overlay {
 /// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
 /// (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
 fn build_overlay(
-    input: &RenderInput<'_>, pal: ThemePalette, anchor: Anchor, viewport: Rect,
+    input: &RenderInput<'_>,
+    pal: ThemePalette,
+    anchor: Anchor,
+    viewport: Rect,
     out: &mut FrameOutput,
 ) -> Option<Overlay> {
     let (w, h) = (viewport.width, viewport.height);
     let pad: f32 = if input.overlay_opaque { 0.0 } else { 28.0 };
-    let clear = if input.overlay_opaque { pal.overlay_bg } else { imagine_gpu::Color::TRANSPARENT };
+    let clear = if input.overlay_opaque {
+        pal.overlay_bg
+    } else {
+        imagine_gpu::Color::TRANSPARENT
+    };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let mut panels = Vec::new();
     let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
@@ -956,7 +1322,9 @@ fn build_overlay(
             Anchor::NewTabSearch(bar) => {
                 let y = bar.y + bar.height + omnibox::COMPACT_DROPDOWN_GAP;
                 let avail_h = (h - y - 8.0).max(36.0);
-                let dh = omnibox::compact_dropdown_height(input.ui).min(avail_h).min(h);
+                let dh = omnibox::compact_dropdown_height(input.ui)
+                    .min(avail_h)
+                    .min(h);
                 let dropdown = r(bar.x, clamp_safe(y, 0.0, h - dh), bar.width, dh);
                 omnibox::draw_newtab_omnibox(&mut op, input, bar, dropdown);
                 panels.push((bar, bar.height * 0.5));
@@ -967,7 +1335,9 @@ fn build_overlay(
             Anchor::Compact { pill, .. } | Anchor::SplitPane(pill) => {
                 let y = pill.y + pill.height + omnibox::COMPACT_DROPDOWN_GAP;
                 let avail_h = (h - y - 8.0).max(36.0);
-                let dh = omnibox::compact_dropdown_height(input.ui).min(avail_h).min(h);
+                let dh = omnibox::compact_dropdown_height(input.ui)
+                    .min(avail_h)
+                    .min(h);
                 let dropdown = r(pill.x, clamp_safe(y, 0.0, h - dh), pill.width, dh);
                 omnibox::draw_compact_omnibox(&mut op, input, pill, dropdown);
                 panels.push((pill, pill.height * 0.5));
@@ -980,7 +1350,12 @@ fn build_overlay(
                 let width = bar.width.max(560.0).min((w - 40.0).max(w.min(120.0)));
                 let x = bar.x + (bar.width - width) / 2.0;
                 let y = TAB_BAR_H + 4.0;
-                let panel = r(clamp_safe(x, 0.0, w - width), clamp_safe(y, 0.0, h - height), width, height);
+                let panel = r(
+                    clamp_safe(x, 0.0, w - width),
+                    clamp_safe(y, 0.0, h - height),
+                    width,
+                    height,
+                );
                 draw_omnibox_suggestions(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
@@ -990,13 +1365,21 @@ fn build_overlay(
                 let width = 640.0_f32.min((w - 80.0).max(w.min(200.0)));
                 let x = (w - width) / 2.0;
                 let y = h * 0.18;
-                let panel = r(clamp_safe(x, 0.0, w - width), clamp_safe(y, 0.0, h - height), width, height);
+                let panel = r(
+                    clamp_safe(x, 0.0, w - width),
+                    clamp_safe(y, 0.0, h - height),
+                    width,
+                    height,
+                );
                 draw_omnibox_suggestions(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
         }
-    } else if let Some(button) = out.split_button_rect.filter(|_| input.ui.split_popover_open) {
+    } else if let Some(button) = out
+        .split_button_rect
+        .filter(|_| input.ui.split_popover_open)
+    {
         let panel = split_ui::draw_popover(&mut op, input, button, viewport, out.split_active);
         panels.push((panel, split_ui::SPLIT_POPOVER_RADIUS));
         (panel, panel, UiAction::ToggleSplitPopover)
@@ -1006,16 +1389,21 @@ fn build_overlay(
         (panel, panel, UiAction::TogglePaneMenu(tab))
     } else if let Some(popover) = &input.ui.bookmark_popover {
         let bar = match anchor {
-            Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => bar,
+            Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => {
+                bar
+            }
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
-        let panel = menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
+        let panel =
+            menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
         panels.push((panel, 12.0));
         (panel, panel, UiAction::CloseBookmarkPopover)
     } else if input.ui.password_picker_open && !input.data.matching_passwords.is_empty() {
         let bar = match anchor {
-            Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => bar,
+            Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => {
+                bar
+            }
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
@@ -1026,16 +1414,31 @@ fn build_overlay(
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
         let dropdowns = &mut out.bookmark_dropdown_panels;
         let y = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
-        let (panel, bounds) = menu::draw_bookmark_folder_dropdown(&mut op, input, folder_id, (anchor_x, y), viewport, dropdowns);
+        let (panel, bounds) = menu::draw_bookmark_folder_dropdown(
+            &mut op,
+            input,
+            folder_id,
+            (anchor_x, y),
+            viewport,
+            dropdowns,
+        );
         panels.extend(dropdowns.iter().map(|p| (p.rect, 12.0)));
-        (panel, bounds, UiAction::OpenBookmarkBarFolder { folder_id, anchor_x })
+        (
+            panel,
+            bounds,
+            UiAction::OpenBookmarkBarFolder {
+                folder_id,
+                anchor_x,
+            },
+        )
     } else if input.ui.menu_open {
         let (vertical, dots) = match anchor {
             Anchor::Vertical => (true, sidebar_menu_rect(h)),
             Anchor::Horizontal { dots, .. } | Anchor::Compact { dots, .. } => (false, dots),
             Anchor::NewTabSearch(_) | Anchor::SplitPane(_) => (false, toolbar_menu_rect(w)),
         };
-        let (panel, bounds) = menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
+        let (panel, bounds) =
+            menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
         out.main_menu_rect = panels.first().map(|(rect, _)| *rect);
         (panel, bounds, UiAction::ToggleMenu)
     } else if let Some(drag) = input.ui.split_dragging_divider.filter(|_| out.split_active) {
@@ -1061,7 +1464,10 @@ fn build_overlay(
             painter: op,
             dismiss: UiAction::NoOp,
         });
-    } else if input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some() && !input.overlay_opaque {
+    } else if input.ui.dragging_tab.is_some()
+        && input.ui.split_drop_cursor.is_some()
+        && !input.overlay_opaque
+    {
         let chip = split_ui::draw_drop_chip(&mut op, input, viewport)?;
         panels.push((chip, 10.0));
         return Some(Overlay {
@@ -1073,8 +1479,18 @@ fn build_overlay(
         });
     } else if let Some(drag) = &input.ui.bookmark_drag {
         let panel = drag.rect();
-        op.push_quad(Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
-            .with_border(pal.accent_bright, 1.0).with_shadow(pal.shadow, 24.0, 8.0));
+        op.push_quad(
+            Quad::rounded(
+                panel.x,
+                panel.y,
+                panel.width,
+                panel.height,
+                pal.overlay_bg,
+                12.0,
+            )
+            .with_border(pal.accent_bright, 1.0)
+            .with_shadow(pal.shadow, 24.0, 8.0),
+        );
         draw_bookmark_chip(&mut op, panel, &drag.label, &drag.monogram, 20.0);
         let visible = crate::pages::page_intersection(panel, viewport);
         if visible.width == 0.0 || visible.height == 0.0 {
@@ -1089,12 +1505,20 @@ fn build_overlay(
     let y0 = (bounds.y - pad).max(0.0);
     let x1 = (bounds.x + bounds.width + pad).min(w);
     let y1 = (bounds.y + bounds.height + pad).min(h);
-    Some(Overlay { rect: r(x0, y0, x1 - x0, y1 - y0), panel, panels, painter: op, dismiss })
+    Some(Overlay {
+        rect: r(x0, y0, x1 - x0, y1 - y0),
+        panel,
+        panels,
+        painter: op,
+        dismiss,
+    })
 }
 
 fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     let ui = input.ui;
-    let selected = ui.omnibox_selected.min(ui.omnibox_suggestions.len().saturating_sub(1));
+    let selected = ui
+        .omnibox_selected
+        .min(ui.omnibox_suggestions.len().saturating_sub(1));
     let first = selected.saturating_sub(omnibox::MAX_SUGGESTIONS - 1);
     if first == 0 {
         omnibox::draw_omnibox(p, input, panel);
@@ -1109,11 +1533,20 @@ fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rec
             ..Default::default()
         };
         let hovered = ui.hovered_action.as_ref().and_then(|action| match action {
-            UiAction::SelectSuggestion(index) => index.checked_sub(first).map(UiAction::SelectSuggestion),
+            UiAction::SelectSuggestion(index) => {
+                index.checked_sub(first).map(UiAction::SelectSuggestion)
+            }
             _ => None,
         });
         *p = Painter::new(p.list.clear_color, p.pal, hovered);
-        omnibox::draw_omnibox(p, &RenderInput { ui: &local, ..*input }, panel);
+        omnibox::draw_omnibox(
+            p,
+            &RenderInput {
+                ui: &local,
+                ..*input
+            },
+            panel,
+        );
     }
     for hit in &mut p.hits {
         if let UiAction::SelectSuggestion(index) = &mut hit.action {
@@ -1121,7 +1554,9 @@ fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rec
             if ui.omnibox_suggestions[*index].recent_search {
                 // Remplace le pictogramme d'historique de cette ligne locale.
                 if let Some(icon) = p.list.texts.iter_mut().find(|text| {
-                    text.text == "◷" && text.align == TextAlign::Center && contains(&hit.rect, text.x, text.y)
+                    text.text == "◷"
+                        && text.align == TextAlign::Center
+                        && contains(&hit.rect, text.x, text.y)
                 }) {
                     icon.text = "↺".into();
                 }
@@ -1133,7 +1568,12 @@ fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rec
 fn rect_union(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
-    r(x, y, (a.x + a.width).max(b.x + b.width) - x, (a.y + a.height).max(b.y + b.height) - y)
+    r(
+        x,
+        y,
+        (a.x + a.width).max(b.x + b.width) - x,
+        (a.y + a.height).max(b.y + b.height) - y,
+    )
 }
 
 // ───────────────────────────── Chrome Compacte (flottante Liquid Glass) ─────────────────────────────
@@ -1188,7 +1628,11 @@ impl CompactMetrics {
         let url = tab.map_or("", |t| t.url.as_str());
         let du = split_display_url(url);
         let lock_w = if du.is_https { 16.0 } else { 0.0 };
-        let domain = if du.domain.is_empty() { short_host(url) } else { du.domain };
+        let domain = if du.domain.is_empty() {
+            short_host(url)
+        } else {
+            du.domain
+        };
         let compact_w = (lock_w + approx_text_width(&domain, 12.5) + 28.0)
             .clamp(116.0, 280.0)
             .min(full_w);
@@ -1230,8 +1674,11 @@ fn compact_glass_base_alpha(input: &RenderInput<'_>) -> f32 {
     {
         return 1.0;
     }
-    let user_alpha =
-        f32::from(settings.chrome_opacity.clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY)) / 100.0;
+    let user_alpha = f32::from(
+        settings
+            .chrome_opacity
+            .clamp(MIN_CHROME_OPACITY, MAX_CHROME_OPACITY),
+    ) / 100.0;
     if input.native_glass_active {
         match input.theme {
             ResolvedTheme::Light => (user_alpha * 0.80).clamp(0.16, 0.96),
@@ -1242,7 +1689,11 @@ fn compact_glass_base_alpha(input: &RenderInput<'_>) -> f32 {
     }
 }
 
-pub(crate) fn compact_glass_fill(input: &RenderInput<'_>, hovered: bool, alpha_scale: f32) -> Color {
+pub(crate) fn compact_glass_fill(
+    input: &RenderInput<'_>,
+    hovered: bool,
+    alpha_scale: f32,
+) -> Color {
     let base = match input.theme {
         ResolvedTheme::Light => Color::from_hex(0xFFFFFF),
         ResolvedTheme::Dark => Color::from_hex(0x222226),
@@ -1252,7 +1703,11 @@ pub(crate) fn compact_glass_fill(input: &RenderInput<'_>, hovered: bool, alpha_s
     base.with_alpha(alpha)
 }
 
-pub(crate) fn compact_glass_border(input: &RenderInput<'_>, pal: ThemePalette, alpha_scale: f32) -> Color {
+pub(crate) fn compact_glass_border(
+    input: &RenderInput<'_>,
+    pal: ThemePalette,
+    alpha_scale: f32,
+) -> Color {
     let settings = &input.browser.settings;
     let opaque = input.ui.reduce_transparency
         || !settings.chrome_translucent
@@ -1266,7 +1721,11 @@ pub(crate) fn compact_glass_border(input: &RenderInput<'_>, pal: ThemePalette, a
     }
 }
 
-pub(crate) fn compact_tab_bar_fill(input: &RenderInput<'_>, pal: ThemePalette, alpha_scale: f32) -> Color {
+pub(crate) fn compact_tab_bar_fill(
+    input: &RenderInput<'_>,
+    pal: ThemePalette,
+    alpha_scale: f32,
+) -> Color {
     let settings = &input.browser.settings;
     let opaque = input.ui.reduce_transparency
         || !settings.chrome_translucent
@@ -1300,9 +1759,13 @@ pub(crate) fn glass_quad(
 /// Petit cadenas vectoriel net dessiné en quads (aucune dépendance glyphe/emoji).
 pub(crate) fn draw_padlock(p: &mut Painter, x: f32, y: f32, color: Color) {
     // Anse arrondie
-    p.push_quad(Quad::rounded(x + 2.0, y, 5.0, 5.5, Color::TRANSPARENT, 2.5).with_border(color, 1.2));
+    p.push_quad(
+        Quad::rounded(x + 2.0, y, 5.0, 5.5, Color::TRANSPARENT, 2.5).with_border(color, 1.2),
+    );
     // Corps
-    p.push_quad(Quad::rounded(x, y + 4.5, 9.0, 6.5, Color::TRANSPARENT, 1.8).with_border(color, 1.2));
+    p.push_quad(
+        Quad::rounded(x, y + 4.5, 9.0, 6.5, Color::TRANSPARENT, 1.8).with_border(color, 1.2),
+    );
 }
 
 /// Punaise géométrique dessinée en quads pour le bouton Épingle.
@@ -1350,7 +1813,13 @@ fn draw_compact_bubble(
     ));
     match content {
         BubbleContent::Glyph(glyph, color) => {
-            p.centered(rc, glyph, 14.0, color.with_alpha(color.a * alpha), FontWeight::Medium);
+            p.centered(
+                rc,
+                glyph,
+                14.0,
+                color.with_alpha(color.a * alpha),
+                FontWeight::Medium,
+            );
         }
         BubbleContent::Icon(icon, color) => {
             p.vector_icon(rc, icon, 16.0, 1.65, color.with_alpha(color.a * alpha));
@@ -1379,7 +1848,11 @@ fn draw_compact_chrome(
     // 2. Bulles circulaires gauche (<, ↻/×) et droite (⋯).
     if m.show_bubbles {
         let can_back = tab.is_some_and(|t| t.can_go_back);
-        let back_color = if can_back { pal.text_secondary } else { pal.text_muted.with_alpha(0.42) };
+        let back_color = if can_back {
+            pal.text_secondary
+        } else {
+            pal.text_muted.with_alpha(0.42)
+        };
         draw_compact_bubble(
             p,
             input,
@@ -1416,7 +1889,16 @@ fn draw_compact_chrome(
             out,
         );
         if input.ui.update_status.has_actionable_update() && m.bubbles_interactive {
-            p.quad(r(m.dots_rect.x + m.dots_rect.width - 7.0, m.dots_rect.y + 1.0, 7.0, 7.0), pal.accent, 3.5);
+            p.quad(
+                r(
+                    m.dots_rect.x + m.dots_rect.width - 7.0,
+                    m.dots_rect.y + 1.0,
+                    7.0,
+                    7.0,
+                ),
+                pal.accent,
+                3.5,
+            );
         }
     }
 
@@ -1436,7 +1918,9 @@ fn draw_compact_chrome(
         let hovered = p.is_hovered(&pill_action);
         let fill = compact_glass_fill(input, hovered, 1.0);
         let border = compact_glass_border(input, pal, 1.0);
-        let shadow = pal.shadow.with_alpha(pal.shadow.a * lerp(0.95, 0.75, m.pill_anim));
+        let shadow = pal
+            .shadow
+            .with_alpha(pal.shadow.a * lerp(0.95, 0.75, m.pill_anim));
         p.push_quad(glass_quad(
             input.ui.reduce_transparency,
             pill,
@@ -1449,7 +1933,12 @@ fn draw_compact_chrome(
 
         // Étoile favori à droite (s'efface en pastille réduite).
         if m.detail_alpha > 0.02 && pill.width >= 120.0 {
-            let star = r(pill.x + pill.width - 32.0, pill.y + (pill.height - 26.0) * 0.5, 26.0, 26.0);
+            let star = r(
+                pill.x + pill.width - 32.0,
+                pill.y + (pill.height - 26.0) * 0.5,
+                26.0,
+                26.0,
+            );
             let star_action = UiAction::ToggleBookmark;
             if m.bubbles_interactive && p.is_hovered(&star_action) {
                 p.quad(star, pal.surface_hover.with_alpha(m.detail_alpha), 7.0);
@@ -1459,7 +1948,13 @@ fn draw_compact_chrome(
             } else {
                 ("☆", pal.text_muted)
             };
-            p.centered(star, glyph, 14.5, color.with_alpha(m.detail_alpha), FontWeight::Regular);
+            p.centered(
+                star,
+                glyph,
+                14.5,
+                color.with_alpha(m.detail_alpha),
+                FontWeight::Regular,
+            );
             if m.bubbles_interactive {
                 p.hit(star, star_action);
             }
@@ -1488,15 +1983,31 @@ fn draw_compact_chrome(
                 p.magnifier(start_x, pill.y + (pill.height - 15.0) * 0.5, pal.text_muted);
             }
             if text_max_w >= 8.0 {
-                p.label(r(start_x + icon_w, pill.y, text_max_w, pill.height), &shown, font, pal.text_muted);
+                p.label(
+                    r(start_x + icon_w, pill.y, text_max_w, pill.height),
+                    &shown,
+                    font,
+                    pal.text_muted,
+                );
             }
         } else {
             let url = tab.map_or("", |t| t.url.as_str());
             let du = split_display_url(url);
-            let domain_raw = if du.domain.is_empty() { short_host(url) } else { du.domain };
-            let lock_w = if du.is_https && avail_w >= 40.0 { 15.0 } else { 0.0 };
+            let domain_raw = if du.domain.is_empty() {
+                short_host(url)
+            } else {
+                du.domain
+            };
+            let lock_w = if du.is_https && avail_w >= 40.0 {
+                15.0
+            } else {
+                0.0
+            };
             let max_domain_w = (avail_w - lock_w).max(0.0);
-            let domain = truncate(&domain_raw, (max_domain_w / (font * 0.56)).max(1.0) as usize);
+            let domain = truncate(
+                &domain_raw,
+                (max_domain_w / (font * 0.56)).max(1.0) as usize,
+            );
             let domain_w = approx_text_width(&domain, font).min(max_domain_w);
 
             let rem_w = (avail_w - lock_w - domain_w).max(0.0);
@@ -1506,16 +2017,30 @@ fn draw_compact_chrome(
             } else {
                 String::new()
             };
-            let path_w = if show_path { approx_text_width(&path, font).min(rem_w) } else { 0.0 };
+            let path_w = if show_path {
+                approx_text_width(&path, font).min(rem_w)
+            } else {
+                0.0
+            };
             let total_w = lock_w + domain_w + path_w;
             let start_x = cx_left + ((avail_w - total_w) * 0.5).max(0.0);
 
             if lock_w > 0.0 {
-                draw_padlock(p, start_x, pill.y + (pill.height - 11.0) * 0.5, pal.text_muted);
+                draw_padlock(
+                    p,
+                    start_x,
+                    pill.y + (pill.height - 11.0) * 0.5,
+                    pal.text_muted,
+                );
             }
             if domain_w >= 4.0 {
                 p.text_ex(
-                    r(start_x + lock_w, pill.y, (domain_w + 4.0).min(max_domain_w), pill.height),
+                    r(
+                        start_x + lock_w,
+                        pill.y,
+                        (domain_w + 4.0).min(max_domain_w),
+                        pill.height,
+                    ),
                     &domain,
                     font,
                     pal.text_primary,
@@ -1538,12 +2063,20 @@ fn draw_compact_chrome(
             let pad = pill_r * 0.7;
             let max_pw = (pill.width - 2.0 * pad).max(0.0);
             let pw = max_pw * input.ui.load_progress.clamp(0.05, 1.0);
-            p.quad(r(pill.x + pad, pill.y + pill.height - 2.5, pw, 2.0), pal.accent_bright, 1.0);
+            p.quad(
+                r(pill.x + pad, pill.y + pill.height - 2.5, pw, 2.0),
+                pal.accent_bright,
+                1.0,
+            );
         }
     }
 
     // 4. Zones de maintien de survol pour la barre d'onglets révélée.
-    let bar_left = if m.show_bubbles { m.back_rect.x } else { pill.x };
+    let bar_left = if m.show_bubbles {
+        m.back_rect.x
+    } else {
+        pill.x
+    };
     let bar_right = if m.show_bubbles {
         m.dots_rect.x + m.dots_rect.width
     } else {
@@ -1555,8 +2088,20 @@ fn draw_compact_chrome(
         (bar_right - bar_left + 12.0).min(w),
         pill.y + pill.height + 6.0,
     ));
-    // 5. Bandeau astuce premier lancement en bas au centre.
-    if !settings.compact_hint_dismissed && !has_overlay && input.ui.toast.is_none() && w >= 240.0 && h >= 120.0 {
+    // 5. Bandeau astuce premier lancement en bas au centre, sans masquer les bandeaux ni le panneau docké.
+    // Le gestionnaire d'extensions occupe tout le contenu (consentement, pagination) : l'astuce,
+    // qui n'est qu'un affichage différé, ne le recouvre pas ; la préférence reste inchangée.
+    let docked_ui = input.ui.find_open
+        || input.ui.pending_password.is_some()
+        || input.ui.customize_open
+        || extensions_manager_visible(input);
+    if !settings.compact_hint_dismissed
+        && !has_overlay
+        && !docked_ui
+        && input.ui.toast.is_none()
+        && w >= 240.0
+        && h >= 120.0
+    {
         draw_compact_hint(p, input, w, h, out);
     }
 }
@@ -1580,10 +2125,33 @@ fn draw_compact_tab_bar(
     } else {
         pal.shadow.with_alpha(pal.shadow.a * 0.7 * alpha)
     };
-    let q = Quad::rounded(bar_full.x, bar_full.y, bar_full.width, bar_full.height, bg, 0.0)
-        .with_shadow(shadow, if settings.compact_tabs_pinned { 0.0 } else { 16.0 }, 4.0);
-    p.push_quad(if input.ui.reduce_transparency { q } else { q.with_glass_rim() });
-    p.quad(r(0.0, y0 + TAB_BAR_H - 1.0, w, 1.0), pal.border.with_alpha(alpha), 0.0);
+    let q = Quad::rounded(
+        bar_full.x,
+        bar_full.y,
+        bar_full.width,
+        bar_full.height,
+        bg,
+        0.0,
+    )
+    .with_shadow(
+        shadow,
+        if settings.compact_tabs_pinned {
+            0.0
+        } else {
+            16.0
+        },
+        4.0,
+    );
+    p.push_quad(if input.ui.reduce_transparency {
+        q
+    } else {
+        q.with_glass_rim()
+    });
+    p.quad(
+        r(0.0, y0 + TAB_BAR_H - 1.0, w, 1.0),
+        pal.border.with_alpha(alpha),
+        0.0,
+    );
     p.hit(bar_full, UiAction::StartWindowDrag);
 
     let visible_h = (TAB_BAR_H + y0).max(0.0);
@@ -1656,12 +2224,24 @@ fn draw_compact_tab(
     if input.ui.split_selected_tabs.contains(&tab.id) {
         split_ui::draw_selected_tab(p, rc, 10.0, alpha);
     } else if input.ui.dragging_tab == Some(tab.id) {
-        p.bordered(rc, pal.surface_hover.with_alpha(0.65 * alpha), 10.0, pal.accent_bright.with_alpha(alpha));
+        p.bordered(
+            rc,
+            pal.surface_hover.with_alpha(0.65 * alpha),
+            10.0,
+            pal.accent_bright.with_alpha(alpha),
+        );
     } else if active {
         p.push_quad(
-            Quad::rounded(rc.x, rc.y, rc.width, rc.height, pal.surface.with_alpha(alpha), 10.0)
-                .with_border(pal.border.with_alpha(alpha), 1.0)
-                .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.45 * alpha), 8.0, 2.0),
+            Quad::rounded(
+                rc.x,
+                rc.y,
+                rc.width,
+                rc.height,
+                pal.surface.with_alpha(alpha),
+                10.0,
+            )
+            .with_border(pal.border.with_alpha(alpha), 1.0)
+            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.45 * alpha), 8.0, 2.0),
         );
     } else if p.is_hovered(&action) {
         p.quad(rc, pal.surface_hover.with_alpha(0.8 * alpha), 10.0);
@@ -1670,16 +2250,46 @@ fn draw_compact_tab(
 
     let is_pip = input.ui.pip_tab == Some(tab.id);
     if compact && is_pip && rc.width >= 14.0 {
-        let icon_x = if show_close { 4.0 } else { (rc.width - 14.0) / 2.0 };
-        draw_pip_icon(p, rc.x + icon_x, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent.with_alpha(alpha));
+        let icon_x = if show_close {
+            4.0
+        } else {
+            (rc.width - 14.0) / 2.0
+        };
+        draw_pip_icon(
+            p,
+            rc.x + icon_x,
+            rc.y + (rc.height - 10.0) / 2.0,
+            14.0,
+            10.0,
+            pal.accent.with_alpha(alpha),
+        );
     } else if rc.width >= 22.0 {
-        let icon_x = if !compact { 10.0 } else if show_close { 4.0 } else { (rc.width - 16.0) / 2.0 };
-        tab_icon(p, tab, r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0));
+        let icon_x = if !compact {
+            10.0
+        } else if show_close {
+            4.0
+        } else {
+            (rc.width - 16.0) / 2.0
+        };
+        tab_icon(
+            p,
+            tab,
+            r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
+        );
     }
     if !compact {
         let title_w = (rc.width - if is_pip { 78.0 } else { 60.0 }).max(0.0);
-        let color = if active { pal.text_primary } else { pal.text_secondary }.with_alpha(alpha);
-        let weight = if active { FontWeight::Medium } else { FontWeight::Regular };
+        let color = if active {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        }
+        .with_alpha(alpha);
+        let weight = if active {
+            FontWeight::Medium
+        } else {
+            FontWeight::Regular
+        };
         p.text_ex(
             r(rc.x + 34.0, rc.y, title_w, rc.height),
             &truncate(&tab_title(tab), (title_w / 7.0) as usize),
@@ -1689,26 +2299,52 @@ fn draw_compact_tab(
             TextAlign::Left,
         );
         if is_pip {
-            draw_pip_icon(p, rc.x + rc.width - 41.0, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent.with_alpha(alpha));
+            draw_pip_icon(
+                p,
+                rc.x + rc.width - 41.0,
+                rc.y + (rc.height - 10.0) / 2.0,
+                14.0,
+                10.0,
+                pal.accent.with_alpha(alpha),
+            );
         }
     }
     if show_close {
         let right = if compact { 22.0 } else { 24.0 };
-        let close_rc = r(rc.x + rc.width - right, rc.y + (rc.height - 20.0) / 2.0, 20.0, 20.0);
+        let close_rc = r(
+            rc.x + rc.width - right,
+            rc.y + (rc.height - 20.0) / 2.0,
+            20.0,
+            20.0,
+        );
         let close_action = UiAction::CloseTab(tab.id);
         if p.is_hovered(&close_action) {
             p.quad(close_rc, pal.surface_hover.with_alpha(alpha), 6.0);
         }
-        p.centered(close_rc, "×", 14.0, pal.text_muted.with_alpha(alpha), FontWeight::Regular);
+        p.centered(
+            close_rc,
+            "×",
+            14.0,
+            pal.text_muted.with_alpha(alpha),
+            FontWeight::Regular,
+        );
         p.hit(close_rc, close_action);
     }
 }
 
-fn draw_compact_hint(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, out: &mut FrameOutput) {
+fn draw_compact_hint(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    w: f32,
+    h: f32,
+    out: &mut FrameOutput,
+) {
     let sc = menu::compact_tabs_shortcut(input.platform);
     let msg = format!("↑  Approchez la souris du haut de la fenêtre pour voir vos onglets · {sc}");
     let ok_w = 34.0;
-    let total_w = (approx_text_width(&msg, 12.5) + ok_w + 42.0).min(w - 24.0).max(160.0);
+    let total_w = (approx_text_width(&msg, 12.5) + ok_w + 42.0)
+        .min(w - 24.0)
+        .max(160.0);
     let hint = r(((w - total_w) * 0.5).round(), h - 54.0, total_w, 38.0);
     let (bg, border, fg) = match input.theme {
         ResolvedTheme::Light => (
@@ -1738,12 +2374,21 @@ fn draw_compact_hint(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, o
             fg,
         );
     }
-    let ok = r(hint.x + hint.width - ok_w - 10.0, hint.y + 4.0, ok_w, hint.height - 8.0);
+    let ok = r(
+        hint.x + hint.width - ok_w - 10.0,
+        hint.y + 4.0,
+        ok_w,
+        hint.height - 8.0,
+    );
     if p.is_hovered(&UiAction::DismissCompactHint) {
         p.quad(ok, Color::from_hex_alpha(0xFFFFFF, 0.14), 6.0);
     }
     p.centered(ok, "OK", 12.5, fg, FontWeight::SemiBold);
-    p.quad(r(ok.x + 7.0, ok.y + ok.height - 6.0, ok.width - 14.0, 1.0), fg, 0.0);
+    p.quad(
+        r(ok.x + 7.0, ok.y + ok.height - 6.0, ok.width - 14.0, 1.0),
+        fg,
+        0.0,
+    );
     p.hit(ok, UiAction::DismissCompactHint);
 
     out.floating_hit_regions.push((hint, 12.0));
@@ -1759,19 +2404,39 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     p.quad(panel, pal.toolbar_bg, 0.0);
     p.separator_h(panel.x, panel.y + panel.height - 1.0, panel.width);
     p.hit(panel, UiAction::NoOp);
-    p.magnifier(panel.x + 14.0, panel.y + (panel.height - 15.0) / 2.0, pal.text_muted);
+    p.magnifier(
+        panel.x + 14.0,
+        panel.y + (panel.height - 15.0) / 2.0,
+        pal.text_muted,
+    );
     let q = &input.ui.find_query;
-    let counter = input.ui.find_results.filter(|_| !q.is_empty()).map(|(cur, total)| {
-        let label = format!("{cur} / {total}");
-        let width = (approx_text_width(&label, 12.0) + 12.0).max(62.0);
-        let color = if total == 0 { pal.accent_bright } else { pal.text_secondary };
-        (label, width, color)
-    });
+    let counter = input
+        .ui
+        .find_results
+        .filter(|_| !q.is_empty())
+        .map(|(cur, total)| {
+            let label = format!("{cur} / {total}");
+            let width = (approx_text_width(&label, 12.0) + 12.0).max(62.0);
+            let color = if total == 0 {
+                pal.accent_bright
+            } else {
+                pal.text_secondary
+            };
+            (label, width, color)
+        });
     let counter_width = counter.as_ref().map_or(0.0, |(_, width, _)| *width);
     let field_width = (panel.width - 38.0 - counter_width - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0);
     let field = r(panel.x + 38.0, panel.y + 5.0, field_width, 28.0);
     p.push_quad(
-        Quad::rounded(field.x, field.y, field.width, field.height, pal.surface_alt, 8.0).with_border(pal.accent_bright, 1.5),
+        Quad::rounded(
+            field.x,
+            field.y,
+            field.width,
+            field.height,
+            pal.surface_alt,
+            8.0,
+        )
+        .with_border(pal.accent_bright, 1.5),
     );
     p.hit(field, UiAction::OpenFindInPage);
     let (text, color) = if q.is_empty() {
@@ -1780,19 +2445,54 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
         (q.clone(), pal.text_primary)
     };
     let shown = truncate(&text, (field.width / 7.5) as usize);
-    p.label(r(field.x + 8.0, field.y, field.width - 16.0, field.height), &shown, 13.0, color);
+    p.label(
+        r(field.x + 8.0, field.y, field.width - 16.0, field.height),
+        &shown,
+        13.0,
+        color,
+    );
     // Curseur de saisie : au début du champ vide, sinon à la fin du texte.
-    let cx = if q.is_empty() { field.x + 6.0 } else { (field.x + 10.0 + approx_text_width(&shown, 13.0)).min(field.x + field.width - 6.0) };
-    p.quad(r(cx, field.y + (field.height - 16.0) / 2.0, 2.0, 16.0), pal.accent_bright, 1.0);
+    let cx = if q.is_empty() {
+        field.x + 6.0
+    } else {
+        (field.x + 10.0 + approx_text_width(&shown, 13.0)).min(field.x + field.width - 6.0)
+    };
+    p.quad(
+        r(cx, field.y + (field.height - 16.0) / 2.0, 2.0, 16.0),
+        pal.accent_bright,
+        1.0,
+    );
     if let Some((label, width, color)) = counter {
         let rect = r(field.x + field.width + 4.0, field.y, width, field.height);
-        p.text_ex(rect, &label, 12.0, color, FontWeight::Regular, TextAlign::Right);
+        p.text_ex(
+            rect,
+            &label,
+            12.0,
+            color,
+            FontWeight::Regular,
+            TextAlign::Right,
+        );
     }
     let bx = field.x + field.width + counter_width + 6.0;
     let by = panel.y + 5.0;
-    p.icon_button(r(bx, by, 28.0, 28.0), "▲", pal.text_secondary, UiAction::FindPrev);
-    p.icon_button(r(bx + 28.0, by, 28.0, 28.0), "▼", pal.text_secondary, UiAction::FindNext);
-    p.icon_button(r(bx + 56.0, by, 28.0, 28.0), "✕", pal.text_secondary, UiAction::CloseFindInPage);
+    p.icon_button(
+        r(bx, by, 28.0, 28.0),
+        "▲",
+        pal.text_secondary,
+        UiAction::FindPrev,
+    );
+    p.icon_button(
+        r(bx + 28.0, by, 28.0, 28.0),
+        "▼",
+        pal.text_secondary,
+        UiAction::FindNext,
+    );
+    p.icon_button(
+        r(bx + 56.0, by, 28.0, 28.0),
+        "✕",
+        pal.text_secondary,
+        UiAction::CloseFindInPage,
+    );
 }
 
 /// Bannière « Enregistrer le mot de passe ? » dockée sous la chrome.
@@ -1805,7 +2505,11 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
     let by = panel.y + (panel.height - bh) / 2.0;
     let ok = r(panel.x + panel.width - 12.0 - 100.0, by, 100.0, bh);
     let later = r(ok.x - 8.0 - 84.0, by, 84.0, bh);
-    let msg = format!("Enregistrer le mot de passe pour {} · {} ?", pending.username, short_host(&pending.origin));
+    let msg = format!(
+        "Enregistrer le mot de passe pour {} · {} ?",
+        pending.username,
+        short_host(&pending.origin)
+    );
     let tw = (later.x - panel.x - 28.0).max(0.0);
     p.text_ex(
         r(panel.x + 16.0, panel.y, tw, panel.height),
@@ -1816,10 +2520,22 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
         imagine_gpu::TextAlign::Left,
     );
     p.bordered(later, pal.surface_alt, 8.0, pal.border);
-    p.centered(later, "Plus tard", 12.5, pal.text_secondary, FontWeight::Medium);
+    p.centered(
+        later,
+        "Plus tard",
+        12.5,
+        pal.text_secondary,
+        FontWeight::Medium,
+    );
     p.hit(later, UiAction::DismissPendingPassword);
     p.quad(ok, Color::from_hex(0xC84B11), 8.0);
-    p.centered(ok, "Enregistrer", 12.5, Color::from_hex(0xFFFFFF), FontWeight::SemiBold);
+    p.centered(
+        ok,
+        "Enregistrer",
+        12.5,
+        Color::from_hex(0xFFFFFF),
+        FontWeight::SemiBold,
+    );
     p.hit(ok, UiAction::SavePendingPassword);
 }
 
@@ -1828,7 +2544,9 @@ fn draw_toast(p: &mut Painter, msg: &str, area: Rect) {
         return;
     }
     let pal = p.pal;
-    let tw = (approx_text_width(msg, 12.5) + 40.0).max(120.0).min(area.width - 12.0);
+    let tw = (approx_text_width(msg, 12.5) + 40.0)
+        .max(120.0)
+        .min(area.width - 12.0);
     let rc = r(area.x + (area.width - tw) / 2.0, area.y, tw, area.height);
     let mut t = Painter::new(Color::TRANSPARENT, pal, None);
     t.push_quad(
@@ -1837,13 +2555,27 @@ fn draw_toast(p: &mut Painter, msg: &str, area: Rect) {
             .with_shadow(pal.shadow, 18.0, 6.0),
     );
     if rc.height > 32.0 {
-        let text = TextSpan::new(rc.x + 10.0, rc.y + 7.0, rc.width - 20.0, rc.height - 14.0, msg, 12.5, pal.text_primary)
-            .with_weight(FontWeight::Medium)
-            .with_align(TextAlign::Center)
-            .multiline();
+        let text = TextSpan::new(
+            rc.x + 10.0,
+            rc.y + 7.0,
+            rc.width - 20.0,
+            rc.height - 14.0,
+            msg,
+            12.5,
+            pal.text_primary,
+        )
+        .with_weight(FontWeight::Medium)
+        .with_align(TextAlign::Center)
+        .multiline();
         t.list.push_text(text);
     } else {
-        t.centered(rc, &truncate(msg, ((tw - 24.0) / 7.0) as usize), 12.5, pal.text_primary, FontWeight::Medium);
+        t.centered(
+            rc,
+            &truncate(msg, ((tw - 24.0) / 7.0) as usize),
+            12.5,
+            pal.text_primary,
+            FontWeight::Medium,
+        );
     }
     p.append_as_overlay(t);
 }
@@ -1857,13 +2589,24 @@ const CTX_SPLIT_HEADING_H: f32 = 20.0;
 const MENU_MARGIN: f32 = 8.0;
 
 fn context_menu_height(menu: &ContextMenuState) -> f32 {
-    let seps = menu.items.iter().enumerate().filter(|(i, it)| *i > 0 && it.separator_before).count();
-    let heading = if context_split_start(menu).is_some() { CTX_SPLIT_HEADING_H } else { 0.0 };
+    let seps = menu
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, it)| *i > 0 && it.separator_before)
+        .count();
+    let heading = if context_split_start(menu).is_some() {
+        CTX_SPLIT_HEADING_H
+    } else {
+        0.0
+    };
     2.0 * MENU_PAD_Y + menu.items.len() as f32 * MENU_ITEM_H + seps as f32 * CTX_SEP_H + heading
 }
 
 fn context_split_start(menu: &ContextMenuState) -> Option<usize> {
-    menu.items.iter().position(|item| matches!(item.action, UiAction::SplitTabWithActive { .. }))
+    menu.items
+        .iter()
+        .position(|item| matches!(item.action, UiAction::SplitTabWithActive { .. }))
 }
 
 fn menu_width(w: f32) -> f32 {
@@ -1871,7 +2614,11 @@ fn menu_width(w: f32) -> f32 {
 }
 
 fn menu_height(natural_height: f32, h: f32) -> f32 {
-    natural_height.min(if h > 2.0 * MENU_MARGIN { h - 2.0 * MENU_MARGIN } else { h })
+    natural_height.min(if h > 2.0 * MENU_MARGIN {
+        h - 2.0 * MENU_MARGIN
+    } else {
+        h
+    })
 }
 
 fn menu_position(position: f32, size: f32, extent: f32) -> f32 {
@@ -1882,15 +2629,27 @@ fn menu_position(position: f32, size: f32, extent: f32) -> f32 {
 pub(crate) fn context_menu_rect(menu: &ContextMenuState, w: f32, h: f32) -> Rect {
     let mw = menu_width(w);
     let mh = menu_height(context_menu_height(menu), h);
-    r(menu_position(menu.x, mw, w), menu_position(menu.y, mh, h), mw, mh)
+    r(
+        menu_position(menu.x, mw, w),
+        menu_position(menu.y, mh, h),
+        mw,
+        mh,
+    )
 }
 
 fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
     let pal = p.pal;
     p.push_quad(
-        Quad::rounded(panel.x, panel.y, panel.width, panel.height, pal.overlay_bg, 12.0)
-            .with_border(pal.border_strong, 1.0)
-            .with_shadow(pal.shadow, 24.0, 8.0),
+        Quad::rounded(
+            panel.x,
+            panel.y,
+            panel.width,
+            panel.height,
+            pal.overlay_bg,
+            12.0,
+        )
+        .with_border(pal.border_strong, 1.0)
+        .with_shadow(pal.shadow, 24.0, 8.0),
     );
     p.hit(panel, UiAction::NoOp);
     let scale = panel.height / context_menu_height(menu);
@@ -1901,13 +2660,29 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
         if i > 0 && item.separator_before {
             let sep_h = CTX_SEP_H * scale;
             if sep_h >= 1.0 {
-                p.separator_h(panel.x + 12.0, y + (sep_h / 2.0).floor(), panel.width - 24.0);
+                p.separator_h(
+                    panel.x + 12.0,
+                    y + (sep_h / 2.0).floor(),
+                    panel.width - 24.0,
+                );
             }
             y += sep_h;
         }
         if split_start == Some(i) {
-            let heading = r(panel.x + 16.0, y, panel.width - 32.0, CTX_SPLIT_HEADING_H * scale);
-            p.text_ex(heading, "Ouvrir en vue partagée", 11.5, pal.text_secondary, FontWeight::SemiBold, TextAlign::Left);
+            let heading = r(
+                panel.x + 16.0,
+                y,
+                panel.width - 32.0,
+                CTX_SPLIT_HEADING_H * scale,
+            );
+            p.text_ex(
+                heading,
+                "Ouvrir en vue partagée",
+                11.5,
+                pal.text_secondary,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+            );
             y += heading.height;
         }
         let row = r(panel.x + 6.0, y, panel.width - 12.0, MENU_ITEM_H * scale);
@@ -1915,19 +2690,43 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
         if enabled && p.is_hovered(&item.action) {
             p.quad(row, pal.overlay_selected, 7.0);
         }
-        let color = if enabled { pal.text_primary } else { pal.text_muted };
-        let sc_w = item.shortcut.as_ref().map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
+        let color = if enabled {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let sc_w = item
+            .shortcut
+            .as_ref()
+            .map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
         if font_size >= 8.0 {
             let mut indent = 10.0;
             if let UiAction::SplitTabWithActive { edge, .. } = item.action {
-                let icon = r(row.x + indent, row.y + (row.height - 14.0) / 2.0, 16.0, 14.0);
+                let icon = r(
+                    row.x + indent,
+                    row.y + (row.height - 14.0) / 2.0,
+                    16.0,
+                    14.0,
+                );
                 split_ui::draw_edge_icon(p, icon, edge, enabled);
                 indent += 22.0;
             }
             let label_w = (row.width - indent - 10.0 - sc_w).max(0.0);
-            p.label(r(row.x + indent, row.y, label_w, row.height), &truncate(&item.label, (label_w / 7.0) as usize), font_size, color);
+            p.label(
+                r(row.x + indent, row.y, label_w, row.height),
+                &truncate(&item.label, (label_w / 7.0) as usize),
+                font_size,
+                color,
+            );
             if let Some(sc) = &item.shortcut {
-                p.text_ex(r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height), sc, font_size.min(12.0), pal.text_muted, FontWeight::Regular, TextAlign::Right);
+                p.text_ex(
+                    r(row.x + row.width - 10.0 - sc_w, row.y, sc_w, row.height),
+                    sc,
+                    font_size.min(12.0),
+                    pal.text_muted,
+                    FontWeight::Regular,
+                    TextAlign::Right,
+                );
             }
         }
         if enabled {
@@ -1943,13 +2742,27 @@ pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
     if tab.engine == EngineKind::Native {
         p.image(rc, imagine_gpu::ImageId::Mascot);
     } else {
-        let m = if tab.monogram.is_empty() { "?" } else { tab.monogram.as_str() };
+        let m = if tab.monogram.is_empty() {
+            "?"
+        } else {
+            tab.monogram.as_str()
+        };
         p.monogram(rc, m, 9.5);
     }
     if tab.is_loading {
         let ring = r(rc.x - 2.5, rc.y - 2.5, rc.width + 5.0, rc.height + 5.0);
         let c = p.pal.accent_bright;
-        p.push_quad(Quad::rounded(ring.x, ring.y, ring.width, ring.height, Color::TRANSPARENT, ring.width / 2.0).with_border(c, 1.5));
+        p.push_quad(
+            Quad::rounded(
+                ring.x,
+                ring.y,
+                ring.width,
+                ring.height,
+                Color::TRANSPARENT,
+                ring.width / 2.0,
+            )
+            .with_border(c, 1.5),
+        );
     }
     // Pastille discrète : épinglé / hiberné.
     let dot = if tab.protection.pinned {
@@ -1961,8 +2774,16 @@ pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
     };
     if let Some(c) = dot {
         let bg = p.pal.chrome_bg;
-        p.quad(r(rc.x + rc.width - 6.0, rc.y + rc.height - 6.0, 8.0, 8.0), bg, 4.0);
-        p.quad(r(rc.x + rc.width - 5.0, rc.y + rc.height - 5.0, 6.0, 6.0), c, 3.0);
+        p.quad(
+            r(rc.x + rc.width - 6.0, rc.y + rc.height - 6.0, 8.0, 8.0),
+            bg,
+            4.0,
+        );
+        p.quad(
+            r(rc.x + rc.width - 5.0, rc.y + rc.height - 5.0, 6.0, 6.0),
+            c,
+            3.0,
+        );
     }
 }
 
@@ -1972,7 +2793,11 @@ pub(crate) fn tab_title(tab: &TabMeta) -> String {
     }
     let internal = tab.url.is_empty() || InternalPage::from_url(&tab.url).is_some();
     if internal {
-        return if tab.is_loading { "Chargement…".to_string() } else { "Nouvel onglet".to_string() };
+        return if tab.is_loading {
+            "Chargement…".to_string()
+        } else {
+            "Nouvel onglet".to_string()
+        };
     }
     let host = short_host(&tab.url);
     if host.is_empty() {
@@ -2006,29 +2831,51 @@ fn tab_runs(browser: &BrowserState) -> Vec<TabRun<'_>> {
     for (index, tab) in browser.tabs.iter().enumerate() {
         let group = browser.split_group_for_tab(tab.id);
         let same_group = |run: &TabRun<'_>| {
-            run.group.zip(group).is_some_and(|(previous, current)| previous.id == current.id)
+            run.group
+                .zip(group)
+                .is_some_and(|(previous, current)| previous.id == current.id)
         };
         if let Some(run) = runs.last_mut().filter(|run| same_group(run)) {
             run.indexes.end = index + 1;
         } else {
-            runs.push(TabRun { indexes: index..index + 1, group });
+            runs.push(TabRun {
+                indexes: index..index + 1,
+                group,
+            });
         }
     }
     runs
 }
 
 fn active_tab_index(browser: &BrowserState) -> usize {
-    browser.tabs.iter().position(|tab| Some(tab.id) == browser.active_tab).unwrap_or(0)
+    browser
+        .tabs
+        .iter()
+        .position(|tab| Some(tab.id) == browser.active_tab)
+        .unwrap_or(0)
 }
 
-fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, hit_rc: Rect, compact: bool, show_close: bool) {
+fn draw_tab(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    tab: &TabMeta,
+    rc: Rect,
+    hit_rc: Rect,
+    compact: bool,
+    show_close: bool,
+) {
     let pal = p.pal;
     let active = input.browser.active_tab == Some(tab.id);
     let action = UiAction::ActivateTab(tab.id);
     if input.ui.split_selected_tabs.contains(&tab.id) {
         split_ui::draw_selected_tab(p, rc, 8.0, 1.0);
     } else if input.ui.dragging_tab == Some(tab.id) {
-        p.bordered(rc, pal.surface_hover.with_alpha(0.65), 8.0, pal.accent_bright);
+        p.bordered(
+            rc,
+            pal.surface_hover.with_alpha(0.65),
+            8.0,
+            pal.accent_bright,
+        );
     } else if active {
         p.bordered(rc, pal.surface, 8.0, pal.border);
     } else if p.is_hovered(&action) {
@@ -2038,23 +2885,70 @@ fn draw_tab(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc: Rect, h
 
     let is_pip = input.ui.pip_tab == Some(tab.id);
     if compact && is_pip && rc.width >= 14.0 {
-        let icon_x = if show_close { 4.0 } else { (rc.width - 14.0) / 2.0 };
-        draw_pip_icon(p, rc.x + icon_x, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent);
+        let icon_x = if show_close {
+            4.0
+        } else {
+            (rc.width - 14.0) / 2.0
+        };
+        draw_pip_icon(
+            p,
+            rc.x + icon_x,
+            rc.y + (rc.height - 10.0) / 2.0,
+            14.0,
+            10.0,
+            pal.accent,
+        );
     } else if rc.width >= 22.0 {
-        let icon_x = if !compact { 10.0 } else if show_close { 4.0 } else { (rc.width - 16.0) / 2.0 };
-        tab_icon(p, tab, r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0));
+        let icon_x = if !compact {
+            10.0
+        } else if show_close {
+            4.0
+        } else {
+            (rc.width - 16.0) / 2.0
+        };
+        tab_icon(
+            p,
+            tab,
+            r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
+        );
     }
     if !compact {
         let title_w = (rc.width - if is_pip { 78.0 } else { 60.0 }).max(0.0);
-        let color = if active { pal.text_primary } else { pal.text_secondary };
-        p.label(r(rc.x + 34.0, rc.y, title_w, rc.height), &truncate(&tab_title(tab), (title_w / 7.0) as usize), 12.5, color);
+        let color = if active {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        p.label(
+            r(rc.x + 34.0, rc.y, title_w, rc.height),
+            &truncate(&tab_title(tab), (title_w / 7.0) as usize),
+            12.5,
+            color,
+        );
         if is_pip {
-            draw_pip_icon(p, rc.x + rc.width - 41.0, rc.y + (rc.height - 10.0) / 2.0, 14.0, 10.0, pal.accent);
+            draw_pip_icon(
+                p,
+                rc.x + rc.width - 41.0,
+                rc.y + (rc.height - 10.0) / 2.0,
+                14.0,
+                10.0,
+                pal.accent,
+            );
         }
     }
     if show_close {
         let right = if compact { 22.0 } else { 24.0 };
-        p.icon_button(r(rc.x + rc.width - right, rc.y + (rc.height - 20.0) / 2.0, 20.0, 20.0), "×", pal.text_muted, UiAction::CloseTab(tab.id));
+        p.icon_button(
+            r(
+                rc.x + rc.width - right,
+                rc.y + (rc.height - 20.0) / 2.0,
+                20.0,
+                20.0,
+            ),
+            "×",
+            pal.text_muted,
+            UiAction::CloseTab(tab.id),
+        );
     }
 }
 
@@ -2071,21 +2965,44 @@ fn draw_tab_drop_indicator(
     let last = tabs.last().map(|(_, rect)| *rect);
     let marker = if vertical {
         let y = next.map_or_else(|| last.map_or(bar.y, |tab| tab.y + tab.height), |tab| tab.y);
-        r(bar.x, clamp_safe(y - 1.0, bar.y, bar.y + (bar.height - 2.0).max(0.0)), bar.width, 2.0_f32.min(bar.height))
+        r(
+            bar.x,
+            clamp_safe(y - 1.0, bar.y, bar.y + (bar.height - 2.0).max(0.0)),
+            bar.width,
+            2.0_f32.min(bar.height),
+        )
     } else {
         let x = next.map_or_else(|| last.map_or(bar.x, |tab| tab.x + tab.width), |tab| tab.x);
         let height = 28.0_f32.min(bar.height);
-        r(clamp_safe(x - 1.0, bar.x, bar.x + (bar.width - 2.0).max(0.0)), bar.y + (bar.height - height) / 2.0, 2.0_f32.min(bar.width), height)
+        r(
+            clamp_safe(x - 1.0, bar.x, bar.x + (bar.width - 2.0).max(0.0)),
+            bar.y + (bar.height - height) / 2.0,
+            2.0_f32.min(bar.width),
+            height,
+        )
     };
     p.quad(marker, p.pal.accent_bright, 0.0);
 }
 
 fn split_button_rect(left: f32, width: f32, y: f32, height: f32) -> Option<Rect> {
     let button_w = split_ui::SPLIT_BUTTON_W;
-    (width >= button_w && height >= 24.0).then(|| r(left + width - button_w, y + (height - 28.0) / 2.0, button_w, 28.0_f32.min(height)))
+    (width >= button_w && height >= 24.0).then(|| {
+        r(
+            left + width - button_w,
+            y + (height - 28.0) / 2.0,
+            button_w,
+            28.0_f32.min(height),
+        )
+    })
 }
 
-fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, compact_alpha: Option<f32>, out: &mut FrameOutput) {
+fn draw_horizontal_tabs(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    bar: Rect,
+    compact_alpha: Option<f32>,
+    out: &mut FrameOutput,
+) {
     if bar.height < 28.0 {
         return;
     }
@@ -2097,7 +3014,11 @@ fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, com
     let runs = tab_runs(browser);
     // Étend la plage aux groupes qui rencontrent ses bords pour garder leurs segments reliés.
     let first = runs.partition_point(|run| run.indexes.end <= visible.start);
-    let end = if visible.is_empty() { first } else { runs.partition_point(|run| run.indexes.start < visible.end) };
+    let end = if visible.is_empty() {
+        first
+    } else {
+        runs.partition_point(|run| run.indexes.start < visible.end)
+    };
     let runs = &runs[first..end];
     let count: usize = runs.iter().map(|run| run.indexes.len()).sum();
     let tab_w = (avail_tabs / count.max(1) as f32).min(220.0);
@@ -2107,14 +3028,17 @@ fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, com
     let alpha = compact_alpha.unwrap_or(1.0);
     for run in runs {
         let tabs = &browser.tabs[run.indexes.clone()];
-        let step = run.group.map_or(tab_w, |_| tab_w.min(170.0) * tabs.len() as f32);
+        let step = run
+            .group
+            .map_or(tab_w, |_| tab_w.min(170.0) * tabs.len() as f32);
         let rc = r(x, y, step - 4.0_f32.min(step / 4.0), 28.0);
         let hit_rc = r(x, bar.y, step.min(right - x), bar.height);
         if let Some(group) = run.group {
             split_ui::draw_group_tab(p, input, group, tabs, rc, hit_rc, alpha, out);
         } else if let Some(tab) = tabs.first() {
             let compact_tab = tab_w < 72.0;
-            let show_close = !compact_tab || (tab_w >= 46.0 && count > 1 && browser.active_tab == Some(tab.id));
+            let show_close =
+                !compact_tab || (tab_w >= 46.0 && count > 1 && browser.active_tab == Some(tab.id));
             if compact_alpha.is_some() {
                 draw_compact_tab(p, input, tab, rc, hit_rc, compact_tab, show_close, alpha);
             } else {
@@ -2129,16 +3053,38 @@ fn draw_horizontal_tabs(p: &mut Painter, input: &RenderInput<'_>, bar: Rect, com
         if p.is_hovered(&UiAction::NewTab) {
             p.quad(plus_rect, p.pal.surface_hover.with_alpha(alpha), 8.0);
         }
-        p.centered(plus_rect, "+", 15.0, p.pal.text_secondary.with_alpha(alpha), FontWeight::Regular);
-        p.hit(r(x, bar.y, (right - x).clamp(0.0, 32.0), bar.height), UiAction::NewTab);
+        p.centered(
+            plus_rect,
+            "+",
+            15.0,
+            p.pal.text_secondary.with_alpha(alpha),
+            FontWeight::Regular,
+        );
+        p.hit(
+            r(x, bar.y, (right - x).clamp(0.0, 32.0), bar.height),
+            UiAction::NewTab,
+        );
     }
     if input.ui.split_drop_edge.is_none() {
         let first = runs.first().map_or(visible.start, |run| run.indexes.start);
-        draw_tab_drop_indicator(p, input.ui.tab_drop_index, first, bar, &out.tab_rects, false);
+        draw_tab_drop_indicator(
+            p,
+            input.ui.tab_drop_index,
+            first,
+            bar,
+            &out.tab_rects,
+            false,
+        );
     }
 }
 
-fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, out: &mut FrameOutput) -> (Rect, Option<Rect>) {
+fn draw_tab_bar(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    w: f32,
+    h: f32,
+    out: &mut FrameOutput,
+) -> (Rect, Option<Rect>) {
     let pal = p.pal;
     let height = TAB_BAR_H.min(h);
     let chrome = r(0.0, 0.0, w, height);
@@ -2173,13 +3119,27 @@ fn draw_tab_bar(p: &mut Painter, input: &RenderInput<'_>, w: f32, h: f32, out: &
 
 // ───────────────────────────── Barre d'outils ─────────────────────────────
 
-fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f32, step: f32, full: bool) {
+fn nav_buttons(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    x: f32,
+    y: f32,
+    size: f32,
+    step: f32,
+    full: bool,
+) {
     let pal = p.pal;
     let tab = input.browser.active_tab_meta();
     let back = tab.is_some_and(|t| t.can_go_back);
     let fwd = tab.is_some_and(|t| t.can_go_forward);
     let loading = tab.is_some_and(|t| t.is_loading);
-    let dim = |on: bool| if on { pal.text_secondary } else { pal.text_muted.with_alpha(0.45) };
+    let dim = |on: bool| {
+        if on {
+            pal.text_secondary
+        } else {
+            pal.text_muted.with_alpha(0.45)
+        }
+    };
     let mk = |p: &mut Painter, i: f32, icon: QuadIcon, c: Color, a: UiAction, enabled: bool| {
         let rc = r(x + i * step, y, size, size);
         if enabled {
@@ -2195,18 +3155,44 @@ fn nav_buttons(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, size: f
     };
     mk(p, 0.0, QuadIcon::Back, dim(back), UiAction::GoBack, back);
     if full {
-        mk(p, 1.0, QuadIcon::Forward, dim(fwd), UiAction::GoForward, fwd);
+        mk(
+            p,
+            1.0,
+            QuadIcon::Forward,
+            dim(fwd),
+            UiAction::GoForward,
+            fwd,
+        );
     }
     let reload = if full { 2.0 } else { 1.0 };
     if loading {
-        mk(p, reload, QuadIcon::Stop, pal.text_secondary, UiAction::StopLoading, true);
+        mk(
+            p,
+            reload,
+            QuadIcon::Stop,
+            pal.text_secondary,
+            UiAction::StopLoading,
+            true,
+        );
     } else {
-        mk(p, reload, QuadIcon::Reload, pal.text_secondary, UiAction::Reload, true);
+        mk(
+            p,
+            reload,
+            QuadIcon::Reload,
+            pal.text_secondary,
+            UiAction::Reload,
+            true,
+        );
     }
 }
 
 fn bookmark_star_rect(bar: Rect) -> Rect {
-    r(bar.x + (bar.width - 32.0).max(0.0), bar.y + 3.0, 26.0_f32.min(bar.width), bar.height - 6.0)
+    r(
+        bar.x + (bar.width - 32.0).max(0.0),
+        bar.y + 3.0,
+        26.0_f32.min(bar.width),
+        bar.height - 6.0,
+    )
 }
 
 fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
@@ -2225,17 +3211,30 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
         let badge = r(bar.x + 6.0, bar.y + 3.0, 26.0, bar.height - 6.0);
         p.icon_button(badge, "↗", pal.text_muted, UiAction::DragCurrentUrl);
     } else if bar.width >= 32.0 {
-        p.magnifier(bar.x + 14.0, bar.y + (bar.height - 15.0) / 2.0, pal.text_muted);
+        p.magnifier(
+            bar.x + 14.0,
+            bar.y + (bar.height - 15.0) / 2.0,
+            pal.text_muted,
+        );
     }
 
     let show_star = is_web && bar.width >= 96.0;
     let fill_button = match input.data.matching_passwords {
         [] => None,
-        [password] => Some(("Remplir".to_string(), UiAction::AutofillPassword(password.id), 62.0)),
-        accounts => Some((format!("Remplir ({})", accounts.len()), UiAction::TogglePasswordPicker, 94.0)),
+        [password] => Some((
+            "Remplir".to_string(),
+            UiAction::AutofillPassword(password.id),
+            62.0,
+        )),
+        accounts => Some((
+            format!("Remplir ({})", accounts.len()),
+            UiAction::TogglePasswordPicker,
+            94.0,
+        )),
     };
     let show_password_actions = is_web && bar.width >= 170.0;
-    let show_key = fill_button.is_none() && input.browser.settings.sync_os_keychain
+    let show_key = fill_button.is_none()
+        && input.browser.settings.sync_os_keychain
         && (bar.width >= 220.0 || uses_vertical_layout(input));
     let mut text_right = bar.x + bar.width - 6.0;
     if show_star {
@@ -2254,15 +3253,26 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
         let engine = input.browser.settings.search_engine.label();
         let placeholder = format!("Rechercher sur {engine} ou saisir une URL");
         let (text, color) = match tab {
-            Some(t) if t.url != InternalPage::NewTab.url() && !t.url.is_empty() => (t.url.as_str(), pal.text_primary),
+            Some(t) if t.url != InternalPage::NewTab.url() && !t.url.is_empty() => {
+                (t.url.as_str(), pal.text_primary)
+            }
             _ => (placeholder.as_str(), pal.text_muted),
         };
-        p.label(r(text_x, bar.y, tw, bar.height), &truncate(text, (tw / 7.5) as usize), 13.0, color);
+        p.label(
+            r(text_x, bar.y, tw, bar.height),
+            &truncate(text, (tw / 7.5) as usize),
+            13.0,
+            color,
+        );
     }
 
     let star = bookmark_star_rect(bar);
     if show_star {
-        let (glyph, c) = if input.data.active_bookmarked { ("★", pal.accent) } else { ("☆", pal.text_muted) };
+        let (glyph, c) = if input.data.active_bookmarked {
+            ("★", pal.accent)
+        } else {
+            ("☆", pal.text_muted)
+        };
         p.icon_button(star, glyph, c, UiAction::OpenBookmarkPopover);
     }
     if show_password_actions {
@@ -2272,7 +3282,17 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
             if p.is_hovered(&action) {
                 p.quad(key, pal.surface_hover, 11.0);
             }
-            p.push_quad(Quad::rounded(key.x, key.y, key.width, key.height, Color::TRANSPARENT, 11.0).with_border(pal.border_strong, 1.0));
+            p.push_quad(
+                Quad::rounded(
+                    key.x,
+                    key.y,
+                    key.width,
+                    key.height,
+                    Color::TRANSPARENT,
+                    11.0,
+                )
+                .with_border(pal.border_strong, 1.0),
+            );
             p.centered(key, "Clé", 11.0, pal.text_muted, FontWeight::Medium);
             p.hit(key, action);
         }
@@ -2281,7 +3301,17 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
             if p.is_hovered(&action) {
                 p.quad(fill, pal.surface_hover, 11.0);
             }
-            p.push_quad(Quad::rounded(fill.x, fill.y, fill.width, fill.height, Color::TRANSPARENT, 11.0).with_border(pal.accent_bright, 1.0));
+            p.push_quad(
+                Quad::rounded(
+                    fill.x,
+                    fill.y,
+                    fill.width,
+                    fill.height,
+                    Color::TRANSPARENT,
+                    11.0,
+                )
+                .with_border(pal.accent_bright, 1.0),
+            );
             p.centered(fill, &label, 11.5, pal.accent_bright, FontWeight::Medium);
             p.hit(fill, action);
         }
@@ -2291,15 +3321,24 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
 fn draw_update_pill(p: &mut Painter, rc: Rect, status: &UpdateStatus) {
     let label = match status {
         UpdateStatus::Available(_) => "↑ Mettre à jour".into(),
-        UpdateStatus::Downloading { progress_pct: Some(pct), .. } => format!("MàJ {pct} %"),
-        UpdateStatus::Downloading { progress_pct: None, .. } => "MàJ…".into(),
+        UpdateStatus::Downloading {
+            progress_pct: Some(pct),
+            ..
+        } => format!("MàJ {pct} %"),
+        UpdateStatus::Downloading {
+            progress_pct: None, ..
+        } => "MàJ…".into(),
         UpdateStatus::Installing { .. } => "Installation…".into(),
         _ => return,
     };
     let pal = p.pal;
     let action = UiAction::InstallUpdate;
     let clickable = matches!(status, UpdateStatus::Available(_));
-    let fill = if clickable && p.is_hovered(&action) { pal.accent_bright } else { pal.accent };
+    let fill = if clickable && p.is_hovered(&action) {
+        pal.accent_bright
+    } else {
+        pal.accent
+    };
     p.quad(rc, fill, rc.height / 2.0);
     p.centered(rc, &label, 12.0, pal.on_accent, FontWeight::SemiBold);
     if clickable {
@@ -2308,9 +3347,20 @@ fn draw_update_pill(p: &mut Painter, rc: Rect, status: &UpdateStatus) {
 }
 
 fn draw_pip_icon(p: &mut Painter, x: f32, y: f32, width: f32, height: f32, color: Color) {
-    p.push_quad(Quad::rounded(x, y, width, height, Color::TRANSPARENT, 2.0).with_border(color, 1.0));
+    p.push_quad(
+        Quad::rounded(x, y, width, height, Color::TRANSPARENT, 2.0).with_border(color, 1.0),
+    );
     let inset = (height / 2.0).floor();
-    p.quad(r(x + width - inset - 2.0, y + height - inset - 2.0, inset, inset), color, 0.0);
+    p.quad(
+        r(
+            x + width - inset - 2.0,
+            y + height - inset - 2.0,
+            inset,
+            inset,
+        ),
+        color,
+        0.0,
+    );
 }
 
 fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
@@ -2332,13 +3382,29 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let show_reader = shows_reader(tab) && w >= 560.0;
     let zoomed = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01 && w >= 560.0);
     if show_home {
-        p.icon_button(r(108.0, TAB_BAR_H + 8.0, 28.0, 28.0), "⌂", pal.text_secondary, UiAction::GoHome);
+        p.icon_button(
+            r(108.0, TAB_BAR_H + 8.0, 28.0, 28.0),
+            "⌂",
+            pal.text_secondary,
+            UiAction::GoHome,
+        );
     }
     let update = &input.ui.update_status;
     let show_update = update.has_actionable_update() && w >= 500.0;
-    let update_space = if show_update { UPDATE_W + UPDATE_GAP } else { 0.0 };
+    let update_space = if show_update {
+        UPDATE_W + UPDATE_GAP
+    } else {
+        0.0
+    };
     let reserved_right = update_space + if show_pip { PIP_SPACE } else { 0.0 };
-    let bar = address_bar_rect_ex(w, show_reader, zoomed.is_some(), show_home, show_downloads, reserved_right);
+    let bar = address_bar_rect_ex(
+        w,
+        show_reader,
+        zoomed.is_some(),
+        show_home,
+        show_downloads,
+        reserved_right,
+    );
     draw_address_bar(p, input, bar);
 
     // Contrôles ancrés au bord droit.
@@ -2348,27 +3414,60 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     if show_update {
         draw_update_pill(p, r(left_edge, dots.y, UPDATE_W, UPDATE_H), update);
     } else if update.has_actionable_update() {
-        p.quad(r(dots.x + dots.width - 7.0, dots.y, 7.0, 7.0), pal.accent, 3.5);
+        p.quad(
+            r(dots.x + dots.width - 7.0, dots.y, 7.0, 7.0),
+            pal.accent,
+            3.5,
+        );
     }
     if show_downloads {
         let rc = r(left_edge - 32.0, dots.y, 28.0, dots.height);
-        p.icon_button(rc, "↓", pal.text_secondary, UiAction::OpenInternalPage(InternalPage::Downloads));
+        p.icon_button(
+            rc,
+            "↓",
+            pal.text_secondary,
+            UiAction::OpenInternalPage(InternalPage::Downloads),
+        );
         left_edge = rc.x;
     }
     if let Some(t) = zoomed {
-        let rc = r(left_edge - 8.0 - ZOOM_W, TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0, ZOOM_W, 24.0);
+        let rc = r(
+            left_edge - 8.0 - ZOOM_W,
+            TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0,
+            ZOOM_W,
+            24.0,
+        );
         let action = UiAction::ResetZoom;
-        let fill = if p.is_hovered(&action) { pal.surface_hover } else { pal.badge_bg };
+        let fill = if p.is_hovered(&action) {
+            pal.surface_hover
+        } else {
+            pal.badge_bg
+        };
         p.bordered(rc, fill, 12.0, pal.border);
-        p.centered(rc, &format!("{}%", (t.zoom_factor * 100.0).round()), 11.0, pal.text_secondary, FontWeight::Medium);
+        p.centered(
+            rc,
+            &format!("{}%", (t.zoom_factor * 100.0).round()),
+            11.0,
+            pal.text_secondary,
+            FontWeight::Medium,
+        );
         p.hit(rc, action);
         left_edge = rc.x;
     }
     if show_reader {
-        let rc = r(left_edge - 8.0 - READER_W, TAB_BAR_H + (TOOLBAR_H - 26.0) / 2.0, READER_W, 26.0);
+        let rc = r(
+            left_edge - 8.0 - READER_W,
+            TAB_BAR_H + (TOOLBAR_H - 26.0) / 2.0,
+            READER_W,
+            26.0,
+        );
         p.bordered(rc, pal.surface_alt, 8.0, pal.border);
         let active = tab.is_some_and(|t| t.engine == EngineKind::Reader);
-        let c = if active { pal.accent_bright } else { pal.text_secondary };
+        let c = if active {
+            pal.accent_bright
+        } else {
+            pal.text_secondary
+        };
         p.centered(rc, "Lecture", 12.0, c, FontWeight::Medium);
         p.hit(rc, UiAction::ToggleReaderMode);
         left_edge = rc.x;
@@ -2379,7 +3478,11 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
         if p.is_hovered(&action) {
             p.quad(rc, pal.surface_hover, 7.0);
         }
-        let color = if active_is_pip { pal.accent } else { pal.text_secondary };
+        let color = if active_is_pip {
+            pal.accent
+        } else {
+            pal.text_secondary
+        };
         draw_pip_icon(p, rc.x + 5.0, rc.y + 8.0, 18.0, 12.0, color);
         p.hit(rc, action);
     }
@@ -2387,7 +3490,11 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     // Barre de progression façon Safari.
     if tab.is_some_and(|t| t.is_loading) && input.ui.load_progress > 0.0 {
         let pw = w * input.ui.load_progress.clamp(0.05, 1.0);
-        p.quad(r(0.0, TAB_BAR_H + TOOLBAR_H - PROGRESS_H, pw, PROGRESS_H), pal.accent_bright, 0.0);
+        p.quad(
+            r(0.0, TAB_BAR_H + TOOLBAR_H - PROGRESS_H, pw, PROGRESS_H),
+            pal.accent_bright,
+            0.0,
+        );
     }
     bar
 }
@@ -2406,13 +3513,22 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
     let pal = p.pal;
     p.quad(r(0.0, 0.0, SIDEBAR_W, h), pal.chrome_bg, 0.0);
     p.hit(r(0.0, 0.0, SIDEBAR_W, TAB_BAR_H), UiAction::StartWindowDrag);
-    let nav_x = if input.platform == PlatformChrome::MacOs { MAC_TRAFFIC_LIGHTS_W } else { 8.0 };
+    let nav_x = if input.platform == PlatformChrome::MacOs {
+        MAC_TRAFFIC_LIGHTS_W
+    } else {
+        8.0
+    };
     nav_buttons(p, input, nav_x, 5.0, 28.0, 30.0, true);
     let split_right = match input.platform {
         PlatformChrome::MacOs => SIDEBAR_W - 10.0,
         PlatformChrome::Windows => SIDEBAR_W - 3.0 * WIN_BTN_V,
     };
-    let button = r(split_right - split_ui::SPLIT_BUTTON_W, 5.0, split_ui::SPLIT_BUTTON_W, 28.0);
+    let button = r(
+        split_right - split_ui::SPLIT_BUTTON_W,
+        5.0,
+        split_ui::SPLIT_BUTTON_W,
+        28.0,
+    );
     split_ui::draw_split_button(p, input, button, 1.0, out);
 
     // Champ de recherche pilule.
@@ -2423,18 +3539,35 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
     let tile = (SIDEBAR_W - 24.0 - 3.0 * gap) / 4.0;
     for (i, s) in input.browser.shortcuts.iter().take(4).enumerate() {
         let rc = r(12.0 + i as f32 * (tile + gap), 90.0, tile, tile);
-        let fill = if p.is_hovered(&UiAction::OpenUrl(s.url.clone())) { pal.surface_hover } else { pal.surface };
+        let fill = if p.is_hovered(&UiAction::OpenUrl(s.url.clone())) {
+            pal.surface_hover
+        } else {
+            pal.surface
+        };
         p.bordered(rc, fill, 11.0, pal.border);
-        p.centered(rc, &s.monogram, 16.0, pal.text_primary, FontWeight::SemiBold);
+        p.centered(
+            rc,
+            &s.monogram,
+            16.0,
+            pal.text_primary,
+            FontWeight::SemiBold,
+        );
         p.hit(rc, UiAction::OpenUrl(s.url.clone()));
     }
     let bottom = h - 44.0;
     let update = &input.ui.update_status;
     let show_update = update.has_actionable_update();
-    let tab_bottom = bottom - if show_update { UPDATE_H + 2.0 * UPDATE_GAP } else { 0.0 };
+    let tab_bottom = bottom
+        - if show_update {
+            UPDATE_H + 2.0 * UPDATE_GAP
+        } else {
+            0.0
+        };
     let folder_top = 90.0 + tile + 12.0;
     // Sur une hauteur réduite, réserve une ligne d'onglet et une ligne « Nouvel onglet ».
-    let folder_bottom = (tab_bottom - 120.0).max(folder_top + 52.0).min(tab_bottom - 84.0);
+    let folder_bottom = (tab_bottom - 120.0)
+        .max(folder_top + 52.0)
+        .min(tab_bottom - 84.0);
     let sep_y = draw_sidebar_folders(p, input, folder_top, folder_bottom);
     p.separator_h(12.0, sep_y, SIDEBAR_W - 24.0);
 
@@ -2444,7 +3577,11 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
     let runs = tab_runs(input.browser);
     let active = active_tab_index(input.browser);
     let active_run = runs.partition_point(|run| run.indexes.end <= active);
-    let visible = visible_range(runs.len(), active_run, ((tab_bar.height - 36.0) / 38.0) as usize);
+    let visible = visible_range(
+        runs.len(),
+        active_run,
+        ((tab_bar.height - 36.0) / 38.0) as usize,
+    );
     let runs = &runs[visible];
     for run in runs {
         let rc = r(tab_bar.x, y, tab_bar.width, 34.0);
@@ -2461,16 +3598,37 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
     if p.is_hovered(&UiAction::NewTab) {
         p.quad(new_row, pal.surface_hover, 8.0);
     }
-    p.label(r(new_row.x + 12.0, new_row.y, new_row.width - 12.0, new_row.height), "+  Nouvel onglet", 12.5, pal.text_secondary);
+    p.label(
+        r(
+            new_row.x + 12.0,
+            new_row.y,
+            new_row.width - 12.0,
+            new_row.height,
+        ),
+        "+  Nouvel onglet",
+        12.5,
+        pal.text_secondary,
+    );
     p.hit(new_row, UiAction::NewTab);
     if input.ui.split_drop_edge.is_none() {
         let first = runs.first().map_or(0, |run| run.indexes.start);
-        draw_tab_drop_indicator(p, input.ui.tab_drop_index, first, tab_bar, &out.tab_rects, true);
+        draw_tab_drop_indicator(
+            p,
+            input.ui.tab_drop_index,
+            first,
+            tab_bar,
+            &out.tab_rects,
+            true,
+        );
     }
 
     // Barre inférieure.
     if show_update {
-        draw_update_pill(p, r(12.0, tab_bottom + UPDATE_GAP, UPDATE_W, UPDATE_H), update);
+        draw_update_pill(
+            p,
+            r(12.0, tab_bottom + UPDATE_GAP, UPDATE_W, UPDATE_H),
+            update,
+        );
     }
     p.separator_h(0.0, bottom, SIDEBAR_W);
     let dots = sidebar_menu_rect(h);
@@ -2481,8 +3639,22 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
         p.quad(tg, pal.surface_hover, 7.0);
     }
     // Icône `[|]`.
-    p.push_quad(Quad::rounded(tg.x + 7.0, tg.y + 8.0, 20.0, 16.0, imagine_gpu::Color::TRANSPARENT, 4.0).with_border(pal.text_secondary, 1.5));
-    p.quad(r(tg.x + 13.0, tg.y + 8.0, 1.5, 16.0), pal.text_secondary, 0.0);
+    p.push_quad(
+        Quad::rounded(
+            tg.x + 7.0,
+            tg.y + 8.0,
+            20.0,
+            16.0,
+            imagine_gpu::Color::TRANSPARENT,
+            4.0,
+        )
+        .with_border(pal.text_secondary, 1.5),
+    );
+    p.quad(
+        r(tg.x + 13.0, tg.y + 8.0, 1.5, 16.0),
+        pal.text_secondary,
+        0.0,
+    );
     p.hit(tg, UiAction::ToggleLayout);
     if input.platform == PlatformChrome::Windows {
         // Les boutons du panneau latéral commencent sous le bord de redimensionnement.
@@ -2498,16 +3670,30 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
         Bookmark(&'a Bookmark),
     }
 
-    let children = |id| input.data.bookmark_folders.iter()
-        .filter(move |folder| folder.parent_id == Some(id));
-    let mut entries: Vec<_> = children(BOOKMARKS_BAR_FOLDER_ID).rev().map(|f| (0, Entry::Folder(f))).collect();
+    let children = |id| {
+        input
+            .data
+            .bookmark_folders
+            .iter()
+            .filter(move |folder| folder.parent_id == Some(id))
+    };
+    let mut entries: Vec<_> = children(BOOKMARKS_BAR_FOLDER_ID)
+        .rev()
+        .map(|f| (0, Entry::Folder(f)))
+        .collect();
     if entries.is_empty() || top + 52.0 > bottom {
         return top;
     }
 
     let pal = p.pal;
-    p.text_ex(r(18.0, top, SIDEBAR_W - 36.0, 22.0), "Dossiers", 11.5,
-        pal.text_secondary, FontWeight::SemiBold, TextAlign::Left);
+    p.text_ex(
+        r(18.0, top, SIDEBAR_W - 36.0, 22.0),
+        "Dossiers",
+        11.5,
+        pal.text_secondary,
+        FontWeight::SemiBold,
+        TextAlign::Left,
+    );
     let mut y = top + 24.0;
     let mut visited = HashSet::from([BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID]);
     while let Some((depth, entry)) = entries.pop() {
@@ -2523,16 +3709,28 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
                 }
                 let expanded = input.ui.expanded_sidebar_folders.contains(&folder.id);
                 if expanded {
-                    entries.extend(menu::bookmarks_in(folder.id, input.data.bookmarks).rev()
-                        .map(|b| (depth + 1, Entry::Bookmark(b))));
-                    entries.extend(children(folder.id).rev().map(|f| (depth + 1, Entry::Folder(f))));
+                    entries.extend(
+                        menu::bookmarks_in(folder.id, input.data.bookmarks)
+                            .rev()
+                            .map(|b| (depth + 1, Entry::Bookmark(b))),
+                    );
+                    entries.extend(
+                        children(folder.id)
+                            .rev()
+                            .map(|f| (depth + 1, Entry::Folder(f))),
+                    );
                 }
                 let action = UiAction::ToggleSidebarFolder(folder.id);
                 if p.is_hovered(&action) {
                     p.quad(row, pal.surface_hover, 7.0);
                 }
-                p.centered(r(x, y, 12.0, row.height), if expanded { "▾" } else { "▸" }, 12.0,
-                    pal.text_secondary, FontWeight::Medium);
+                p.centered(
+                    r(x, y, 12.0, row.height),
+                    if expanded { "▾" } else { "▸" },
+                    12.0,
+                    pal.text_secondary,
+                    FontWeight::Medium,
+                );
                 menu::folder_icon(p, r(x + 16.0, y, 16.0, row.height), pal.text_secondary);
                 (folder.name.as_str(), action, FontWeight::SemiBold)
             }
@@ -2541,14 +3739,23 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
                 if p.is_hovered(&action) {
                     p.quad(row, pal.surface_hover, 7.0);
                 }
-                p.monogram(r(x + 16.0, y + 6.0, 16.0, 16.0),
-                    &extract_monogram(&bookmark.url, &bookmark.title), 9.0);
+                p.monogram(
+                    r(x + 16.0, y + 6.0, 16.0, 16.0),
+                    &extract_monogram(&bookmark.url, &bookmark.title),
+                    9.0,
+                );
                 (menu::bookmark_label(bookmark), action, FontWeight::Regular)
             }
         };
         let text_w = row.x + row.width - x - 44.0;
-        p.text_ex(r(x + 38.0, y, text_w, row.height), &truncate(title, (text_w / 6.5) as usize),
-            12.5, pal.text_primary, weight, TextAlign::Left);
+        p.text_ex(
+            r(x + 38.0, y, text_w, row.height),
+            &truncate(title, (text_w / 6.5) as usize),
+            12.5,
+            pal.text_primary,
+            weight,
+            TextAlign::Left,
+        );
         p.hit(row, action);
         y += 30.0;
     }
@@ -2557,7 +3764,13 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
 
 // ───────────────────────────── Contenu ─────────────────────────────
 
-fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bool, out: &mut FrameOutput) {
+fn draw_content(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    rc: Rect,
+    vertical: bool,
+    out: &mut FrameOutput,
+) {
     let pal = p.pal;
     let tab = input.browser.active_tab_meta();
     let web_loading = tab.is_some_and(|t| t.engine == EngineKind::WebView && t.is_loading);
@@ -2570,7 +3783,11 @@ fn draw_content(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, vertical: bo
     if let Some(t) = tab {
         if web_loading {
             let host = short_host(&t.url);
-            let msg = if host.is_empty() { "Chargement…".to_string() } else { format!("Chargement de {host}…") };
+            let msg = if host.is_empty() {
+                "Chargement…".to_string()
+            } else {
+                format!("Chargement de {host}…")
+            };
             p.centered(rc, &msg, 14.0, pal.text_muted, FontWeight::Medium);
         }
         pages::draw_page(p, input, t, rc, out);

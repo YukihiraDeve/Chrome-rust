@@ -23,7 +23,8 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     let mut n = 0;
     for part in s.split('.') {
-        if n >= 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if n >= 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         out[n] = part.parse().ok()?;
@@ -52,9 +53,12 @@ fn looks_like_host(host: &str) -> bool {
     let tld = labels[labels.len() - 1];
     tld.len() >= 2
         && tld.chars().all(|c| c.is_ascii_alphabetic())
-        && labels
-            .iter()
-            .all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_alphanumeric() || c == '-'))
+        && labels.iter().all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
 }
 
 pub fn classify_input(raw: &str) -> InputIntent {
@@ -67,7 +71,11 @@ pub fn classify_input_with_engine(raw: &str, engine: SearchEngineId) -> InputInt
         return InputIntent::Internal(p);
     }
     let lower = s.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") || lower.starts_with("about:") {
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("about:")
+    {
         return InputIntent::DirectUrl(s.to_string());
     }
     if !s.is_empty() && !s.contains(char::is_whitespace) {
@@ -175,46 +183,111 @@ mod tests {
 
     #[test]
     fn internal_pages() {
-        assert_eq!(classify_input("imagine://newtab"), InputIntent::Internal(InternalPage::NewTab));
-        assert_eq!(classify_input(" imagine://memory "), InputIntent::Internal(InternalPage::Memory));
-        assert_eq!(classify_input("imagine://settings"), InputIntent::Internal(InternalPage::Settings));
+        assert_eq!(
+            classify_input("imagine://newtab"),
+            InputIntent::Internal(InternalPage::NewTab)
+        );
+        assert_eq!(
+            classify_input(" imagine://memory "),
+            InputIntent::Internal(InternalPage::Memory)
+        );
+        assert_eq!(
+            classify_input("imagine://extensions"),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input(" IMAGINE://Extensions/ "),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input("imagine://store"),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input(" IMAGINE://Store/ "),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input("imagine://catalogue"),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input(" IMAGINE://Catalogue/// "),
+            InputIntent::Internal(InternalPage::Extensions)
+        );
+        assert_eq!(
+            classify_input("imagine://settings"),
+            InputIntent::Internal(InternalPage::Settings)
+        );
+
+        assert!(InternalPage::is_catalog_alias("imagine://store"));
+        assert!(InternalPage::is_catalog_alias(" IMAGINE://Store/ "));
+        assert!(InternalPage::is_catalog_alias("imagine://catalogue"));
+        assert!(InternalPage::is_catalog_alias(" IMAGINE://Catalogue/// "));
+        assert!(!InternalPage::is_catalog_alias("imagine://extensions"));
+        assert!(!InternalPage::is_catalog_alias("imagine://settings"));
+        assert!(!InternalPage::is_catalog_alias("https://store.example.com"));
     }
 
     #[test]
     fn explicit_schemes() {
         assert_eq!(classify_input("https://a.com/x"), direct("https://a.com/x"));
         assert_eq!(classify_input("http://a.com"), direct("http://a.com"));
-        assert_eq!(classify_input("file:///tmp/a.html"), direct("file:///tmp/a.html"));
+        assert_eq!(
+            classify_input("file:///tmp/a.html"),
+            direct("file:///tmp/a.html")
+        );
         assert_eq!(classify_input("about:blank"), direct("about:blank"));
     }
 
     #[test]
     fn bare_domains() {
         assert_eq!(classify_input("google.com"), direct("https://google.com"));
-        assert_eq!(classify_input("doc.rust-lang.org/book"), direct("https://doc.rust-lang.org/book"));
+        assert_eq!(
+            classify_input("doc.rust-lang.org/book"),
+            direct("https://doc.rust-lang.org/book")
+        );
         assert_eq!(classify_input("x.com"), direct("https://x.com"));
-        assert_eq!(classify_input("threejs.org/examples"), direct("https://threejs.org/examples"));
+        assert_eq!(
+            classify_input("threejs.org/examples"),
+            direct("https://threejs.org/examples")
+        );
     }
 
     #[test]
     fn local_hosts() {
         assert_eq!(classify_input("localhost"), direct("http://localhost"));
-        assert_eq!(classify_input("localhost:3000"), direct("http://localhost:3000"));
-        assert_eq!(classify_input("127.0.0.1:8080"), direct("http://127.0.0.1:8080"));
+        assert_eq!(
+            classify_input("localhost:3000"),
+            direct("http://localhost:3000")
+        );
+        assert_eq!(
+            classify_input("127.0.0.1:8080"),
+            direct("http://127.0.0.1:8080")
+        );
     }
 
     #[test]
     fn searches() {
         assert_eq!(
             classify_input("rust lang"),
-            InputIntent::Search { query: "rust lang".into(), url: "https://www.google.com/search?q=rust+lang".into() }
+            InputIntent::Search {
+                query: "rust lang".into(),
+                url: "https://www.google.com/search?q=rust+lang".into()
+            }
         );
         match classify_input("café & thé") {
-            InputIntent::Search { url, .. } => assert_eq!(url, "https://www.google.com/search?q=caf%C3%A9+%26+th%C3%A9"),
+            InputIntent::Search { url, .. } => assert_eq!(
+                url,
+                "https://www.google.com/search?q=caf%C3%A9+%26+th%C3%A9"
+            ),
             _ => panic!(),
         }
         assert!(matches!(classify_input("rust"), InputIntent::Search { .. }));
-        assert!(matches!(classify_input("bonjour.le monde"), InputIntent::Search { .. }));
+        assert!(matches!(
+            classify_input("bonjour.le monde"),
+            InputIntent::Search { .. }
+        ));
         assert!(matches!(classify_input(""), InputIntent::Search { .. }));
     }
 
@@ -247,9 +320,18 @@ mod tests {
 
     #[test]
     fn origins() {
-        assert_eq!(extract_origin("https://github.com/login?next=/"), Some("https://github.com".into()));
-        assert_eq!(extract_origin("http://Localhost:3000/a"), Some("http://localhost:3000".into()));
-        assert_eq!(extract_origin("https://user@a.com/x"), Some("https://a.com".into()));
+        assert_eq!(
+            extract_origin("https://github.com/login?next=/"),
+            Some("https://github.com".into())
+        );
+        assert_eq!(
+            extract_origin("http://Localhost:3000/a"),
+            Some("http://localhost:3000".into())
+        );
+        assert_eq!(
+            extract_origin("https://user@a.com/x"),
+            Some("https://a.com".into())
+        );
         assert_eq!(extract_origin("imagine://newtab"), None);
         assert_eq!(extract_origin("about:blank"), None);
         assert_eq!(extract_origin("https://"), None);
@@ -270,7 +352,13 @@ mod tests {
                 "/interface-sobre?a=1#top",
             ),
             ("https://www.github.com/", true, false, "github.com", ""),
-            ("http://localhost:8080/api", false, false, "localhost:8080", "/api"),
+            (
+                "http://localhost:8080/api",
+                false,
+                false,
+                "localhost:8080",
+                "/api",
+            ),
             ("file:///tmp/a.html", false, false, "file:///tmp/a.html", ""),
             (
                 "http://www.localhost:8080/a.html",

@@ -35,13 +35,19 @@ pub enum ThrottleOutcome {
 #[derive(Debug, Clone, Copy)]
 pub enum PipAction {
     Enter,
-    AspectRatio { width: u32, height: u32 },
+    AspectRatio {
+        width: u32,
+        height: u32,
+    },
     Exit,
     FocusTab,
     Close,
     NextCorner,
     DragStart(PipDragMode),
-    DragMove { dx: f32, dy: f32 },
+    DragMove {
+        dx: f32,
+        dy: f32,
+    },
     DragEnd,
     /// La demande a été effectuée sans vidéo disponible.
     Unavailable,
@@ -51,9 +57,20 @@ impl PartialEq for PipAction {
     fn eq(&self, other: &Self) -> bool {
         use PipAction::*;
         match (*self, *other) {
-            (Enter, Enter) | (Exit, Exit) | (FocusTab, FocusTab) | (Close, Close)
-            | (NextCorner, NextCorner) | (DragEnd, DragEnd) | (Unavailable, Unavailable) => true,
-            (AspectRatio { width, height }, AspectRatio { width: w, height: h }) => width == w && height == h,
+            (Enter, Enter)
+            | (Exit, Exit)
+            | (FocusTab, FocusTab)
+            | (Close, Close)
+            | (NextCorner, NextCorner)
+            | (DragEnd, DragEnd)
+            | (Unavailable, Unavailable) => true,
+            (
+                AspectRatio { width, height },
+                AspectRatio {
+                    width: w,
+                    height: h,
+                },
+            ) => width == w && height == h,
             (DragStart(mode), DragStart(other)) => mode == other,
             (DragMove { dx, dy }, DragMove { dx: x, dy: y }) => {
                 // L'IPC rejette les NaN, mais les actions construites en Rust restent réflexives.
@@ -69,25 +86,82 @@ impl Eq for PipAction {}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
-    PaneActivated { tab: TabId },
-    UrlChanged { tab: TabId, url: String },
-    TitleChanged { tab: TabId, title: String },
-    LoadStateChanged { tab: TabId, loading: bool },
-    NavigationState { tab: TabId, can_go_back: bool, can_go_forward: bool },
-    AudioPlaying { tab: TabId, playing: bool },
-    FullscreenChanged { tab: TabId, active: bool },
+    PaneActivated {
+        tab: TabId,
+    },
+    UrlChanged {
+        tab: TabId,
+        url: String,
+    },
+    TitleChanged {
+        tab: TabId,
+        title: String,
+    },
+    LoadStateChanged {
+        tab: TabId,
+        loading: bool,
+    },
+    NavigationState {
+        tab: TabId,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    AudioPlaying {
+        tab: TabId,
+        playing: bool,
+    },
+    FullscreenChanged {
+        tab: TabId,
+        active: bool,
+    },
     Pip(PipAction),
     VideoPresenceChanged(bool),
-    FormDirty { tab: TabId, dirty: bool },
-    ScrollChanged { tab: TabId, scroll_y: f64 },
-    ChromeScrollState { tab: TabId, reading: bool },
-    FindResults { tab: TabId, current: usize, total: usize },
-    NewWindowRequested { tab: TabId, url: String },
-    SecureNavigationRequested { tab: TabId, url: String },
-    Crashed { tab: TabId, reason: String },
-    CredentialsSubmitted { tab: TabId, origin: String, username: String, password: String },
-    DownloadStarted { tab: TabId, url: String, path: String },
-    DownloadCompleted { tab: TabId, url: String, path: String, success: bool },
+    FormDirty {
+        tab: TabId,
+        dirty: bool,
+    },
+    ScrollChanged {
+        tab: TabId,
+        scroll_y: f64,
+    },
+    ChromeScrollState {
+        tab: TabId,
+        reading: bool,
+    },
+    FindResults {
+        tab: TabId,
+        current: usize,
+        total: usize,
+    },
+    NewWindowRequested {
+        tab: TabId,
+        url: String,
+    },
+    SecureNavigationRequested {
+        tab: TabId,
+        url: String,
+    },
+    Crashed {
+        tab: TabId,
+        reason: String,
+    },
+    CredentialsSubmitted {
+        tab: TabId,
+        origin: String,
+        username: String,
+        password: String,
+    },
+    DownloadStarted {
+        tab: TabId,
+        url: String,
+        path: String,
+    },
+    DownloadCompleted {
+        tab: TabId,
+        url: String,
+        path: String,
+        success: bool,
+    },
     /// Raccourci navigateur intercepté dans la WebView (le chrome Imagine l'interprète).
     ShortcutPressed {
         tab: TabId,
@@ -214,21 +288,50 @@ mod tests {
     }
 
     impl TabRenderer for Dummy {
-        fn kind(&self) -> EngineKind { EngineKind::Native }
-        fn composition(&self) -> Composition { Composition::NativeScene }
-        fn navigate(&mut self, req: NavRequest) -> EngineResult<()> {
-            if req.url.is_empty() { Err(EngineError::InvalidUrl(req.url)) } else { Ok(()) }
+        fn kind(&self) -> EngineKind {
+            EngineKind::Native
         }
-        fn go_back(&mut self) -> EngineResult<()> { Err(EngineError::Unsupported("go_back")) }
-        fn go_forward(&mut self) -> EngineResult<()> { Ok(()) }
-        fn reload(&mut self) -> EngineResult<()> { Ok(()) }
-        fn stop(&mut self) -> EngineResult<()> { Ok(()) }
-        fn set_bounds(&mut self, _: Rect) -> EngineResult<()> { Ok(()) }
-        fn set_visible(&mut self, v: bool) -> EngineResult<()> { self.visible = v; Ok(()) }
-        fn throttle(&mut self) -> EngineResult<ThrottleOutcome> { Ok(ThrottleOutcome::NoOp) }
-        fn resume(&mut self) -> EngineResult<()> { Ok(()) }
-        fn restore_scroll(&mut self, _: f64) -> EngineResult<()> { Ok(()) }
-        fn reader_document(&self) -> Option<&ReaderDocument> { None }
+        fn composition(&self) -> Composition {
+            Composition::NativeScene
+        }
+        fn navigate(&mut self, req: NavRequest) -> EngineResult<()> {
+            if req.url.is_empty() {
+                Err(EngineError::InvalidUrl(req.url))
+            } else {
+                Ok(())
+            }
+        }
+        fn go_back(&mut self) -> EngineResult<()> {
+            Err(EngineError::Unsupported("go_back"))
+        }
+        fn go_forward(&mut self) -> EngineResult<()> {
+            Ok(())
+        }
+        fn reload(&mut self) -> EngineResult<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> EngineResult<()> {
+            Ok(())
+        }
+        fn set_bounds(&mut self, _: Rect) -> EngineResult<()> {
+            Ok(())
+        }
+        fn set_visible(&mut self, v: bool) -> EngineResult<()> {
+            self.visible = v;
+            Ok(())
+        }
+        fn throttle(&mut self) -> EngineResult<ThrottleOutcome> {
+            Ok(ThrottleOutcome::NoOp)
+        }
+        fn resume(&mut self) -> EngineResult<()> {
+            Ok(())
+        }
+        fn restore_scroll(&mut self, _: f64) -> EngineResult<()> {
+            Ok(())
+        }
+        fn reader_document(&self) -> Option<&ReaderDocument> {
+            None
+        }
     }
 
     #[test]
@@ -236,24 +339,47 @@ mod tests {
         let mut d: Box<dyn TabRenderer> = Box::new(Dummy { visible: false });
         assert_eq!(d.kind(), EngineKind::Native);
         assert_eq!(d.composition(), Composition::NativeScene);
-        assert!(d.navigate(NavRequest { url: "https://a.com".into() }).is_ok());
-        assert!(matches!(d.navigate(NavRequest { url: String::new() }), Err(EngineError::InvalidUrl(_))));
+        assert!(d
+            .navigate(NavRequest {
+                url: "https://a.com".into()
+            })
+            .is_ok());
+        assert!(matches!(
+            d.navigate(NavRequest { url: String::new() }),
+            Err(EngineError::InvalidUrl(_))
+        ));
         assert!(d.go_back().unwrap_err().to_string().contains("go_back"));
         assert_eq!(d.throttle().unwrap(), ThrottleOutcome::NoOp);
         assert!(d.reader_document().is_none());
-        assert!(d.set_zoom(1.5).unwrap_err().to_string().contains("set_zoom"));
+        assert!(d
+            .set_zoom(1.5)
+            .unwrap_err()
+            .to_string()
+            .contains("set_zoom"));
         assert!(d.find_in_page("x", true).is_err());
         assert!(d.clear_find_in_page().is_ok());
         assert!(d.autofill_credentials("u", "p").is_err());
-        assert!(matches!(d.open_devtools(), Err(EngineError::Unsupported("open_devtools"))));
-        assert!(matches!(d.toggle_devtools(), Err(EngineError::Unsupported("toggle_devtools"))));
+        assert!(matches!(
+            d.open_devtools(),
+            Err(EngineError::Unsupported("open_devtools"))
+        ));
+        assert!(matches!(
+            d.toggle_devtools(),
+            Err(EngineError::Unsupported("toggle_devtools"))
+        ));
     }
 
     #[test]
     fn events_and_blocks_compare() {
-        let e = EngineEvent::UrlChanged { tab: TabId(1), url: "u".into() };
+        let e = EngineEvent::UrlChanged {
+            tab: TabId(1),
+            url: "u".into(),
+        };
         assert_eq!(e.clone(), e);
-        assert_eq!(ReaderBlock::Paragraph("a".into()), ReaderBlock::Paragraph("a".into()));
+        assert_eq!(
+            ReaderBlock::Paragraph("a".into()),
+            ReaderBlock::Paragraph("a".into())
+        );
         assert_eq!(Rect::default().width, 0.0);
     }
 }

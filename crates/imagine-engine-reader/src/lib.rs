@@ -90,7 +90,10 @@ impl ReaderTabRenderer {
 
     fn emit_loading(&mut self, loading: bool) {
         self.loading = loading;
-        self.emit(EngineEvent::LoadStateChanged { tab: self.tab, loading });
+        self.emit(EngineEvent::LoadStateChanged {
+            tab: self.tab,
+            loading,
+        });
     }
 
     /// Lance le téléchargement de `current_url` sur un thread worker.
@@ -105,14 +108,21 @@ impl ReaderTabRenderer {
         let url = self.current_url.clone();
         let tx = self.fetch_tx.clone();
         self.scroll_y = 0.0;
-        self.emit(EngineEvent::UrlChanged { tab: self.tab, url: url.clone() });
+        self.emit(EngineEvent::UrlChanged {
+            tab: self.tab,
+            url: url.clone(),
+        });
         self.emit_loading(true);
         self.emit_nav_state();
         thread::Builder::new()
             .name("imagine-reader-fetch".into())
             .spawn(move || {
                 let result = fetch(&url);
-                let _ = tx.send(Fetched { generation, url, result });
+                let _ = tx.send(Fetched {
+                    generation,
+                    url,
+                    result,
+                });
             })
             .map_err(|e| EngineError::Other(e.to_string()))?;
         Ok(())
@@ -149,9 +159,16 @@ impl ReaderTabRenderer {
     }
 
     fn apply_document(&mut self, doc: ReaderDocument) {
-        let title = if doc.title.is_empty() { doc.url.clone() } else { doc.title.clone() };
+        let title = if doc.title.is_empty() {
+            doc.url.clone()
+        } else {
+            doc.title.clone()
+        };
         self.document = Some(doc);
-        self.emit(EngineEvent::TitleChanged { tab: self.tab, title });
+        self.emit(EngineEvent::TitleChanged {
+            tab: self.tab,
+            title,
+        });
         self.emit_loading(false);
         self.emit_nav_state();
     }
@@ -169,7 +186,10 @@ impl ReaderTabRenderer {
 
     pub fn scroll_by(&mut self, delta: f64) {
         self.scroll_y = (self.scroll_y + delta).max(0.0);
-        self.emit(EngineEvent::ScrollChanged { tab: self.tab, scroll_y: self.scroll_y });
+        self.emit(EngineEvent::ScrollChanged {
+            tab: self.tab,
+            scroll_y: self.scroll_y,
+        });
     }
 
     pub fn current_url(&self) -> &str {
@@ -199,7 +219,8 @@ impl TabRenderer for ReaderTabRenderer {
     }
 
     fn navigate(&mut self, req: NavRequest) -> EngineResult<()> {
-        let parsed = url::Url::parse(&req.url).map_err(|_| EngineError::InvalidUrl(req.url.clone()))?;
+        let parsed =
+            url::Url::parse(&req.url).map_err(|_| EngineError::InvalidUrl(req.url.clone()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(EngineError::InvalidUrl(req.url));
         }
@@ -212,14 +233,20 @@ impl TabRenderer for ReaderTabRenderer {
     }
 
     fn go_back(&mut self) -> EngineResult<()> {
-        let prev = self.back_stack.pop().ok_or(EngineError::Unsupported("go_back"))?;
+        let prev = self
+            .back_stack
+            .pop()
+            .ok_or(EngineError::Unsupported("go_back"))?;
         let cur = std::mem::replace(&mut self.current_url, prev);
         self.forward_stack.push(cur);
         self.start_load()
     }
 
     fn go_forward(&mut self) -> EngineResult<()> {
-        let next = self.forward_stack.pop().ok_or(EngineError::Unsupported("go_forward"))?;
+        let next = self
+            .forward_stack
+            .pop()
+            .ok_or(EngineError::Unsupported("go_forward"))?;
         let cur = std::mem::replace(&mut self.current_url, next);
         self.back_stack.push(cur);
         self.start_load()
@@ -308,18 +335,27 @@ mod tests {
         assert_eq!(r.kind(), EngineKind::Reader);
         assert_eq!(r.composition(), Composition::NativeScene);
         assert_eq!(r.throttle().unwrap(), ThrottleOutcome::NoOp);
-        assert!(matches!(r.navigate(NavRequest { url: "nope".into() }), Err(EngineError::InvalidUrl(_))));
+        assert!(matches!(
+            r.navigate(NavRequest { url: "nope".into() }),
+            Err(EngineError::InvalidUrl(_))
+        ));
         assert!(r.go_back().is_err());
         r.scroll_by(50.0);
         r.scroll_by(-80.0);
         assert_eq!(r.scroll_y(), 0.0);
         r.restore_scroll(120.0).unwrap();
         assert_eq!(r.scroll_y(), 120.0);
-        let doc = extract_reader_document("https://e.com/", "<title>T</title><body><p>Salut le monde</p></body>");
+        let doc = extract_reader_document(
+            "https://e.com/",
+            "<title>T</title><body><p>Salut le monde</p></body>",
+        );
         r.set_document_direct(doc);
         assert_eq!(r.reader_document().unwrap().word_count, 3);
         let evs: Vec<_> = rx.try_iter().collect();
-        assert!(evs.contains(&EngineEvent::TitleChanged { tab: TabId(1), title: "T".into() }));
+        assert!(evs.contains(&EngineEvent::TitleChanged {
+            tab: TabId(1),
+            title: "T".into()
+        }));
     }
 
     #[test]
@@ -343,8 +379,18 @@ mod tests {
         wait(&mut r);
         assert_eq!(r.current_url(), b);
         let evs: Vec<_> = rx.try_iter().collect();
-        assert!(evs.contains(&EngineEvent::NavigationState { tab: TabId(2), can_go_back: true, can_go_forward: false }));
-        assert!(evs.iter().any(|e| matches!(e, EngineEvent::NavigationState { can_go_forward: true, .. })));
+        assert!(evs.contains(&EngineEvent::NavigationState {
+            tab: TabId(2),
+            can_go_back: true,
+            can_go_forward: false
+        }));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            EngineEvent::NavigationState {
+                can_go_forward: true,
+                ..
+            }
+        )));
         assert!(!r.is_loading());
     }
 
@@ -352,7 +398,10 @@ mod tests {
     fn network_error_yields_error_document() {
         let (tx, _rx) = unbounded();
         let mut r = ReaderTabRenderer::new(TabId(3), tx);
-        r.navigate(NavRequest { url: "http://127.0.0.1:1/".into() }).unwrap();
+        r.navigate(NavRequest {
+            url: "http://127.0.0.1:1/".into(),
+        })
+        .unwrap();
         wait(&mut r);
         assert_eq!(r.reader_document().unwrap().title, "Chargement impossible");
     }

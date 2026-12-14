@@ -309,11 +309,7 @@ pub fn install_cursor_monitor<F: Fn(usize, f32, f32, bool) + Send + Sync + 'stat
 /// Applique `SetWindowRgn` (Windows) sur l'union des pilules arrondies de l'overlay flottant,
 /// même en mode transparent, pour laisser les clics hors pilules traverser vers WebView2.
 /// Si `regions` est vide, applique une région vide `(0, 0, 0, 0)`. No-op hors Windows.
-pub fn set_floating_overlay_hit_regions(
-    overlay: &Window,
-    regions: &[FloatingRegion],
-    scale: f32,
-) {
+pub fn set_floating_overlay_hit_regions(overlay: &Window, regions: &[FloatingRegion], scale: f32) {
     #[cfg(target_os = "windows")]
     {
         crate::windows::set_floating_overlay_hit_regions(overlay, regions, scale);
@@ -357,8 +353,7 @@ mod macos_impl {
     use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
     use objc2_quartz_core::{CALayer, CAMetalLayer};
     use raw_window_handle::{
-        AppKitDisplayHandle, AppKitWindowHandle, HasWindowHandle, RawDisplayHandle,
-        RawWindowHandle,
+        AppKitDisplayHandle, AppKitWindowHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
     };
     use winit::window::Window;
 
@@ -860,9 +855,8 @@ mod macos_impl {
                 event_ptr.as_ptr()
             });
             // SAFETY: masque d'événements et bloc conformes au contrat AppKit, thread principal vérifié.
-            let monitor = unsafe {
-                NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block)
-            }?;
+            let monitor =
+                unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) }?;
             Some(Self { monitor })
         }
     }
@@ -940,42 +934,55 @@ mod tests {
             for region in [
                 FloatingRegion { x: invalid, ..pill },
                 FloatingRegion { y: invalid, ..pill },
-                FloatingRegion { width: invalid, ..pill },
-                FloatingRegion { height: invalid, ..pill },
-                FloatingRegion { radius: invalid, ..pill },
+                FloatingRegion {
+                    width: invalid,
+                    ..pill
+                },
+                FloatingRegion {
+                    height: invalid,
+                    ..pill
+                },
+                FloatingRegion {
+                    radius: invalid,
+                    ..pill
+                },
             ] {
                 assert!(!region.contains_point(150.0, 29.47));
             }
         }
         for size in [0.0, -1.0] {
-            assert!(!FloatingRegion { width: size, ..pill }.contains_point(0.0, 29.47));
-            assert!(!FloatingRegion { height: size, ..pill }.contains_point(150.0, pill.y));
+            assert!(!FloatingRegion {
+                width: size,
+                ..pill
+            }
+            .contains_point(0.0, 29.47));
+            assert!(!FloatingRegion {
+                height: size,
+                ..pill
+            }
+            .contains_point(150.0, pill.y));
         }
     }
 
     #[test]
     fn floating_region_rejects_empty_dimensions() {
         assert!(!FloatingRegion::default().contains_point(0.0, 0.0));
-        assert!(
-            !FloatingRegion {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 20.0,
-                radius: 4.0,
-            }
-            .contains_point(0.0, 10.0)
-        );
-        assert!(
-            !FloatingRegion {
-                x: 0.0,
-                y: 0.0,
-                width: 20.0,
-                height: -5.0,
-                radius: 4.0,
-            }
-            .contains_point(10.0, 0.0)
-        );
+        assert!(!FloatingRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 20.0,
+            radius: 4.0,
+        }
+        .contains_point(0.0, 10.0));
+        assert!(!FloatingRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 20.0,
+            height: -5.0,
+            radius: 4.0,
+        }
+        .contains_point(10.0, 0.0));
     }
 
     #[test]

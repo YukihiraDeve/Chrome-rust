@@ -1,13 +1,20 @@
 //! Primitives de dessin partagées : `Painter` accumule quads, textes et zones de clic.
 
 use imagine_engine::Rect;
-use imagine_gpu::{Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, QuadIcon, TextAlign, TextSpan};
+use imagine_gpu::{
+    Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, QuadIcon, TextAlign, TextSpan,
+};
 
 use crate::state::{HitBox, UiAction};
 use crate::theme::ThemePalette;
 
 pub fn r(x: f32, y: f32, width: f32, height: f32) -> Rect {
-    Rect { x, y, width: width.max(0.0), height: height.max(0.0) }
+    Rect {
+        x,
+        y,
+        width: width.max(0.0),
+        height: height.max(0.0),
+    }
 }
 
 pub fn contains(rect: &Rect, x: f32, y: f32) -> bool {
@@ -48,7 +55,12 @@ pub struct Painter {
 
 impl Painter {
     pub fn new(clear: Color, pal: ThemePalette, hovered: Option<UiAction>) -> Self {
-        Self { list: DrawList::new(clear), hits: Vec::new(), pal, hovered }
+        Self {
+            list: DrawList::new(clear),
+            hits: Vec::new(),
+            pal,
+            hovered,
+        }
     }
 
     pub fn is_hovered(&self, action: &UiAction) -> bool {
@@ -56,11 +68,14 @@ impl Painter {
     }
 
     pub fn quad(&mut self, rc: Rect, fill: Color, radius: f32) {
-        self.list.push_quad(Quad::rounded(rc.x, rc.y, rc.width, rc.height, fill, radius));
+        self.list
+            .push_quad(Quad::rounded(rc.x, rc.y, rc.width, rc.height, fill, radius));
     }
 
     pub fn bordered(&mut self, rc: Rect, fill: Color, radius: f32, border: Color) {
-        self.list.push_quad(Quad::rounded(rc.x, rc.y, rc.width, rc.height, fill, radius).with_border(border, 1.0));
+        self.list.push_quad(
+            Quad::rounded(rc.x, rc.y, rc.width, rc.height, fill, radius).with_border(border, 1.0),
+        );
     }
 
     pub fn push_quad(&mut self, q: Quad) {
@@ -72,13 +87,27 @@ impl Painter {
     }
 
     /// Texte vertical-centré dans `rc`.
-    pub fn text_ex(&mut self, rc: Rect, s: &str, size: f32, color: Color, weight: FontWeight, align: TextAlign) {
+    pub fn text_ex(
+        &mut self,
+        rc: Rect,
+        s: &str,
+        size: f32,
+        color: Color,
+        weight: FontWeight,
+        align: TextAlign,
+    ) {
         if s.is_empty() {
             return;
         }
-        let span = TextSpan::new(rc.x, rc.y, rc.width, rc.height, s, size, color).with_weight(weight).with_align(align);
+        let span = TextSpan::new(rc.x, rc.y, rc.width, rc.height, s, size, color)
+            .with_weight(weight)
+            .with_align(align);
         let y = (rc.y + (rc.height - span.line_height) * 0.5).round();
-        self.list.push_text(TextSpan { y, max_height: span.line_height, ..span });
+        self.list.push_text(TextSpan {
+            y,
+            max_height: span.line_height,
+            ..span
+        });
     }
 
     pub fn label(&mut self, rc: Rect, s: &str, size: f32, color: Color) {
@@ -103,7 +132,8 @@ impl Painter {
     pub fn vector_icon(&mut self, rc: Rect, icon: QuadIcon, size: f32, stroke: f32, color: Color) {
         let x = rc.x + (rc.width - size) * 0.5;
         let y = rc.y + (rc.height - size) * 0.5;
-        self.list.push_quad(Quad::icon(x, y, size, size, color, stroke, icon));
+        self.list
+            .push_quad(Quad::icon(x, y, size, size, color, stroke, icon));
     }
 
     pub fn separator_h(&mut self, x: f32, y: f32, w: f32) {
@@ -132,7 +162,9 @@ impl Painter {
 
     /// Petite loupe dessinée en quads.
     pub fn magnifier(&mut self, x: f32, y: f32, color: Color) {
-        self.push_quad(Quad::rounded(x, y, 12.0, 12.0, Color::TRANSPARENT, 6.0).with_border(color, 1.8));
+        self.push_quad(
+            Quad::rounded(x, y, 12.0, 12.0, Color::TRANSPARENT, 6.0).with_border(color, 1.8),
+        );
         self.quad(r(x + 11.0, y + 11.0, 4.0, 4.0), color, 2.0);
     }
 
@@ -175,7 +207,12 @@ impl Painter {
             t.x += dx;
             t.y += dy;
         }
-        for image in self.list.images.iter_mut().chain(&mut self.list.overlay_images) {
+        for image in self
+            .list
+            .images
+            .iter_mut()
+            .chain(&mut self.list.overlay_images)
+        {
             image.x += dx;
             image.y += dy;
         }

@@ -82,7 +82,12 @@ fn item<'a>(
 }
 
 fn install_update_item(update: &AvailableUpdate) -> Row<'static> {
-    item("↑", format!("Mettre à jour vers v{}", update.version), "", UiAction::InstallUpdate)
+    item(
+        "↑",
+        format!("Mettre à jour vers v{}", update.version),
+        "",
+        UiAction::InstallUpdate,
+    )
 }
 
 fn folder_item<'a>(name: &'a str, end: &'static str, action: UiAction) -> Row<'a> {
@@ -95,7 +100,10 @@ fn folder_item<'a>(name: &'a str, end: &'static str, action: UiAction) -> Row<'a
 }
 
 pub(crate) fn bookmark_action(bookmark: &Bookmark) -> UiAction {
-    UiAction::OpenBookmark { id: bookmark.id, url: bookmark.url.clone() }
+    UiAction::OpenBookmark {
+        id: bookmark.id,
+        url: bookmark.url.clone(),
+    }
 }
 
 pub(crate) fn bookmark_label(bookmark: &Bookmark) -> &str {
@@ -169,13 +177,20 @@ fn positioned_rows<'rows, 'data>(
     let first_height = rows.first().map_or(0.0, Row::height);
     // Dans un menu très bas, garde la ligne de mise à jour lisible.
     let first_min = match rows.first() {
-        Some(Row::Item { action: UiAction::InstallUpdate, .. } | Row::Heading(_)) => {
-            first_height.min(panel.height / 4.0)
-        }
+        Some(
+            Row::Item {
+                action: UiAction::InstallUpdate,
+                ..
+            }
+            | Row::Heading(_),
+        ) => first_height.min(panel.height / 4.0),
         _ => 0.0,
     };
     let (first, scale) = if first_min > first_height * scale {
-        (first_min, (panel.height - first_min) / (natural_height - first_height))
+        (
+            first_min,
+            (panel.height - first_min) / (natural_height - first_height),
+        )
     } else {
         (first_height * scale, scale)
     };
@@ -233,7 +248,12 @@ fn draw_rows(
                 p.separator_h(rc.x, rc.y + (rc.height / 2.0).floor(), rc.width);
             }
             Row::Zoom(zoom) => draw_zoom(p, rc, *zoom),
-            Row::Toggle { label, shortcut, value, action } => {
+            Row::Toggle {
+                label,
+                shortcut,
+                value,
+                action,
+            } => {
                 draw_toggle(p, rc, label, shortcut, *value, action);
             }
             _ => {}
@@ -263,7 +283,11 @@ fn draw_item(
         );
     }
     p.hit(row, action.clone());
-    let font_size = if action == &UiAction::InstallUpdate && row.width < 160.0 { 12.0_f32 } else { 13.0 };
+    let font_size = if action == &UiAction::InstallUpdate && row.width < 160.0 {
+        12.0_f32
+    } else {
+        13.0
+    };
     let font = font_size.min(row.height - 3.0);
     if font < 8.0 || row.width < 18.0 {
         return;
@@ -288,7 +312,12 @@ fn draw_item(
             ),
             Icon::Folder => folder_icon(p, icon_rect, pal.text_secondary),
             Icon::Mascot if row.height >= 16.0 => p.image(
-                r(icon_rect.x + 2.0, row.y + (row.height - 16.0) / 2.0, 16.0, 16.0),
+                r(
+                    icon_rect.x + 2.0,
+                    row.y + (row.height - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                ),
                 ImageId::Mascot,
             ),
             Icon::Mascot => {}
@@ -496,14 +525,19 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
         .map_or(1.0, |tab| tab.zoom_factor);
     let update = match &input.ui.update_status {
         UpdateStatus::Available(update) => Some(install_update_item(update)),
-        UpdateStatus::Downloading { version, progress_pct } => {
+        UpdateStatus::Downloading {
+            version,
+            progress_pct,
+        } => {
             let mut label = format!("Téléchargement v{version}…");
             if let Some(pct) = progress_pct {
                 label.push_str(&format!(" {pct} %"));
             }
             Some(Row::Heading(label.into()))
         }
-        UpdateStatus::Installing { version } => Some(Row::Heading(format!("Installation de v{version}…").into())),
+        UpdateStatus::Installing { version } => {
+            Some(Row::Heading(format!("Installation de v{version}…").into()))
+        }
         _ => None,
     };
     let mut rows = Vec::new();
@@ -532,6 +566,12 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
             "Téléchargements",
             keys("⌥⌘L", "Ctrl+J"),
             UiAction::OpenInternalPage(InternalPage::Downloads),
+        ),
+        item(
+            "▦",
+            "Extensions",
+            "",
+            UiAction::OpenInternalPage(InternalPage::Extensions),
         ),
         item("⚿", "Mots de passe et saisie auto", "›", hover(Passwords)),
         Row::Separator,
@@ -722,7 +762,12 @@ fn submenu_rows<'a>(input: &RenderInput<'a>, submenu: MainSubmenu) -> Vec<Row<'a
             item("☆", "Nouveautés d’Imagine", "", UiAction::OpenWhatsNew),
             match &input.ui.update_status {
                 UpdateStatus::Available(update) => install_update_item(update),
-                _ => item("↑", "Rechercher une mise à jour", "", UiAction::CheckForUpdates),
+                _ => item(
+                    "↑",
+                    "Rechercher une mise à jour",
+                    "",
+                    UiAction::CheckForUpdates,
+                ),
             },
             Row::Item {
                 icon: Icon::Mascot,
@@ -797,7 +842,10 @@ fn submenu_bridge(p: &mut Painter, group: Rect, row: Rect, side: Rect) {
     };
     let top = row.y.min(side.y);
     let bottom = (row.y + row.height).max(side.y + side.height);
-    p.hit(r(left, top, right - left, bottom - top), UiAction::KeepSubmenuOpen);
+    p.hit(
+        r(left, top, right - left, bottom - top),
+        UiAction::KeepSubmenuOpen,
+    );
 }
 
 pub(crate) fn draw_menu(
@@ -836,11 +884,21 @@ pub(crate) fn draw_menu(
     let active = submenu.map(UiAction::HoverMainSubmenu);
     panels.push((panel, 12.0));
     draw_rows(p, panel, &rows, active.as_ref(), UiAction::NoOp);
-    let gap = if input.overlay_opaque { 0.0 } else { SUBMENU_GAP };
+    let gap = if input.overlay_opaque {
+        0.0
+    } else {
+        SUBMENU_GAP
+    };
     let mut drawn = panel;
     let mut bounds = panel;
     for (row, item) in positioned_rows(panel, &rows) {
-        let Row::Item { action: UiAction::HoverMainSubmenu(submenu), .. } = item else { continue };
+        let Row::Item {
+            action: UiAction::HoverMainSubmenu(submenu),
+            ..
+        } = item
+        else {
+            continue;
+        };
         let selected = active == Some(UiAction::HoverMainSubmenu(*submenu));
         if input.overlay_opaque && !selected {
             continue;
@@ -932,7 +990,11 @@ fn subfolder_path(input: &RenderInput<'_>, root: i64, mut id: i64) -> Vec<i64> {
 }
 
 fn folder_row_height(row: &Row<'_>) -> f32 {
-    if matches!(row, Row::Separator) { SEP_H } else { FOLDER_ROW_H }
+    if matches!(row, Row::Separator) {
+        SEP_H
+    } else {
+        FOLDER_ROW_H
+    }
 }
 
 fn folder_rows_height(rows: &[Row<'_>]) -> f32 {
@@ -953,8 +1015,12 @@ fn draw_folder_rows(
     surface(p, rect, UiAction::KeepSubmenuOpen);
     let inset_y = FOLDER_PAD_Y.min(rect.height / 4.0);
     let inset_x = FOLDER_PAD_X.min(rect.width / 8.0);
-    let view = r(rect.x + inset_x, rect.y + inset_y,
-        rect.width - 2.0 * inset_x, rect.height - 2.0 * inset_y);
+    let view = r(
+        rect.x + inset_x,
+        rect.y + inset_y,
+        rect.width - 2.0 * inset_x,
+        rect.height - 2.0 * inset_y,
+    );
     let mut list = page_painter(p, input);
     let pal = p.pal;
     let mut y = view.y - scroll_y.clamp(0.0, panel.scroll_limit);
@@ -968,8 +1034,14 @@ fn draw_folder_rows(
             continue;
         }
         match row {
-            Row::Item { icon, label, end, action } => {
-                let selected = active.is_some_and(|id| *action == UiAction::HoverBookmarkSubfolder(id));
+            Row::Item {
+                icon,
+                label,
+                end,
+                action,
+            } => {
+                let selected =
+                    active.is_some_and(|id| *action == UiAction::HoverBookmarkSubfolder(id));
                 if selected {
                     anchor = Some(visible);
                 }
@@ -977,9 +1049,18 @@ fn draw_folder_rows(
                     UiAction::OpenBookmark { id, .. } => Some(UiAction::DeleteBookmark(*id)),
                     _ => None,
                 };
-                let hovered = p.is_hovered(action) || remove.as_ref().is_some_and(|a| p.is_hovered(a));
+                let hovered =
+                    p.is_hovered(action) || remove.as_ref().is_some_and(|a| p.is_hovered(a));
                 if selected || hovered {
-                    list.quad(rc, if selected { pal.accent_soft } else { pal.overlay_selected }, 7.0);
+                    list.quad(
+                        rc,
+                        if selected {
+                            pal.accent_soft
+                        } else {
+                            pal.overlay_selected
+                        },
+                        7.0,
+                    );
                 }
                 list.hit(rc, action.clone());
                 let icon_rect = r(rc.x + 6.0, rc.y + (height - 20.0) / 2.0, 20.0, 20.0);
@@ -1001,14 +1082,23 @@ fn draw_folder_rows(
                     8.0
                 };
                 let label_w = right - end_w - label_x;
-                list.label(r(label_x, rc.y, label_w, height),
-                    &truncate(label, (label_w / 7.0).max(0.0) as usize), 13.0, pal.text_primary);
+                list.label(
+                    r(label_x, rc.y, label_w, height),
+                    &truncate(label, (label_w / 7.0).max(0.0) as usize),
+                    13.0,
+                    pal.text_primary,
+                );
                 if let Some(action) = remove.filter(|_| hovered && rc.width >= 70.0) {
                     let button = r(right - 25.0, rc.y + (height - 22.0) / 2.0, 22.0, 22.0);
                     list.icon_button(button, "×", pal.text_secondary, action);
                 } else if !end.is_empty() {
-                    list.centered(r(right - 24.0, rc.y, 20.0, height), end, 13.0,
-                        pal.text_secondary, FontWeight::Medium);
+                    list.centered(
+                        r(right - 24.0, rc.y, 20.0, height),
+                        end,
+                        13.0,
+                        pal.text_secondary,
+                        FontWeight::Medium,
+                    );
                 }
             }
             Row::Heading(label) => list.label(rc, label, 12.0, pal.text_secondary),
@@ -1041,19 +1131,37 @@ pub(crate) fn draw_bookmark_folder_dropdown(
     let path = subfolder.map_or_else(Vec::new, |id| subfolder_path(input, folder_id, id));
     let mut children = path.into_iter().rev().peekable();
     let root = dropdown_panel(folder_id, panel, &rows);
-    let mut anchor = draw_folder_rows(p, input, &root, &rows, children.peek().copied(), input.ui.bookmark_dropdown_scroll_y);
+    let mut anchor = draw_folder_rows(
+        p,
+        input,
+        &root,
+        &rows,
+        children.peek().copied(),
+        input.ui.bookmark_dropdown_scroll_y,
+    );
     panels.push(root);
     let mut group = panel;
     let right = w - panel.x - panel.width >= panel.x;
-    let gap = if input.overlay_opaque { 0.0 } else { SUBMENU_GAP };
+    let gap = if input.overlay_opaque {
+        0.0
+    } else {
+        SUBMENU_GAP
+    };
     while let Some((id, row)) = children.next().zip(anchor) {
         let rows = folder_rows(input, id, false);
         let height = folder_rows_height(&rows);
-        let Some(side) = folder_side_panel(height, group, row, right, viewport, gap) else { break };
+        let Some(side) = folder_side_panel(height, group, row, right, viewport, gap) else {
+            break;
+        };
         if !input.overlay_opaque {
             submenu_bridge(p, group, row, side);
         }
-        let scroll = input.ui.bookmark_subfolder_scroll_y.get(&id).copied().unwrap_or_default();
+        let scroll = input
+            .ui
+            .bookmark_subfolder_scroll_y
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
         let child = dropdown_panel(id, side, &rows);
         anchor = draw_folder_rows(p, input, &child, &rows, children.peek().copied(), scroll);
         panels.push(child);
@@ -1068,7 +1176,12 @@ pub(crate) fn draw_bookmark_folder_dropdown(
 }
 
 fn folder_side_panel(
-    height: f32, group: Rect, row: Rect, right: bool, viewport: Rect, gap: f32,
+    height: f32,
+    group: Rect,
+    row: Rect,
+    right: bool,
+    viewport: Rect,
+    gap: f32,
 ) -> Option<Rect> {
     let (w, h) = (viewport.width, viewport.height);
     side_panel(height, group, row, right, w, h, gap)
@@ -1076,16 +1189,29 @@ fn folder_side_panel(
 }
 
 fn bookmark_dropdown_bounds(
-    input: &RenderInput<'_>, root: i64, panel: Rect, right: bool, viewport: Rect,
+    input: &RenderInput<'_>,
+    root: i64,
+    panel: Rect,
+    right: bool,
+    viewport: Rect,
 ) -> Rect {
     // Chaque niveau utilise la même colonne, quel que soit le dossier survolé.
     // Réserver la hauteur disponible permet aussi aux dossiers défilants de changer d'ancre.
     let mut bounds = panel;
     let mut parents = HashSet::from([root]);
-    while let Some(side) = folder_side_panel(viewport.height, bounds, panel, right, viewport, SUBMENU_GAP) {
-        let children: HashSet<_> = input.data.bookmark_folders.iter()
-            .filter(|folder| folder.id != root
-                && folder.parent_id.is_some_and(|id| id != folder.id && parents.contains(&id)))
+    while let Some(side) =
+        folder_side_panel(viewport.height, bounds, panel, right, viewport, SUBMENU_GAP)
+    {
+        let children: HashSet<_> = input
+            .data
+            .bookmark_folders
+            .iter()
+            .filter(|folder| {
+                folder.id != root
+                    && folder
+                        .parent_id
+                        .is_some_and(|id| id != folder.id && parents.contains(&id))
+            })
             .map(|folder| folder.id)
             .collect();
         if children.is_empty() {
@@ -1099,7 +1225,11 @@ fn bookmark_dropdown_bounds(
 
 fn dropdown_panel(folder_id: i64, rect: Rect, rows: &[Row<'_>]) -> BookmarkDropdownPanel {
     let scroll_limit = (folder_rows_height(rows) - rect.height).max(0.0);
-    BookmarkDropdownPanel { folder_id, rect, scroll_limit }
+    BookmarkDropdownPanel {
+        folder_id,
+        rect,
+        scroll_limit,
+    }
 }
 
 pub(crate) fn draw_bookmark_popover(
@@ -1277,12 +1407,23 @@ pub(crate) fn draw_password_picker(
     let accounts_h = accounts.len() as f32 * ACCOUNT_H;
     let actions = [
         Row::Separator,
-        item("⚿", format!("Chercher dans {}", input.data.os_vault_name), "", UiAction::LookupOsKeychain),
-        item("⚙", "Gérer les mots de passe…", "", UiAction::OpenInternalPage(InternalPage::Passwords)),
+        item(
+            "⚿",
+            format!("Chercher dans {}", input.data.os_vault_name),
+            "",
+            UiAction::LookupOsKeychain,
+        ),
+        item(
+            "⚙",
+            "Gérer les mots de passe…",
+            "",
+            UiAction::OpenInternalPage(InternalPage::Passwords),
+        ),
     ];
     let actions_h = rows_height(&actions) - 2.0 * PAD;
     let y = bar.y + bar.height + 5.0;
-    let available = (viewport.height - margin(viewport.height) - y).max(actions_h + 2.0 * PAD + 20.0);
+    let available =
+        (viewport.height - margin(viewport.height) - y).max(actions_h + 2.0 * PAD + 20.0);
     let panel = panel_at(
         bar.x + bar.width - 360.0,
         y,
@@ -1295,13 +1436,23 @@ pub(crate) fn draw_password_picker(
     let pal = p.pal;
     let content_h = (panel.height - 2.0 * PAD).max(0.0);
     let actions_h = actions_h.min(content_h * 0.75);
-    let view = r(panel.x + PAD, panel.y + PAD, (panel.width - 2.0 * PAD).max(0.0), content_h - actions_h);
+    let view = r(
+        panel.x + PAD,
+        panel.y + PAD,
+        (panel.width - 2.0 * PAD).max(0.0),
+        content_h - actions_h,
+    );
     let limit = (accounts_h - view.height).max(0.0);
     let scroll = input.ui.password_picker_scroll_y.clamp(0.0, limit);
     let mut list = page_painter(p, input);
     let first = (scroll / ACCOUNT_H).floor() as usize;
     for (i, account) in accounts.iter().enumerate().skip(first) {
-        let row = r(view.x, view.y + i as f32 * ACCOUNT_H - scroll, view.width, ACCOUNT_H);
+        let row = r(
+            view.x,
+            view.y + i as f32 * ACCOUNT_H - scroll,
+            view.width,
+            ACCOUNT_H,
+        );
         if row.y >= view.y + view.height {
             break;
         }
@@ -1311,12 +1462,24 @@ pub(crate) fn draw_password_picker(
         }
         list.hit(row, action);
         let host = short_host(&account.origin);
-        let domain = if host.is_empty() { &account.origin } else { &host };
+        let domain = if host.is_empty() {
+            &account.origin
+        } else {
+            &host
+        };
         let text_w = (row.width - 20.0).max(0.0);
-        list.label(r(row.x + 10.0, row.y + 3.0, text_w, 20.0),
-            &truncate(&account.username, (text_w / 7.0) as usize), 13.0, pal.text_primary);
-        list.label(r(row.x + 10.0, row.y + 22.0, text_w, 18.0),
-            &truncate(domain, (text_w / 6.0) as usize), 11.5, pal.text_secondary);
+        list.label(
+            r(row.x + 10.0, row.y + 3.0, text_w, 20.0),
+            &truncate(&account.username, (text_w / 7.0) as usize),
+            13.0,
+            pal.text_primary,
+        );
+        list.label(
+            r(row.x + 10.0, row.y + 22.0, text_w, 18.0),
+            &truncate(domain, (text_w / 6.0) as usize),
+            11.5,
+            pal.text_secondary,
+        );
     }
     append_page_view(p, list, view);
 
@@ -1327,7 +1490,12 @@ pub(crate) fn draw_password_picker(
         y += row.height;
         match action {
             Row::Separator => p.separator_h(row.x, row.y + row.height / 2.0, row.width),
-            Row::Item { icon, label, end, action } => draw_item(p, row, icon, label, end, action, false),
+            Row::Item {
+                icon,
+                label,
+                end,
+                action,
+            } => draw_item(p, row, icon, label, end, action, false),
             _ => {}
         }
     }

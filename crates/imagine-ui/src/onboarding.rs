@@ -643,21 +643,9 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
     );
     let lw = (column - 20.0) / 3.0;
     for (i, (layout, title, detail)) in [
-        (
-            LayoutMode::Compact,
-            "Compacte",
-            "Barre flottante",
-        ),
-        (
-            LayoutMode::Horizontal,
-            "Classique",
-            "Onglets en haut",
-        ),
-        (
-            LayoutMode::Vertical,
-            "Verticale",
-            "Barre latérale",
-        ),
+        (LayoutMode::Compact, "Compacte", "Barre flottante"),
+        (LayoutMode::Horizontal, "Classique", "Onglets en haut"),
+        (LayoutMode::Vertical, "Verticale", "Barre latérale"),
     ]
     .into_iter()
     .enumerate()
@@ -670,9 +658,24 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
         preview_theme(p, mini, p.pal);
         match layout {
             LayoutMode::Compact => {
-                p.bordered(r(mini.x + 1.0, mini.y + 1.0, mini.width - 2.0, mini.height - 2.0), p.pal.content_bg, 3.0, p.pal.border);
+                p.bordered(
+                    r(
+                        mini.x + 1.0,
+                        mini.y + 1.0,
+                        mini.width - 2.0,
+                        mini.height - 2.0,
+                    ),
+                    p.pal.content_bg,
+                    3.0,
+                    p.pal.border,
+                );
                 let pw = (mini.width * 0.56).max(16.0);
-                p.bordered(r(mini.x + (mini.width - pw) * 0.5, mini.y + 5.0, pw, 7.0), p.pal.surface, 3.5, p.pal.border_strong);
+                p.bordered(
+                    r(mini.x + (mini.width - pw) * 0.5, mini.y + 5.0, pw, 7.0),
+                    p.pal.surface,
+                    3.5,
+                    p.pal.border_strong,
+                );
             }
             LayoutMode::Horizontal => {
                 p.quad(r(x + 10.0, 393.0, lw - 20.0, 9.0), p.pal.border_strong, 3.0);
@@ -724,9 +727,24 @@ fn draw_preview(p: &mut Painter, rc: Rect, layout: LayoutMode, pal: ThemePalette
         LayoutMode::Compact => {
             let pw = (rc.width - 104.0).clamp(80.0, 190.0);
             let px = rc.x + (rc.width - pw) * 0.5;
-            p.bordered(r(px, y + 10.0, pw, 18.0), pal.surface, 9.0, pal.border_strong);
-            p.bordered(r(px - 22.0, y + 11.0, 16.0, 16.0), pal.surface, 8.0, pal.border);
-            p.bordered(r(px + pw + 6.0, y + 11.0, 16.0, 16.0), pal.surface, 8.0, pal.border);
+            p.bordered(
+                r(px, y + 10.0, pw, 18.0),
+                pal.surface,
+                9.0,
+                pal.border_strong,
+            );
+            p.bordered(
+                r(px - 22.0, y + 11.0, 16.0, 16.0),
+                pal.surface,
+                8.0,
+                pal.border,
+            );
+            p.bordered(
+                r(px + pw + 6.0, y + 11.0, 16.0, 16.0),
+                pal.surface,
+                8.0,
+                pal.border,
+            );
             r(x, y + 28.0, rc.width - 4.0, rc.height - 32.0)
         }
         LayoutMode::Horizontal => {

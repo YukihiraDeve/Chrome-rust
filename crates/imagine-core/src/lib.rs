@@ -1,15 +1,18 @@
 //! Logique métier pure d'Imagine : aucune dépendance OS/GPU.
 
+pub mod catalog;
+pub mod extensions;
 pub mod input;
 pub mod memory;
 pub mod password_site;
 pub mod split;
 pub mod state;
 pub mod types;
+pub mod webextensions;
 
 pub use input::{
-    classify_input, classify_input_with_engine, extract_monogram, extract_origin, split_display_url,
-    DisplayUrl, InputIntent,
+    classify_input, classify_input_with_engine, extract_monogram, extract_origin,
+    split_display_url, DisplayUrl, InputIntent,
 };
 pub use memory::{
     evaluate_memory_policy, evaluate_memory_policy_with_visible, MemoryAction, MemoryPolicy,

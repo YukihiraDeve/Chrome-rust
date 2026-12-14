@@ -7,6 +7,7 @@
 mod app;
 mod compact;
 mod ctxmenu;
+mod extensions;
 mod shortcuts;
 mod split_anim;
 mod tabs;

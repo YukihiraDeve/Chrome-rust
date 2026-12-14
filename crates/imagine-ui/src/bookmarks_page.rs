@@ -15,8 +15,9 @@ use crate::layout::{
 };
 use crate::menu::{bookmark_action, bookmark_label, folder_icon, folder_name};
 use crate::pages::{
-    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_intersection, page_painter,
-    search_field, search_key, small_button, split_page, text_field, PAGE_NAV_BREAKPOINT,
+    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_intersection,
+    page_painter, search_field, search_key, small_button, split_page, text_field,
+    PAGE_NAV_BREAKPOINT,
 };
 use crate::state::{BookmarkDragSurface, PlatformChrome, UiAction};
 
@@ -232,14 +233,15 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
     let (nav, view) = split_page(rc, nav_height);
     let mut sidebar = page_painter(p, input);
     draw_navigation(&mut sidebar, input, nav, compact, &model);
-    out.manager_folder_rects.extend(sidebar.hits.iter().filter_map(|hit| {
-        if let UiAction::SelectBookmarkFolder(id) = hit.action {
-            let rect = page_intersection(hit.rect, nav);
-            (rect.width > 0.0 && rect.height > 0.0).then_some((id, rect))
-        } else {
-            None
-        }
-    }));
+    out.manager_folder_rects
+        .extend(sidebar.hits.iter().filter_map(|hit| {
+            if let UiAction::SelectBookmarkFolder(id) = hit.action {
+                let rect = page_intersection(hit.rect, nav);
+                (rect.width > 0.0 && rect.height > 0.0).then_some((id, rect))
+            } else {
+                None
+            }
+        }));
     append_page_view(p, sidebar, nav);
 
     let mut main = page_painter(p, input);
@@ -485,7 +487,13 @@ fn folder_drop_target(input: &RenderInput<'_>, id: i64, row: Rect) -> bool {
     })
 }
 
-fn draw_folder(p: &mut Painter, input: &RenderInput<'_>, view: Rect, model: &BookmarkView<'_>, out: &mut FrameOutput) {
+fn draw_folder(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    view: Rect,
+    model: &BookmarkView<'_>,
+    out: &mut FrameOutput,
+) {
     if view.width < 18.0 || view.height < 10.0 {
         return;
     }
@@ -1030,7 +1038,10 @@ fn draw_table(
     // Les positions au repos servent au calcul de l'index de dépôt, y compris hors écran.
     let positions = &mut out.manager_bookmark_rects;
     positions.extend(model.bookmarks.iter().enumerate().map(|(i, bookmark)| {
-        (bookmark.id, r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0))
+        (
+            bookmark.id,
+            r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0),
+        )
     }));
     if clip.width == 0.0 || clip.height == 0.0 {
         return;
@@ -1045,15 +1056,24 @@ fn draw_table(
         positions.partition_point(|(_, row)| row.y + row.height <= clip.y)
             ..positions.partition_point(|(_, row)| row.y < bottom)
     };
-    let drag = input.ui.bookmark_drag.as_ref().filter(|drag| drag.surface == BookmarkDragSurface::Manager);
+    let drag = input
+        .ui
+        .bookmark_drag
+        .as_ref()
+        .filter(|drag| drag.surface == BookmarkDragSurface::Manager);
     let mut rows = page_painter(p, input);
-    for (bookmark, &(_, rest)) in model.bookmarks[visible.clone()].iter().zip(&positions[visible]) {
+    for (bookmark, &(_, rest)) in model.bookmarks[visible.clone()]
+        .iter()
+        .zip(&positions[visible])
+    {
         if drag.is_some_and(|drag| drag.bookmark_id == bookmark.id) {
             continue;
         }
         let row = animated_bookmark_rect(input.ui, BookmarkDragSurface::Manager, bookmark.id, rest);
-        if row.y + row.height <= clip.y || row.y >= bottom
-            || row.x + row.width <= clip.x || row.x >= clip.x + clip.width
+        if row.y + row.height <= clip.y
+            || row.y >= bottom
+            || row.x + row.width <= clip.x
+            || row.x >= clip.x + clip.width
         {
             continue;
         }
@@ -1062,13 +1082,20 @@ fn draw_table(
         let check = UiAction::ToggleSelectBookmark(bookmark.id);
         let remove = UiAction::DeleteBookmark(bookmark.id);
         let more = UiAction::OpenBookmarkRowMenu(bookmark.id);
-        let hovered = [&action, &check, &remove, &more].into_iter().any(|a| p.is_hovered(a));
+        let hovered = [&action, &check, &remove, &more]
+            .into_iter()
+            .any(|a| p.is_hovered(a));
         if selected || hovered {
             rows.quad(row, pal.surface_hover, 8.0);
         }
         let cols = TableColumns::new(row, row.height);
         rows.hit(row, action);
-        checkbox(&mut rows, cols.check, if selected { "✓" } else { "" }, check);
+        checkbox(
+            &mut rows,
+            cols.check,
+            if selected { "✓" } else { "" },
+            check,
+        );
         row_text(
             &mut rows,
             row,
@@ -1080,7 +1107,16 @@ fn draw_table(
         let width = cols.more.width / 2.0;
         let remove_rect = r(cols.more.x, row.y, width, row.height);
         let more_rect = r(cols.more.x + width, row.y, width, row.height);
-        rows.icon_button(remove_rect, "×", if hovered { pal.text_primary } else { pal.text_muted }, remove);
+        rows.icon_button(
+            remove_rect,
+            "×",
+            if hovered {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            },
+            remove,
+        );
         rows.icon_button(more_rect, "⋯", pal.text_secondary, more);
     }
     if let Some(slot) = drag.and_then(|drag| bookmark_slot(drag, &out.manager_bookmark_rects)) {

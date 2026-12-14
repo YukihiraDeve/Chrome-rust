@@ -194,8 +194,15 @@ mod tests {
         assert_eq!(z.rect, [2.0, 4.0, 6.0, 8.0]);
         assert_eq!(z.flags, [0, 0, 0, 0]);
         let g = QuadInstance::from_quad(
-            &Quad::rounded(0.0, 0.0, 100.0, 32.0, crate::Color::from_hex(0xFFFFFF), 16.0)
-                .with_glass_rim(),
+            &Quad::rounded(
+                0.0,
+                0.0,
+                100.0,
+                32.0,
+                crate::Color::from_hex(0xFFFFFF),
+                16.0,
+            )
+            .with_glass_rim(),
             1.0,
             false,
         );
@@ -265,11 +272,13 @@ mod tests {
     #[test]
     fn shader_compiles_with_wgpu_when_adapter_available() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            ..Default::default()
-        })) else {
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                ..Default::default()
+            }))
+        else {
             return;
         };
         let Ok((device, _queue)) =

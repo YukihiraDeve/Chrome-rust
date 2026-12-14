@@ -2,24 +2,31 @@
 
 Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
 
-Version du workspace et des paquets documentés **0.3.3**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
+Version du workspace et des paquets documentés **0.5.3**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
 Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.3.3-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
-- **Windows x64.** Lancez `Imagine-0.3.3-windows-x64.exe` directement ou extrayez `Imagine-0.3.3-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.5.3-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.5.3-windows-x64.exe` directement ou extrayez `Imagine-0.5.3-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
 ## Fonctionnalités
 
 - **Premier lancement local.** L’assistant guide l’import, le choix du thème et du moteur de recherche, puis propose d’ouvrir les réglages du navigateur par défaut. Il reste accessible via `imagine://welcome` ou l’option `--onboarding`.
-- **Fenêtres et onglets.** Dispositions horizontale compacte flottante (Liquid Glass avec slider de transparence, onglets auto-masqués révélés au bord haut ou via `Mod+Maj+E`, barre réduite en pastille domaine au défilement), horizontale classique et verticale, **Vue partagée (Split View)** de 2 à 4 panneaux (`2 colonnes`, `2 lignes`, `3 colonnes`, `1 + 2`, `Grille de 4`) avec onglets groupés, glisser-déposer vers les bords, séparateurs redimensionnables aimantés (`⅓`, `½`, `⅔`) et multi-groupes persistés en session, glisser-déposer entre fenêtres, onglets épinglés, fenêtres privées, réouverture des onglets fermés et restauration de session. Le thème suit le système ou se règle manuellement. L’accent et la barre d’outils sont personnalisables.
+- **Fenêtres et onglets.** Dispositions horizontale compacte flottante (Liquid Glass avec slider de transparence, onglets auto-masqués révélés au bord haut ou via `Mod+Maj+E`, barre réduite à une pastille affichant le domaine au défilement ou après trois secondes sans mouvement sur une page web ou en mode Lecture), horizontale classique et verticale, **Vue partagée (Split View)** de 2 à 4 panneaux (`2 colonnes`, `2 lignes`, `3 colonnes`, `1 + 2`, `Grille de 4`) avec onglets groupés, glisser-déposer vers les bords, séparateurs redimensionnables aimantés (`⅓`, `½`, `⅔`) et multi-groupes persistés en session, glisser-déposer entre fenêtres, onglets épinglés, fenêtres privées, réouverture des onglets fermés et restauration de session. En mode compact, un mouvement réaffiche la barre réduite par inactivité. Après un défilement, survolez la pastille pour la déployer. La recherche dans la page et la proposition d’enregistrement du mot de passe apparaissent en bas de la fenêtre. Le thème suit le système ou se règle manuellement. L’accent et la barre d’outils sont personnalisables.
 - **Omnibox.** La barre d’adresse combine les URL, l’historique, les recherches récentes locales et les suggestions Google lorsqu’elles sont activées. Google est le moteur par défaut. Bing, DuckDuckGo, Qwant et Ecosia sont aussi disponibles. Les recherches récentes et les suggestions réseau sont désactivées en fenêtre privée.
 - **Navigation et vidéo.** WebView système pour les sites et les applications Web, recherche dans la page, zoom, impression, outils de développement et mode Lecture pour les articles. L’incrustation vidéo PiP reste visible en changeant d’onglet. Elle se déplace en glissant la vidéo et se redimensionne par les bords ou les coins.
 - **Orthographe.** Le clic droit sur un mot mal orthographié dans un champ Web affiche les suggestions du correcteur du système quand la langue est disponible. Un clic sur une suggestion remplace le mot dans le champ.
 - **Vie privée.** Le bloqueur léger de traceurs et de publicités est activé par défaut. Les paramètres proposent aussi HTTPS, Do Not Track, le blocage des cookies tiers et l’effacement des données de navigation. Les fenêtres privées utilisent le mode privé de la WebView et leurs visites sont exclues de l’historique et de la sauvegarde de session.
 - **Gestionnaires intégrés.** Favoris avec dossiers, recherche et réorganisation, historique SQLite avec recherche plein texte, téléchargements et coffre local chiffré avec ChaCha20-Poly1305. L’import accepte des profils détectés, des favoris HTML, des mots de passe CSV et des fichiers de cookies. Les types de données importables varient selon la source.
+- **Extensions et catalogue intégré.** Trois niveaux d’extensions gérés localement. Les extensions sont totalement désactivées et non modifiables en fenêtre privée, et un stockage illisible passe en lecture seule pour préserver le fichier existant.
+  - **Niveau 1 — Extensions déclaratives (`.imagine-ext`)** : personnalisation sans code (thème, couleur d’accent, mots-clés de recherche HTTPS dans l’Omnibox, masquage d’éléments simples `#id`/`.classe` sur origines HTTPS exactes), validées strictement et persistées dans un stockage dédié du profil normal.
+  - **Niveau 2 — WebExtensions Manifest V3 locales (expérimentales)** : import d’un `manifest.json` local pour les `content_scripts` isolés (JS/CSS locaux) sur origines HTTPS exactes (tous ports HTTPS), avec calcul et revérification d’empreinte SHA-256 avant chargement natif (`WKWebView` sur macOS, `WebView2` sur Windows) et avertissement explicite des fonctionnalités non prises en charge.
+  - **Niveau 3 — Catalogue intégré hors ligne (Imagine Store)** : catalogue embarqué dans Imagine (apparence, recherche, confort) fonctionnant entièrement hors ligne avec vérification d’intégrité SHA-256 à l’inspection et avant écriture, consentement explicite de l’utilisateur pour chaque installation et chaque mise à jour vérifiée livrée avec le navigateur.
+  - **Imports et désinstallation.** Si un import local reprend l’identifiant d’une entrée du catalogue avec un contenu différent, Imagine signale le conflit et conserve l’import. Un ancien manifeste sans provenance doit correspondre exactement au paquet vérifié pour apparaître comme installé. Pour réimporter une WebExtension MV3 de même nom, retirez d’abord la précédente. Imagine vérifie puis supprime sa copie du profil et conserve vos fichiers d’origine. Si la vérification échoue, Imagine conserve la copie et affiche un avertissement. Chaque registre d’extensions passe indépendamment en lecture seule s’il est illisible.
+- **Pages locales.** Les raccourcis, le menu contextuel et les commandes vidéo fonctionnent sur les pages `file:` et `about:blank` lorsque le moteur confirme l’identité du document principal.
+- **Profil de secours Windows.** Si Imagine ne peut pas vérifier les extensions du profil WebView2 normal, les nouveaux onglets non privés utilisent un profil persistant séparé, sans extensions. **Effacer les données** couvre les deux profils persistants.
 - **Mises à jour.** Imagine vérifie les versions au démarrage et depuis **Aide → À propos d’Imagine**. À la demande de l’utilisateur, il récupère le paquet adapté sur les hôtes GitHub autorisés via HTTPS, vérifie son SHA-256 avant la préparation de l’installation et relance l’application après remplacement. Le bundle macOS ou le dossier de l’exécutable Windows doit être accessible en écriture.
 
 ## Pages internes
@@ -32,11 +39,12 @@ Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez l
 | `imagine://history` | Consulter et rechercher les visites, supprimer des entrées |
 | `imagine://passwords` | Gérer le coffre local et importer des mots de passe |
 | `imagine://downloads` | Suivre les téléchargements et ouvrir les fichiers ou leurs dossiers |
+| `imagine://extensions` | Gérer les extensions installées, importer un fichier `.imagine-ext` ou `manifest.json` MV3, parcourir le catalogue intégré et appliquer les mises à jour vérifiées |
 | `imagine://import` | Transférer les données depuis un navigateur détecté ou un fichier |
 | `imagine://memory` | Inspecter la mémoire et le cycle de vie des onglets, les protéger ou les hiberner |
 | `imagine://welcome` | Rouvrir l’assistant de bienvenue |
 
-`imagine://parametres` et `imagine://favoris` sont aussi reconnus.
+`imagine://parametres`, `imagine://favoris`, `imagine://store` et `imagine://catalogue` sont aussi reconnus (`imagine://store` et `imagine://catalogue` ouvrent directement le catalogue intégré).
 
 ## Architecture du workspace
 
@@ -65,7 +73,7 @@ Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS
 - Un onglet inactif peut être bridé au prochain passage du gouverneur. Il devient éligible à l’hibernation temporelle après **120 secondes** par défaut. L’hibernation détruit la WebView et conserve les informations nécessaires pour rouvrir l’onglet, dont l’URL, le titre et le défilement. La passe périodique vérifie aussi la pression mémoire du système toutes les cinq secondes.
 - Le moniteur intégré affiche la mémoire de l’application et de ses sous-processus Web. Il utilise `phys_footprint` sur macOS et `PrivateUsage` sur Windows. La mémoire affichée par onglet est une estimation à partir de la mémoire Web totale.
 - SQLite utilise un cache d’environ 2 Mio. La purge de l’historique au démarrage parcourt les lignes par lots de 1 000, en gardant seulement les identifiants à supprimer du lot. Un checkpoint passif consolide le journal WAL après les imports et à la fermeture.
-- Le rendu crée les éléments graphiques et interactifs des lignes de favoris visibles, tout en conservant la hauteur du défilement et l’ordre de dépôt. La fenêtre choisit le mode d’overlay avant la construction normale de la scène, libère les listes de dessin après soumission et redimensionne les surfaces quand leur taille physique change. Le retrait de la texture étoile se fait indépendamment des caches de texte et du pipeline GPU.
+- Le rendu crée les éléments graphiques et interactifs des lignes de favoris visibles, tout en conservant la hauteur du défilement et l’ordre de dépôt. La fenêtre choisit le mode d’overlay avant la construction normale de la scène, libère les listes de dessin après soumission et redimensionne les surfaces quand leur taille physique change. Chaque surface réutilise les textes déjà mis en page et conserve au maximum 32 emplacements de texte après une purge mémoire. Le retrait de la texture étoile se fait indépendamment des caches de texte et du pipeline GPU.
 
 ## Raccourcis clavier
 
@@ -114,9 +122,10 @@ Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS
 Installez Rust stable avec Cargo et Clippy. Sur macOS, installez les outils en ligne de commande de Xcode. Sur Windows x64, utilisez la chaîne MSVC avec les outils C++ et le SDK Windows.
 
 ```bash
-cargo check --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+cargo check --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release -p imagine-app
 cargo run --release -p imagine-app -- --url https://example.org
 cargo run --release -p imagine-app -- --smoke-test
@@ -153,5 +162,5 @@ Les commandes réutilisent le binaire release de `target/release/` ou le compile
 
 ## CI et publications
 
-- **CI.** Les pushes sur `main` et les pull requests lancent `cargo check`, les tests et Clippy strict sur `macos-latest` et `windows-latest`. Après validation, les binaires release sont disponibles dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
-- **Release.** Faites correspondre le tag `v<version>` à la version du workspace dans `Cargo.toml`. Le workflow reteste les deux plateformes, génère les paquets, vérifie les empreintes et publie le DMG, l’EXE, le ZIP et `SHA256SUMS.txt` sur GitHub Releases. Un lancement manuel sur une branche produit les paquets dans les artefacts du workflow. [Workflow de release](.github/workflows/release.yml)
+- **CI.** Les pushes sur `main` et les pull requests lancent `cargo fmt --all -- --check`, `cargo check`, les tests et Clippy strict, tous avec `--locked` sauf le format, sur `macos-latest` et `windows-latest`. Après validation, les binaires release sont disponibles dans les artefacts `imagine-macos-arm64` et `imagine-windows-x64`. [Workflow CI](.github/workflows/ci.yml)
+- **Release.** Faites correspondre le tag `v<version>` à la version du workspace dans `Cargo.toml`. Le workflow valide d’abord que le tag correspond exactement à la version du workspace, reteste les deux plateformes, génère les paquets, vérifie les empreintes et publie le DMG, l’EXE, le ZIP et `SHA256SUMS.txt` sur GitHub Releases. Un lancement manuel sur une branche produit les paquets dans les artefacts du workflow. [Workflow de release](.github/workflows/release.yml)

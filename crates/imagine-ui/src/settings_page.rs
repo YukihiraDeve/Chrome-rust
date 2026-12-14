@@ -2,7 +2,9 @@
 
 use std::borrow::Cow;
 
-use imagine_core::{InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, ThemeMode, UpdateStatus};
+use imagine_core::{
+    InternalPage, LayoutMode, ResolvedTheme, SearchEngineId, ThemeMode, UpdateStatus,
+};
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, Quad, TextAlign};
 
@@ -129,10 +131,16 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
 
 fn append_settings_view(p: &mut Painter, mut content: Painter, view: Rect) {
     // Les images ne sont pas redimensionnées aux bords de la zone de défilement.
-    p.list.images.extend(std::mem::take(&mut content.list.images).into_iter().filter(|image| {
-        image.x >= view.x && image.x + image.w <= view.x + view.width
-            && image.y >= view.y && image.y + image.h <= view.y + view.height
-    }));
+    p.list.images.extend(
+        std::mem::take(&mut content.list.images)
+            .into_iter()
+            .filter(|image| {
+                image.x >= view.x
+                    && image.x + image.w <= view.x + view.width
+                    && image.y >= view.y
+                    && image.y + image.h <= view.y + view.height
+            }),
+    );
     append_page_view(p, content, view);
 }
 
@@ -254,7 +262,12 @@ fn section_icon(
             ),
             Bookmarks => bookmark_outline(p, rc, color),
             About if rc.height >= 16.0 => p.image(
-                r(rc.x + (rc.width - 16.0) / 2.0, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
+                r(
+                    rc.x + (rc.width - 16.0) / 2.0,
+                    rc.y + (rc.height - 16.0) / 2.0,
+                    16.0,
+                    16.0,
+                ),
                 imagine_gpu::ImageId::Mascot,
             ),
             _ => p.centered(rc, glyph, 15.0, color, FontWeight::Medium),
@@ -371,7 +384,10 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
         Setting::new(
             "Barre de favoris",
             format!("Raccourci : {}", bookmarks_bar_shortcut(input.platform)),
-            Choice(s.bookmarks_bar_mode.label().into(), UiAction::ToggleBookmarksBar),
+            Choice(
+                s.bookmarks_bar_mode.label().into(),
+                UiAction::ToggleBookmarksBar,
+            ),
         )
     };
     let chrome_translucency = || {
@@ -758,7 +774,11 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
         title,
         &fit_label(setting.title, title.width, 13.0),
         13.0,
-        if enabled { pal.text_primary } else { pal.text_muted },
+        if enabled {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        },
         FontWeight::SemiBold,
         TextAlign::Left,
     );
@@ -767,7 +787,11 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
         detail,
         &fit_label(&setting.detail, detail.width, 12.0),
         12.0,
-        if enabled { pal.text_secondary } else { pal.text_muted },
+        if enabled {
+            pal.text_secondary
+        } else {
+            pal.text_muted
+        },
     );
 
     let control = r(
@@ -1013,20 +1037,40 @@ fn preview_window(p: &mut Painter, rc: Rect, theme: ResolvedTheme, layout: Layou
     p.quad(rc, edge, 6.0);
     match layout {
         LayoutMode::Compact => {
-            let content = r(rc.x + 3.0, rc.y + 3.0, (rc.width - 6.0).max(0.0), (rc.height - 6.0).max(0.0));
+            let content = r(
+                rc.x + 3.0,
+                rc.y + 3.0,
+                (rc.width - 6.0).max(0.0),
+                (rc.height - 6.0).max(0.0),
+            );
             p.quad(content, pal.content_bg, 4.0);
             let max_pill_w = (rc.width - 12.0).max(0.0);
-            let pill_w = (rc.width * 0.50).max(14.0_f32.min(max_pill_w)).min(max_pill_w);
+            let pill_w = (rc.width * 0.50)
+                .max(14.0_f32.min(max_pill_w))
+                .min(max_pill_w);
             let pill_h = 7.0_f32.min(rc.height * 0.25);
             if pill_w >= 4.0 && pill_h >= 2.0 {
                 let px = rc.x + (rc.width - pill_w) * 0.5;
                 let py = rc.y + 6.0_f32.min((rc.height - pill_h).max(0.0));
-                p.bordered(r(px, py, pill_w, pill_h), pal.surface, pill_h * 0.5, pal.border_strong);
+                p.bordered(
+                    r(px, py, pill_w, pill_h),
+                    pal.surface,
+                    pill_h * 0.5,
+                    pal.border_strong,
+                );
                 if rc.width >= 48.0 {
                     let dot = 5.0_f32.min(pill_h);
                     let dy = py + (pill_h - dot) * 0.5;
-                    p.quad(r(px - dot - 3.0, dy, dot, dot), pal.border_strong, dot * 0.5);
-                    p.quad(r(px + pill_w + 3.0, dy, dot, dot), pal.border_strong, dot * 0.5);
+                    p.quad(
+                        r(px - dot - 3.0, dy, dot, dot),
+                        pal.border_strong,
+                        dot * 0.5,
+                    );
+                    p.quad(
+                        r(px + pill_w + 3.0, dy, dot, dot),
+                        pal.border_strong,
+                        dot * 0.5,
+                    );
                 }
             }
         }
@@ -1154,7 +1198,10 @@ fn draw_engines(
 fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
     let pal = p.pal;
     let card = inset_x(r(col.x, *y, col.width, 0.0), 16.0);
-    let check = ("Rechercher une mise à jour", Some(UiAction::CheckForUpdates));
+    let check = (
+        "Rechercher une mise à jour",
+        Some(UiAction::CheckForUpdates),
+    );
     let (status, (label, action)) = match update {
         UpdateStatus::Idle => ("Aucune mise à jour signalée.".into(), check),
         UpdateStatus::UpToDate => ("Imagine est à jour.".into(), check),
@@ -1163,7 +1210,10 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
             format!("Mise à jour v{} disponible", update.version).into(),
             ("Mettre à jour", Some(UiAction::InstallUpdate)),
         ),
-        UpdateStatus::Downloading { version, progress_pct } => {
+        UpdateStatus::Downloading {
+            version,
+            progress_pct,
+        } => {
             let mut status = format!("Téléchargement de v{version}…");
             if let Some(pct) = progress_pct {
                 status.push_str(&format!(" {pct} %"));
@@ -1181,7 +1231,8 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
         let line = lines.last_mut().expect("ligne de statut");
         if line.is_empty() {
             line.push_str(word);
-        } else if approx_text_width(line, 12.0) + approx_text_width(word, 12.0) + 7.0 <= card.width {
+        } else if approx_text_width(line, 12.0) + approx_text_width(word, 12.0) + 7.0 <= card.width
+        {
             line.push(' ');
             line.push_str(word);
         } else {
@@ -1209,7 +1260,10 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
         pal.border,
     );
     let logo_w = 48.0_f32.min(card.width);
-    p.image(r(card.x, card.y + 12.0, logo_w, logo_w), imagine_gpu::ImageId::Mascot);
+    p.image(
+        r(card.x, card.y + 12.0, logo_w, logo_w),
+        imagine_gpu::ImageId::Mascot,
+    );
     let text = r(
         card.x + logo_w + 12.0,
         card.y + 10.0,
@@ -1251,15 +1305,31 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
     let label = fit_label(label, update_w, 12.0);
     match action {
         Some(UiAction::InstallUpdate) => {
-            let fill = if p.is_hovered(&UiAction::InstallUpdate) { pal.accent_bright } else { pal.accent };
+            let fill = if p.is_hovered(&UiAction::InstallUpdate) {
+                pal.accent_bright
+            } else {
+                pal.accent
+            };
             p.quad(update_button, fill, 8.0);
-            p.centered(update_button, &label, 12.0, pal.on_accent, FontWeight::SemiBold);
+            p.centered(
+                update_button,
+                &label,
+                12.0,
+                pal.on_accent,
+                FontWeight::SemiBold,
+            );
             p.hit(update_button, UiAction::InstallUpdate);
         }
         Some(action) => small_button(p, update_button, &label, action),
         None => {
             p.bordered(update_button, pal.surface_alt, 8.0, pal.border);
-            p.centered(update_button, &label, 12.0, pal.text_muted, FontWeight::Medium);
+            p.centered(
+                update_button,
+                &label,
+                12.0,
+                pal.text_muted,
+                FontWeight::Medium,
+            );
         }
     }
     *y += card_h;

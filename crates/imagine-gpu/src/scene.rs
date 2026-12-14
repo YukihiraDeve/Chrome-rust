@@ -326,7 +326,9 @@ impl DrawList {
     }
 
     pub fn has_overlay(&self) -> bool {
-        !self.overlay_quads.is_empty() || !self.overlay_images.is_empty() || !self.overlay_texts.is_empty()
+        !self.overlay_quads.is_empty()
+            || !self.overlay_images.is_empty()
+            || !self.overlay_texts.is_empty()
     }
 
     /// Vide la liste en conservant les capacités allouées.
@@ -342,7 +344,8 @@ impl DrawList {
 
     pub fn estimated_bytes(&self) -> usize {
         self.quads.capacity() * std::mem::size_of::<Quad>()
-            + (self.images.capacity() + self.overlay_images.capacity()) * std::mem::size_of::<ImageQuad>()
+            + (self.images.capacity() + self.overlay_images.capacity())
+                * std::mem::size_of::<ImageQuad>()
             + self.texts.capacity() * std::mem::size_of::<TextSpan>()
             + self.overlay_quads.capacity() * std::mem::size_of::<Quad>()
             + self.overlay_texts.capacity() * std::mem::size_of::<TextSpan>()

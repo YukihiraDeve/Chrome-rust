@@ -26,6 +26,14 @@ block2.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys.workspace = true
+webview2-com.workspace = true
+imagine-storage.workspace = true
+windows.workspace = true
+
+# Les objets WKWebExtension exigent le thread principal du processus.
+[[test]]
+name = "webextensions_macos"
+harness = false
 
 [lints]
 workspace = true

@@ -390,7 +390,14 @@ fn release_binary(root: &Path, release: &Path, name: &str) -> Result<PathBuf, St
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         run_command(
             Command::new(cargo)
-                .args(["build", "--release", "-p", "imagine-app", "--target-dir"])
+                .args([
+                    "build",
+                    "--release",
+                    "--locked",
+                    "-p",
+                    "imagine-app",
+                    "--target-dir",
+                ])
                 .arg(root.join("target"))
                 .current_dir(root),
         )?;

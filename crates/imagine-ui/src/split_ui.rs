@@ -129,7 +129,10 @@ pub(crate) fn draw_group_tab(
         icon.with_alpha(alpha),
     );
 
-    let primary_tab = group.panes.get(group.active_pane).copied()
+    let primary_tab = group
+        .panes
+        .get(group.active_pane)
+        .copied()
         .filter(|id| tabs.iter().any(|tab| tab.id == *id))
         .or_else(|| tabs.first().map(|tab| tab.id));
     if let Some(tab) = primary_tab {
@@ -259,14 +262,24 @@ fn rect(split: SplitRect) -> Rect {
 }
 
 fn pane_body_rect(pane: Rect, top: f32) -> Rect {
-    r(pane.x + 1.0, pane.y + top, pane.width - 2.0, pane.height - top - 1.0)
+    r(
+        pane.x + 1.0,
+        pane.y + top,
+        pane.width - 2.0,
+        pane.height - top - 1.0,
+    )
 }
 
 fn touches_split_top(pane: Rect, content: Rect) -> bool {
     pane.y <= content.y + SPLIT_PANE_PAD + 2.0
 }
 
-fn compact_header_offset(input: &RenderInput<'_>, pane: Rect, content: Rect, tabs_anim: f32) -> f32 {
+fn compact_header_offset(
+    input: &RenderInput<'_>,
+    pane: Rect,
+    content: Rect,
+    tabs_anim: f32,
+) -> f32 {
     if !input.browser.settings.compact_tabs_pinned && touches_split_top(pane, content) {
         (TAB_BAR_H - 2.0) * tabs_anim
     } else {
@@ -333,7 +346,11 @@ pub(crate) fn draw_split_view(
         }
 
         if tab.engine == EngineKind::WebView {
-            let top = if out.compact_active { 1.0 } else { SPLIT_PANE_HEADER_H };
+            let top = if out.compact_active {
+                1.0
+            } else {
+                SPLIT_PANE_HEADER_H
+            };
             out.pane_webview_rects.push((id, pane_body_rect(pane, top)));
         } else {
             if out.compact_active {
@@ -360,7 +377,12 @@ pub(crate) fn draw_split_view(
 }
 
 fn pane_header_rect(pane: Rect, offset: f32) -> Rect {
-    r(pane.x, pane.y + offset, pane.width, (pane.height - offset).min(SPLIT_PANE_HEADER_H))
+    r(
+        pane.x,
+        pane.y + offset,
+        pane.width,
+        (pane.height - offset).min(SPLIT_PANE_HEADER_H),
+    )
 }
 
 pub(crate) fn draw_compact_pane_controls(
@@ -371,7 +393,9 @@ pub(crate) fn draw_compact_pane_controls(
 ) {
     for index in 0..out.pane_rects.len() {
         let (id, pane) = out.pane_rects[index];
-        let Some(tab) = input.browser.tab(id) else { continue };
+        let Some(tab) = input.browser.tab(id) else {
+            continue;
+        };
         let offset = compact_header_offset(input, pane, out.content_rect, tabs_anim);
         let header = pane_header_rect(pane, offset);
         draw_pane_controls(
@@ -425,7 +449,15 @@ fn draw_pane_controls(
     } else {
         (QuadIcon::Reload, UiAction::PaneReload(tab.id))
     };
-    pane_bubble(p, input, reload, Some(icon), pal.text_secondary, Some(action), out);
+    pane_bubble(
+        p,
+        input,
+        reload,
+        Some(icon),
+        pal.text_secondary,
+        Some(action),
+        out,
+    );
     pane_bubble(
         p,
         input,
@@ -444,7 +476,8 @@ fn draw_pane_controls(
     if keep_tabs {
         let left = (back.x - 6.0).max(0.0);
         let right = dots.x + dots.width + 6.0;
-        out.compact_hover_keep_rects.push(r(left, 0.0, right - left, bar.y + bar.height + 6.0));
+        out.compact_hover_keep_rects
+            .push(r(left, 0.0, right - left, bar.y + bar.height + 6.0));
     }
 
     let url = split_display_url(&tab.url);
@@ -545,10 +578,18 @@ fn draw_pane_control_bg(
             (pal.shadow.with_alpha(pal.shadow.a * 0.75), 14.0, 4.0),
         )
     } else {
-        let fill = if hovered { pal.surface_hover } else { pal.surface_alt };
+        let fill = if hovered {
+            pal.surface_hover
+        } else {
+            pal.surface_alt
+        };
         Quad::rounded(area.x, area.y, area.width, area.height, fill, radius)
             .with_border(pal.border, 1.0)
-            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * shadow.0), shadow.1, shadow.2)
+            .with_shadow(
+                pal.shadow.with_alpha(pal.shadow.a * shadow.0),
+                shadow.1,
+                shadow.2,
+            )
     };
     p.push_quad(quad);
 }
@@ -616,7 +657,11 @@ fn anchored_panel(anchor: Rect, viewport: Rect, width: f32, height: f32) -> Rect
     let margin = 6.0_f32.min(viewport.width.min(viewport.height) / 4.0);
     let width = width.min(viewport.width - 2.0 * margin);
     let height = height.min(viewport.height - 2.0 * margin);
-    let x = clamp_safe(anchor.x + anchor.width - width, margin, viewport.width - width - margin);
+    let x = clamp_safe(
+        anchor.x + anchor.width - width,
+        margin,
+        viewport.width - width - margin,
+    );
     let below = anchor.y + anchor.height + 5.0;
     let above = anchor.y - height - 5.0;
     let y = if below + height > viewport.height - margin && above >= margin {
@@ -992,7 +1037,11 @@ pub(crate) fn draw_drop_chip(
     let below = y + 12.0 + height <= viewport.y + viewport.height;
     let chip_y = if below { y + 12.0 } else { y - height - 8.0 };
     let chip = r(
-        clamp_safe(x - width / 2.0, viewport.x, viewport.x + viewport.width - width),
+        clamp_safe(
+            x - width / 2.0,
+            viewport.x,
+            viewport.x + viewport.width - width,
+        ),
         clamp_safe(chip_y, viewport.y, viewport.y + viewport.height - height),
         width,
         height,

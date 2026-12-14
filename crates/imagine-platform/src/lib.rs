@@ -22,11 +22,11 @@ pub use floating::{
     window_native_id, CursorMonitor, FloatingBackdrop, FloatingLayer, FloatingRegion,
 };
 pub use memory::{detect_memory_pressure, sample_memory, MemorySnapshot};
-pub use spellcheck::spellcheck_word;
 pub use os_vault::{
     extract_host, os_vault_list_all, os_vault_lookup, os_vault_name, os_vault_save,
     parse_security_output, pick_file_dialog,
 };
+pub use spellcheck::spellcheck_word;
 pub use window::{
     attach_overlay_window, configure_main_window, detach_overlay_window, focus_chrome,
     global_cursor_position, resize_direction, set_overlay_clip_regions, set_window_translucent,

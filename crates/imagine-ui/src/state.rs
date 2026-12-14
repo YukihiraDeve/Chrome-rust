@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 
+use imagine_core::catalog::CatalogItem;
+use imagine_core::extensions::{ExtensionManifest, InstalledExtension};
+use imagine_core::webextensions::WebExtension;
 use imagine_core::{
     AccentColor, BookmarksBarMode, InternalPage, LayoutMode, PipCorner, SearchEngineId,
     SplitDividerKind, SplitEdge, SplitGroupId, SplitLayout, TabId, ThemeMode, UpdateStatus,
@@ -53,6 +56,21 @@ pub enum SettingsSection {
 pub enum BookmarkDragSurface {
     Bar,
     Manager,
+}
+
+/// Onglet actif de la page `imagine://extensions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExtensionsView {
+    #[default]
+    Installed,
+    Catalog,
+}
+
+/// Métadonnées vérifiées lorsqu'un consentement porte sur une entrée du catalogue « Imagine Store ».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCatalogConsent {
+    pub sha256: String,
+    pub updating_from: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,7 +127,10 @@ pub enum UiAction {
     NewTab,
     NewWindow,
     DetachTabToNewWindow(TabId),
-    MoveTabToWindow { tab: TabId, window_key: u32 },
+    MoveTabToWindow {
+        tab: TabId,
+        window_key: u32,
+    },
     OpenUrlInNewWindow(String),
     DragCurrentUrl,
     GoBack,
@@ -154,7 +175,10 @@ pub enum UiAction {
     StopLoading,
     ToggleBookmark,
     DeleteBookmark(i64),
-    OpenBookmark { id: i64, url: String },
+    OpenBookmark {
+        id: i64,
+        url: String,
+    },
     OpenEditBookmarkPopover(i64),
     OpenBookmarkRowMenu(i64),
     DeleteHistoryEntry(i64),
@@ -261,7 +285,10 @@ pub enum UiAction {
     RemovePopoverBookmark,
     TogglePopoverFolderMenu,
     SetPopoverBookmarkFolder(i64),
-    OpenBookmarkBarFolder { folder_id: i64, anchor_x: f32 },
+    OpenBookmarkBarFolder {
+        folder_id: i64,
+        anchor_x: f32,
+    },
     HoverBookmarkSubfolder(i64),
     OpenFolderInTabs(i64),
     OpenFolderInNewWindow(i64),
@@ -305,9 +332,33 @@ pub enum UiAction {
     OpenSplitPopoverFromPane,
     DetachSplitPane(TabId),
     CloseSplitPane(TabId),
-    SplitTabWithActive { tab: TabId, edge: SplitEdge },
-    SplitPickerChooseTab { picker: TabId, chosen: TabId },
+    SplitTabWithActive {
+        tab: TabId,
+        edge: SplitEdge,
+    },
+    SplitPickerChooseTab {
+        picker: TabId,
+        chosen: TabId,
+    },
     SplitPickerFocusInput(TabId),
+    /// Ouvre le sélecteur de fichier d'extension (hors navigation privée).
+    AddExtension,
+    ConfirmExtensionInstall,
+    CancelExtensionInstall,
+    /// Active/désactive l'extension portant cet identifiant.
+    ToggleExtension(String),
+    /// Demande la confirmation de suppression de l'extension `id`.
+    RequestRemoveExtension(String),
+    ConfirmRemoveExtension,
+    CancelRemoveExtension,
+    /// Affiche la page `n` (0-based) de la liste des extensions installées ou du catalogue.
+    ExtensionsPage(usize),
+    /// Affiche la page `n` (0-based) des droits dans la fenêtre de consentement.
+    ExtensionConsentPage(usize),
+    /// Bascule entre les vues `Installées` et `Catalogue` de `imagine://extensions`.
+    SetExtensionsView(ExtensionsView),
+    /// Demande l'installation ou la mise à jour vérifiée de l'extension du catalogue `id`.
+    InstallCatalogExtension(String),
 }
 
 /// Ligne d'un menu contextuel.
@@ -452,6 +503,30 @@ pub struct UiState {
     /// Repli de sécurité si la couche flottante échoue sur WebView.
     pub compact_force_classic: bool,
     pub reduce_transparency: bool,
+    /// Extensions installées (affichées par `imagine://extensions`).
+    pub extensions: Vec<InstalledExtension>,
+    /// WebExtensions MV3 expérimentales, affichées à la suite des extensions Imagine.
+    pub webextensions: Vec<WebExtension>,
+    /// Catalogue intégré hors ligne « Imagine Store ».
+    pub extension_catalog: Vec<CatalogItem>,
+    /// Vue active de `imagine://extensions` (`Installées` ou `Catalogue`).
+    pub extensions_view: ExtensionsView,
+    /// Manifeste lu depuis un fichier ou issu du catalogue, en attente de consentement.
+    pub extension_pending: Option<ExtensionManifest>,
+    /// Métadonnées du catalogue associées à `extension_pending`, le cas échéant.
+    pub extension_pending_catalog: Option<PendingCatalogConsent>,
+    /// Paquet MV3 vérifié en attente de consentement, exclusif de `extension_pending`.
+    pub webextension_pending: Option<WebExtension>,
+    /// Message de statut ou d'erreur de la dernière opération sur les extensions.
+    pub extension_status: Option<String>,
+    /// Identifiant d'extension dont la suppression attend une confirmation.
+    pub extension_pending_remove: Option<String>,
+    /// Fenêtre privée : aucune extension, aucune modification.
+    pub extension_private: bool,
+    /// Page courante (0-based) de la liste des extensions ; bornée au rendu.
+    pub extensions_page: usize,
+    /// Page courante (0-based) des droits du consentement ; bornée au rendu.
+    pub extension_consent_page: usize,
 }
 
 impl Default for UiState {
@@ -542,6 +617,18 @@ impl Default for UiState {
             compact_pill_anim: 0.0,
             compact_force_classic: false,
             reduce_transparency: false,
+            extensions: Vec::new(),
+            webextensions: Vec::new(),
+            extension_catalog: Vec::new(),
+            extensions_view: ExtensionsView::Installed,
+            extension_pending: None,
+            extension_pending_catalog: None,
+            webextension_pending: None,
+            extension_status: None,
+            extension_pending_remove: None,
+            extension_private: false,
+            extensions_page: 0,
+            extension_consent_page: 0,
         }
     }
 }
@@ -604,11 +691,23 @@ impl UiState {
                 self.open_bookmark_subfolder = Some(id);
             }
             Some(
-                UiAction::NoOp | UiAction::ToggleMenu | UiAction::NewTab | UiAction::NewWindow
-                | UiAction::NewPrivateWindow | UiAction::OpenInternalPage(InternalPage::Downloads | InternalPage::Settings)
-                | UiAction::ZoomIn | UiAction::ZoomOut | UiAction::ResetZoom | UiAction::ToggleWindowFullscreen
-                | UiAction::PrintPage | UiAction::OpenFindInPage | UiAction::OpenCustomize
-                | UiAction::ToggleCompactTabsPinned | UiAction::QuitApp,
+                UiAction::NoOp
+                | UiAction::ToggleMenu
+                | UiAction::NewTab
+                | UiAction::NewWindow
+                | UiAction::NewPrivateWindow
+                | UiAction::OpenInternalPage(
+                    InternalPage::Downloads | InternalPage::Settings | InternalPage::Extensions,
+                )
+                | UiAction::ZoomIn
+                | UiAction::ZoomOut
+                | UiAction::ResetZoom
+                | UiAction::ToggleWindowFullscreen
+                | UiAction::PrintPage
+                | UiAction::OpenFindInPage
+                | UiAction::OpenCustomize
+                | UiAction::ToggleCompactTabsPinned
+                | UiAction::QuitApp,
             ) if self.menu_open => {
                 self.active_submenu = None;
             }
@@ -701,7 +800,10 @@ impl UiState {
         self.omnibox_cursor = self.omnibox_cursor.min(self.char_count());
         let chars: Vec<char> = self.omnibox_input.chars().collect();
         let start = word_start(&chars[..self.omnibox_cursor]);
-        let (a, b) = (byte_index(&self.omnibox_input, start), byte_index(&self.omnibox_input, self.omnibox_cursor));
+        let (a, b) = (
+            byte_index(&self.omnibox_input, start),
+            byte_index(&self.omnibox_input, self.omnibox_cursor),
+        );
         self.omnibox_input.replace_range(a..b, "");
         self.omnibox_cursor = start;
         self.edited();
@@ -794,7 +896,9 @@ impl UiState {
     }
 
     pub fn omnibox_selected_target(&self) -> Option<String> {
-        self.omnibox_suggestions.get(self.omnibox_selected).map(|s| s.target_url.clone())
+        self.omnibox_suggestions
+            .get(self.omnibox_selected)
+            .map(|s| s.target_url.clone())
     }
 
     pub fn open_add_shortcut(&mut self) {
@@ -875,7 +979,11 @@ impl UiState {
         self.add_password_origin = clean(default_origin);
         self.add_password_user.clear();
         self.add_password_secret.clear();
-        self.add_password_field = if self.add_password_origin.is_empty() { 0 } else { 1 };
+        self.add_password_field = if self.add_password_origin.is_empty() {
+            0
+        } else {
+            1
+        };
     }
 
     pub fn close_add_password(&mut self) {

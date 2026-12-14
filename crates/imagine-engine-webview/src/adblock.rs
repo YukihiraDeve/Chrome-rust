@@ -85,7 +85,17 @@ if (typeof origOpen === 'function') {
     };
 }
 if (window.top !== window) return;
-const P = o => { try { window.ipc.postMessage(JSON.stringify(o)); } catch (e) {} };
+// Le script ne choisit que le canal ; l'URL et le cadre émetteur sont établis par le moteur.
+// wry perd les documents file: ; sur macOS, le canal natif imagineMain prouve le cadre principal ;
+// sous WebView2, le même postMessage est reçu par l'écoute native du document principal.
+const H = /^https?:$/.test(location.protocol);
+const B = location.protocol === 'about:' && location.pathname === 'blank';
+const F = location.protocol === 'file:';
+const N = F || B ? window.webkit?.messageHandlers?.imagineMain : null;
+// Commandes d'interface acheminables : http(s), canal natif WKWebView, ou about:blank et file:
+// sous WebView2. Ailleurs (data:, blob:…) rien n'est autorisé : on n'avale pas l'événement.
+const R = H || !!N || ((B || F) && !!window.chrome?.webview);
+const P = o => { try { const s = JSON.stringify(o); if (N) N.postMessage(s); else window.ipc.postMessage(s); } catch (e) {} };
 window.addEventListener('pointerdown', () => P({type:'pane_focus'}), {capture:true, passive:true});
 var lfs=null,fs=function(v){var a=typeof v==='boolean'?v:!!(document.fullscreenElement||document.webkitFullscreenElement);if(a!==lfs){lfs=a;P({type:'fullscreen',active:a})}};
 ['fullscreenchange','webkitfullscreenchange'].forEach(n=>document.addEventListener(n,()=>fs(),true));
@@ -681,7 +691,7 @@ document.addEventListener('click', e => {
     const button = e.composedPath()[0]?.closest?.('button,[role=button]');
     if (button && button.type !== 'reset') captureCredentials(findPassword(button.form || button.closest('form')));
 }, true);
-window.addEventListener('keydown',function(e){try{var k=e.key;if(!k)return;var l=k.length===1?k.toLowerCase():k,m=e.metaKey,c=e.ctrlKey,s=e.shiftKey,a=e.altKey,x=m||c,h=false,q=true;
+window.addEventListener('keydown',function(e){try{var k=e.key;if(!k||!e.isTrusted||!R)return;var l=k.length===1?k.toLowerCase():k,m=e.metaKey,c=e.ctrlKey,s=e.shiftKey,a=e.altKey,x=m||c,h=false,q=true;
 if(k==='F5'||k==='F6'||k==='F12')h=true;
 else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
@@ -788,7 +798,8 @@ window.addEventListener('pointerdown',function(){
 },true);
 window.addEventListener('contextmenu',function(e){
     window.__imagineSpellTarget = null;
-    if (e.shiftKey) return;
+    // Sans canal autorisé, le menu natif du moteur reste disponible.
+    if (e.shiftKey || !R) return;
     e.preventDefault();
     const t = e.composedPath()[0];
     const link = t?.closest?.('a[href]')?.href || null;
@@ -902,7 +913,9 @@ mod tests {
 
     #[test]
     fn pane_focus_listener_is_passive_and_scoped_to_the_main_frame() {
-        let (before, main_frame) = BASE_SCRIPT.split_once("if (window.top !== window) return;").unwrap();
+        let (before, main_frame) = BASE_SCRIPT
+            .split_once("if (window.top !== window) return;")
+            .unwrap();
         assert!(!before.contains("pane_focus"));
         assert!(main_frame.contains(
             "window.addEventListener('pointerdown', () => P({type:'pane_focus'}), {capture:true, passive:true})"
@@ -918,7 +931,9 @@ mod tests {
 
     #[test]
     fn pip_bridge_and_video_presence_are_scoped_to_the_top_frame() {
-        let (_, guarded) = BASE_SCRIPT.split_once("if (window === window.top) {").unwrap();
+        let (_, guarded) = BASE_SCRIPT
+            .split_once("if (window === window.top) {")
+            .unwrap();
         let (pip, _) = guarded.split_once("\n}\nconst dirtyFields").unwrap();
         for hook in [
             "P({type: 'video', present})",
@@ -937,10 +952,14 @@ mod tests {
         assert!(guards.contains("if (pipVideo) exit();\n            else pipAction('exit');"));
         assert!(guards.contains("if (rejectShadowVideo(video)) return;"));
 
-        let (_, rejection) = BASE_SCRIPT.split_once("function rejectShadowVideo(video)").unwrap();
+        let (_, rejection) = BASE_SCRIPT
+            .split_once("function rejectShadowVideo(video)")
+            .unwrap();
         let (rejection, enter) = rejection.split_once("function enter(video)").unwrap();
         assert!(rejection.contains("if (video.getRootNode() !== document) {\n            exit();\n            pipAction('unavailable');"));
-        assert!(enter.trim_start().starts_with("{\n        if (rejectShadowVideo(video)) return false;"));
+        assert!(enter
+            .trim_start()
+            .starts_with("{\n        if (rejectShadowVideo(video)) return false;"));
     }
 
     #[test]
@@ -1023,15 +1042,25 @@ try {
             .spawn()
             .expect("Node.js is required for the jsdom test");
         let script = serde_json::to_string(&build_init_script(false)).unwrap();
-        writeln!(child.stdin.take().unwrap(), "const initScript = {script};\n{test}").unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "const initScript = {script};\n{test}"
+        )
+        .unwrap();
         let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
     fn floating_pip_uses_rounded_video_and_a_removable_control_frame() {
         let script = build_init_script(true);
-        let (_, video_style) = script.split_once(r#"video[data-imagine-pip-video="1"] {"#).unwrap();
+        let (_, video_style) = script
+            .split_once(r#"video[data-imagine-pip-video="1"] {"#)
+            .unwrap();
         let (video_style, rest) = video_style.split_once('}').unwrap();
         for rule in [
             "border-radius: 12px !important;",
@@ -1046,7 +1075,9 @@ try {
         ] {
             assert!(video_style.contains(rule));
         }
-        let (_, host_style) = rest.split_once(r#"div[data-imagine-pip-host="1"] {"#).unwrap();
+        let (_, host_style) = rest
+            .split_once(r#"div[data-imagine-pip-host="1"] {"#)
+            .unwrap();
         let (host_style, _) = host_style.split_once('}').unwrap();
         for rule in [
             "border-radius: 12px;",
@@ -1063,7 +1094,9 @@ try {
 
     #[test]
     fn floating_pip_has_captured_drag_and_eight_resize_handles() {
-        let (_, overlay) = BASE_SCRIPT.split_once("const shadow = host.attachShadow({mode: 'closed'});").unwrap();
+        let (_, overlay) = BASE_SCRIPT
+            .split_once("const shadow = host.attachShadow({mode: 'closed'});")
+            .unwrap();
         let (overlay, _) = overlay.split_once("function exit()").unwrap();
         for feature in [
             "bindGesture(dragSurface, 'move');",
@@ -1112,11 +1145,56 @@ try {
     }
 
     #[test]
+    fn synthetic_keydown_never_reaches_browser_shortcuts() {
+        assert!(BASE_SCRIPT.contains("if(!k||!e.isTrusted||!R)return;"));
+    }
+
+    #[test]
+    fn ui_commands_use_the_native_main_frame_channel_only_for_file_and_about_blank() {
+        let (_, main_frame) = BASE_SCRIPT
+            .split_once("if (window.top !== window) return;")
+            .unwrap();
+        let (routing, _) = main_frame
+            .split_once("window.addEventListener('pointerdown'")
+            .unwrap();
+        // Canal natif réservé à file: et about:blank ; http(s) reste sur le canal wry.
+        assert!(routing.contains("const H = /^https?:$/.test(location.protocol);"));
+        assert!(routing.contains(
+            "const B = location.protocol === 'about:' && location.pathname === 'blank';"
+        ));
+        assert!(routing.contains("const F = location.protocol === 'file:';"));
+        assert!(routing
+            .contains("const N = F || B ? window.webkit?.messageHandlers?.imagineMain : null;"));
+        assert!(routing.contains("if (N) N.postMessage(s); else window.ipc.postMessage(s);"));
+        // WebView2 : file: et about:blank seulement si chrome.webview existe (canal natif ou wry).
+        assert!(routing.contains("const R = H || !!N || ((B || F) && !!window.chrome?.webview);"));
+        // Aucune URL ni origine déclarée par le script : seul le moteur décrit l'émetteur.
+        assert!(!routing.contains("location.href") && !routing.contains("origin"));
+        // Sans canal autorisé, ni raccourci ni menu contextuel n'est avalé.
+        let (_, keydown) = BASE_SCRIPT
+            .split_once("window.addEventListener('keydown',function(e)")
+            .unwrap();
+        let guard = keydown.find("if(!k||!e.isTrusted||!R)return;").unwrap();
+        assert!(guard < keydown.find("preventDefault").unwrap());
+        let (_, menu) = BASE_SCRIPT
+            .split_once("window.addEventListener('contextmenu',function(e){")
+            .unwrap();
+        let guard = menu.find("if (e.shiftKey || !R) return;").unwrap();
+        assert!(guard < menu.find("e.preventDefault();").unwrap());
+        assert!(routing.contains(&format!(
+            "messageHandlers?.{} : null;",
+            crate::NATIVE_IPC_HANDLER
+        )));
+    }
+
+    #[test]
     fn forwards_devtools_shortcuts() {
         assert!(BASE_SCRIPT.contains("if(k==='F5'||k==='F6'||k==='F12')h=true;"));
         assert!(BASE_SCRIPT.contains("['KeyI','KeyJ','KeyC'].includes(e.code)"));
         assert!(BASE_SCRIPT.contains("((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true"));
-        assert!(BASE_SCRIPT.contains("P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})"));
+        assert!(
+            BASE_SCRIPT.contains("P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})")
+        );
     }
 
     #[test]

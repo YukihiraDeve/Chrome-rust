@@ -15,6 +15,8 @@ const TRIM_INTERVAL_FRAMES: u64 = 64;
 /// Capacité (en instances) au-delà de laquelle `trim_memory` libère le buffer.
 const MAX_RETAINED_INSTANCES: u64 = 4096;
 const MIN_INSTANCES: u64 = 256;
+/// Nombre d'emplacements texte conservés par surface après `trim_memory`.
+const MAX_RETAINED_TEXT_SLOTS: usize = 32;
 
 #[cfg(target_os = "windows")]
 const UI_SANS_SERIF_CANDIDATES: &[&str] = &["Segoe UI"];
@@ -64,8 +66,109 @@ pub struct GpuSurface {
     pub overlay_text_renderer: TextRenderer,
     pub frame_count: u64,
     pub transparent: bool,
+    /// Buffers texte façonnés, propres à la surface pour ne pas être invalidés
+    /// par les listes des autres fenêtres ou couches rendues dans la même frame.
+    text_slots: Vec<TextSlot>,
     // La fenêtre doit être détruite après la surface (ordre des champs).
     owner: SurfaceOwner,
+}
+
+/// Buffer cosmic-text et entrées de son dernier façonnage.
+///
+/// `Buffer::set_text` jette toujours le façonnage existant ; on ne l'appelle donc
+/// que si le texte, la graisse ou l'alignement changent. Métriques, taille, retour
+/// à la ligne et hinting passent par des setters qui ne relancent la mise en page
+/// que lorsque leur valeur change.
+struct TextSlot {
+    buffer: Buffer,
+    text: String,
+    /// `None` tant que le buffer n'a jamais reçu de texte.
+    style: Option<(FontWeight, TextAlign)>,
+}
+
+impl TextSlot {
+    fn new(font_system: &mut FontSystem) -> Self {
+        Self {
+            buffer: Buffer::new(font_system, Metrics::new(14.0, 18.0)),
+            text: String::new(),
+            style: None,
+        }
+    }
+
+    /// Met le buffer à jour pour `span` ; renvoie `true` si le texte a été refaçonné.
+    fn update(
+        &mut self,
+        font_system: &mut FontSystem,
+        span: &TextSpan,
+        scale: f32,
+        hinting: Hinting,
+    ) -> bool {
+        let buf = &mut self.buffer;
+        let size = (span.size * scale).max(1.0);
+        let lh = (span.line_height * scale).max(size);
+        buf.set_metrics(Metrics::new(size, lh));
+        buf.set_hinting(hinting);
+        buf.set_wrap(if span.single_line {
+            Wrap::None
+        } else {
+            Wrap::WordOrGlyph
+        });
+        buf.set_size(Some(span.max_width * scale), Some(span.max_height * scale));
+        let style = Some((span.weight, span.align));
+        let reshape = self.style != style || self.text != span.text;
+        if reshape {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight(span.weight.value()));
+            let align = match span.align {
+                TextAlign::Left => None,
+                TextAlign::Center => Some(glyphon::cosmic_text::Align::Center),
+                TextAlign::Right => Some(glyphon::cosmic_text::Align::Right),
+            };
+            buf.set_text(&span.text, &attrs, Shaping::Advanced, align);
+            self.text.clear();
+            self.text.push_str(&span.text);
+            self.style = style;
+        }
+        buf.shape_until_scroll(font_system, false);
+        reshape
+    }
+}
+
+/// Prépare un emplacement par span (base puis overlay) ; renvoie le nombre de spans refaçonnés.
+fn prepare_text_slots(
+    font_system: &mut FontSystem,
+    slots: &mut Vec<TextSlot>,
+    list: &DrawList,
+    scale: f32,
+) -> usize {
+    let total = list.texts.len() + list.overlay_texts.len();
+    while slots.len() < total {
+        slots.push(TextSlot::new(font_system));
+    }
+    let hinting = if scale < 2.0 {
+        Hinting::Enabled
+    } else {
+        Hinting::Disabled
+    };
+    let spans = list.texts.iter().chain(list.overlay_texts.iter());
+    let mut reshaped = 0;
+    for (span, slot) in spans.zip(slots.iter_mut()) {
+        reshaped += usize::from(slot.update(font_system, span, scale, hinting));
+    }
+    reshaped
+}
+
+/// Purge périodique : retire les emplacements excédentaires hors écran sans
+/// jamais toucher aux `active` emplacements en cours d'usage, ni réallouer.
+fn truncate_idle_text_slots(slots: &mut Vec<TextSlot>, active: usize) {
+    slots.truncate(active.max(MAX_RETAINED_TEXT_SLOTS));
+}
+
+/// Purge sous pression mémoire : limite stricte et capacité libérée.
+fn trim_text_slots(slots: &mut Vec<TextSlot>) {
+    slots.truncate(MAX_RETAINED_TEXT_SLOTS);
+    slots.shrink_to_fit();
 }
 
 pub struct GpuContext {
@@ -81,7 +184,6 @@ pub struct GpuContext {
     instance_buffer: Option<wgpu::Buffer>,
     instance_capacity: u64,
     scratch_instances: Vec<QuadInstance>,
-    scratch_buffers: Vec<Buffer>,
 }
 
 fn backends() -> wgpu::Backends {
@@ -264,7 +366,6 @@ impl GpuContext {
             instance_buffer: None,
             instance_capacity: 0,
             scratch_instances: Vec::new(),
-            scratch_buffers: Vec::new(),
         };
         let size = window.inner_size();
         let gs = ctx.build_surface(
@@ -315,12 +416,11 @@ impl GpuContext {
         // SAFETY: garanti par la précondition de la fonction ; la surface est détruite
         // avant les handles natifs détenus par l'appelant.
         let surface = unsafe {
-            self.instance.create_surface_unsafe(
-                wgpu::SurfaceTargetUnsafe::RawHandle {
+            self.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(raw_display),
                     raw_window_handle: raw_window,
-                },
-            )
+                })
         }
         .map_err(|e| GpuError::CreateSurface(e.to_string()))?;
         self.build_surface(
@@ -407,13 +507,15 @@ impl GpuContext {
             overlay_text_renderer,
             frame_count: 0,
             transparent,
+            text_slots: Vec::new(),
             owner,
         })
     }
 
     /// Redimensionne uniquement lorsque la taille physique change, en ignorant les tailles nulles.
     pub fn resize_surface(&self, surface: &mut GpuSurface, width: u32, height: u32) {
-        if width == 0 || height == 0
+        if width == 0
+            || height == 0
             || (width == surface.config.width && height == surface.config.height)
         {
             return;
@@ -475,42 +577,6 @@ impl GpuContext {
         self.instance_capacity = cap;
     }
 
-    fn prepare_text_buffers(&mut self, list: &DrawList, scale: f32) {
-        let total = list.texts.len() + list.overlay_texts.len();
-        while self.scratch_buffers.len() < total {
-            self.scratch_buffers
-                .push(Buffer::new(&mut self.font_system, Metrics::new(14.0, 18.0)));
-        }
-        let hinting = if scale < 2.0 {
-            Hinting::Enabled
-        } else {
-            Hinting::Disabled
-        };
-        let spans = list.texts.iter().chain(list.overlay_texts.iter());
-        for (span, buf) in spans.zip(self.scratch_buffers.iter_mut()) {
-            let size = (span.size * scale).max(1.0);
-            let lh = (span.line_height * scale).max(size);
-            buf.set_metrics(Metrics::new(size, lh));
-            buf.set_hinting(hinting);
-            buf.set_wrap(if span.single_line {
-                Wrap::None
-            } else {
-                Wrap::WordOrGlyph
-            });
-            buf.set_size(Some(span.max_width * scale), Some(span.max_height * scale));
-            let attrs = Attrs::new()
-                .family(Family::SansSerif)
-                .weight(Weight(span.weight.value()));
-            let align = match span.align {
-                TextAlign::Left => None,
-                TextAlign::Center => Some(glyphon::cosmic_text::Align::Center),
-                TextAlign::Right => Some(glyphon::cosmic_text::Align::Right),
-            };
-            buf.set_text(&span.text, &attrs, Shaping::Advanced, align);
-            buf.shape_until_scroll(&mut self.font_system, false);
-        }
-    }
-
     pub fn render(
         &mut self,
         surface: &mut GpuSurface,
@@ -536,8 +602,12 @@ impl GpuContext {
                 drop(acquired);
                 surface.surface.configure(&self.device, &surface.config);
                 match surface.surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f)
-                        if (f.texture.width(), f.texture.height()) == (w, h) => f,
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f)
+                        if (f.texture.width(), f.texture.height()) == (w, h) =>
+                    {
+                        f
+                    }
                     _ => return Ok(()),
                 }
             }
@@ -601,7 +671,7 @@ impl GpuContext {
         }
 
         // Texte.
-        self.prepare_text_buffers(list, scale);
+        prepare_text_slots(&mut self.font_system, &mut surface.text_slots, list, scale);
         surface.viewport.update(
             &self.queue,
             Resolution {
@@ -633,8 +703,8 @@ impl GpuContext {
                 &surface.viewport,
                 list.texts
                     .iter()
-                    .zip(self.scratch_buffers[..base_text_count].iter())
-                    .map(|(span, buffer)| area(span, buffer, scale)),
+                    .zip(surface.text_slots[..base_text_count].iter())
+                    .map(|(span, slot)| area(span, &slot.buffer, scale)),
                 &mut self.swash_cache,
             )
             .map_err(|e| GpuError::TextPrepare(e.to_string()))?;
@@ -649,8 +719,8 @@ impl GpuContext {
                     &surface.viewport,
                     list.overlay_texts
                         .iter()
-                        .zip(self.scratch_buffers[base_text_count..total_texts].iter())
-                        .map(|(span, buffer)| area(span, buffer, scale)),
+                        .zip(surface.text_slots[base_text_count..total_texts].iter())
+                        .map(|(span, slot)| area(span, &slot.buffer, scale)),
                     &mut self.swash_cache,
                 )
                 .map_err(|e| GpuError::TextPrepare(e.to_string()))?;
@@ -714,12 +784,20 @@ impl GpuContext {
             if !list.images.is_empty() {
                 // Soumet la couche de base avant de réécrire le buffer d'instances partagé.
                 self.queue.submit(Some(encoder.finish()));
-                encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("imagine overlay frame"),
-                });
+                encoder = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("imagine overlay frame"),
+                    });
             }
             if let Some(pipeline) = self.image_pipeline.as_deref_mut() {
-                pipeline.prepare(&self.device, &self.queue, &list.overlay_images, scale, [w, h]);
+                pipeline.prepare(
+                    &self.device,
+                    &self.queue,
+                    &list.overlay_images,
+                    scale,
+                    [w, h],
+                );
             }
         }
         if overlay_count > 0 || overlay_images || overlay_texts {
@@ -767,14 +845,16 @@ impl GpuContext {
         surface.frame_count += 1;
         if surface.frame_count.is_multiple_of(TRIM_INTERVAL_FRAMES) {
             surface.atlas.trim();
+            truncate_idle_text_slots(&mut surface.text_slots, total_texts);
         }
         text_result
     }
 
-    /// Libère la mémoire non essentielle (atlas, buffers scratch).
+    /// Libère la mémoire non essentielle (atlas, buffers scratch, emplacements texte).
     pub fn trim_memory(&mut self, surfaces: &mut [&mut GpuSurface]) {
         for s in surfaces.iter_mut() {
             s.atlas.trim();
+            trim_text_slots(&mut s.text_slots);
         }
         if self.instance_capacity > MAX_RETAINED_INSTANCES {
             self.instance_buffer = None;
@@ -784,8 +864,6 @@ impl GpuContext {
             self.scratch_instances = Vec::new();
         }
         self.swash_cache = SwashCache::new();
-        self.scratch_buffers.truncate(32);
-        self.scratch_buffers.shrink_to_fit();
     }
 
     /// Largeur du texte en pixels logiques (une ligne, sans retour automatique).
@@ -910,5 +988,241 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn sample_list() -> DrawList {
+        let span = |y: f32, text: &str| {
+            TextSpan::new(8.0, y, 180.0, 40.0, text, 13.0, Color::from_hex(0x202020))
+        };
+        DrawList {
+            texts: vec![
+                span(0.0, "Nouvel onglet"),
+                span(20.0, "Rechercher ou saisir une adresse").with_weight(FontWeight::Medium),
+                span(40.0, "Un texte assez long pour passer sur plusieurs lignes")
+                    .multiline()
+                    .with_align(TextAlign::Center),
+            ],
+            overlay_texts: vec![span(60.0, "Favoris").with_align(TextAlign::Right)],
+            ..DrawList::default()
+        }
+    }
+
+    /// Mise en page complète et observable de chaque emplacement utilisé par `list`.
+    fn layouts(slots: &[TextSlot], list: &DrawList) -> Vec<String> {
+        let used = list.texts.len() + list.overlay_texts.len();
+        slots[..used]
+            .iter()
+            .map(|slot| {
+                slot.buffer
+                    .layout_runs()
+                    .map(|run| {
+                        format!(
+                            "{} {} {} {} {} {:?}",
+                            run.line_i,
+                            run.line_y,
+                            run.line_top,
+                            run.line_height,
+                            run.line_w,
+                            run.glyphs
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .collect()
+    }
+
+    /// Mise en page obtenue avec des buffers neufs (comportement sans cache).
+    fn fresh_layouts(font_system: &mut FontSystem, list: &DrawList, scale: f32) -> Vec<String> {
+        let mut slots = Vec::new();
+        prepare_text_slots(font_system, &mut slots, list, scale);
+        layouts(&slots, list)
+    }
+
+    #[test]
+    fn text_slots_skip_reshaping_unchanged_spans() {
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        let list = sample_list();
+        assert_eq!(prepare_text_slots(&mut fs, &mut slots, &list, 2.0), 4);
+        let first = layouts(&slots, &list);
+        assert!(first.iter().all(|layout| layout.contains("glyph_id")));
+
+        // Frames stables (survol, animation, curseur) : aucun refaçonnage.
+        let reshaped: usize = (0..120)
+            .map(|_| prepare_text_slots(&mut fs, &mut slots, &list, 2.0))
+            .sum();
+        assert_eq!(reshaped, 0, "120 frames × 4 spans auraient été refaçonnés");
+        assert_eq!(layouts(&slots, &list), first);
+
+        // Seul le span modifié est refaçonné.
+        let mut edited = list.clone();
+        edited.overlay_texts[0].text.push_str(" et historique");
+        assert_eq!(prepare_text_slots(&mut fs, &mut slots, &edited, 2.0), 1);
+        assert_eq!(
+            layouts(&slots, &edited),
+            fresh_layouts(&mut fs, &edited, 2.0)
+        );
+    }
+
+    #[test]
+    fn text_slots_match_fresh_layout_after_every_change() {
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        let base = sample_list();
+        prepare_text_slots(&mut fs, &mut slots, &base, 1.0);
+
+        type Change = fn(&mut DrawList, &mut f32);
+        let changes: [(&str, Change, usize); 11] = [
+            ("dpi 1.0 → 1.25", |_, s| *s = 1.25, 0),
+            ("dpi 1.25 → 2.0 (hinting)", |_, s| *s = 2.0, 0),
+            ("taille de police", |l, _| l.texts[0].size = 15.0, 0),
+            ("interligne", |l, _| l.texts[2].line_height = 24.0, 0),
+            ("largeur max", |l, _| l.texts[2].max_width = 90.0, 0),
+            ("hauteur max", |l, _| l.texts[2].max_height = 18.0, 0),
+            (
+                "retour à la ligne",
+                |l, _| l.texts[1].single_line = false,
+                0,
+            ),
+            ("graisse", |l, _| l.texts[0].weight = FontWeight::Bold, 1),
+            (
+                "alignement",
+                |l, _| l.overlay_texts[0].align = TextAlign::Left,
+                1,
+            ),
+            ("texte", |l, _| l.texts[1].text = "Paramètres".into(), 1),
+            ("texte vide", |l, _| l.texts[0].text.clear(), 1),
+        ];
+        let mut list = base;
+        let mut scale = 1.0;
+        for (name, change, expected_reshapes) in changes {
+            change(&mut list, &mut scale);
+            let reshaped = prepare_text_slots(&mut fs, &mut slots, &list, scale);
+            assert_eq!(reshaped, expected_reshapes, "{name}");
+            assert_eq!(
+                layouts(&slots, &list),
+                fresh_layouts(&mut fs, &list, scale),
+                "{name}"
+            );
+        }
+
+        // Index décalés (span retiré puis réinséré) : chaque emplacement suit son nouveau span.
+        let removed = list.texts.remove(0);
+        prepare_text_slots(&mut fs, &mut slots, &list, scale);
+        assert_eq!(layouts(&slots, &list), fresh_layouts(&mut fs, &list, scale));
+        list.texts.insert(0, removed);
+        prepare_text_slots(&mut fs, &mut slots, &list, scale);
+        assert_eq!(layouts(&slots, &list), fresh_layouts(&mut fs, &list, scale));
+    }
+
+    #[test]
+    fn text_slots_are_isolated_per_surface() {
+        let mut fs = FontSystem::new();
+        let main = sample_list();
+        let overlay = DrawList {
+            overlay_texts: vec![TextSpan::new(
+                0.0,
+                0.0,
+                120.0,
+                20.0,
+                "Menu",
+                12.0,
+                Color::TRANSPARENT,
+            )],
+            ..DrawList::default()
+        };
+        // Avant : 10 frames × 5 spans = 50 façonnages. Un jeu d'emplacements partagé
+        // entre surfaces refaçonnerait l'emplacement 0 à chaque alternance : 5 + 9 × 2.
+        let mut shared = Vec::new();
+        let shared_work: usize = (0..10)
+            .map(|_| {
+                prepare_text_slots(&mut fs, &mut shared, &main, 1.0)
+                    + prepare_text_slots(&mut fs, &mut shared, &overlay, 1.0)
+            })
+            .sum();
+        assert_eq!(shared_work, 23);
+
+        let (mut main_slots, mut overlay_slots) = (Vec::new(), Vec::new());
+        let per_surface_work: usize = (0..10)
+            .map(|_| {
+                prepare_text_slots(&mut fs, &mut main_slots, &main, 1.0)
+                    + prepare_text_slots(&mut fs, &mut overlay_slots, &overlay, 1.0)
+            })
+            .sum();
+        assert_eq!(per_surface_work, 5);
+        assert_eq!(
+            layouts(&main_slots, &main),
+            fresh_layouts(&mut fs, &main, 1.0)
+        );
+        assert_eq!(
+            layouts(&overlay_slots, &overlay),
+            fresh_layouts(&mut fs, &overlay, 1.0)
+        );
+    }
+
+    #[test]
+    fn trimmed_text_slots_are_rebuilt_on_next_frame() {
+        let mut fs = FontSystem::new();
+        let span = TextSpan::new(0.0, 0.0, 100.0, 20.0, "x", 12.0, Color::TRANSPARENT);
+        let list = DrawList {
+            texts: vec![span; MAX_RETAINED_TEXT_SLOTS + 8],
+            ..DrawList::default()
+        };
+        let mut slots = Vec::new();
+        prepare_text_slots(&mut fs, &mut slots, &list, 1.0);
+        trim_text_slots(&mut slots);
+        assert_eq!(slots.len(), MAX_RETAINED_TEXT_SLOTS);
+        assert_eq!(prepare_text_slots(&mut fs, &mut slots, &list, 1.0), 8);
+        assert_eq!(layouts(&slots, &list), fresh_layouts(&mut fs, &list, 1.0));
+    }
+
+    fn text_list(count: usize) -> DrawList {
+        let span = TextSpan::new(0.0, 0.0, 100.0, 20.0, "x", 12.0, Color::TRANSPARENT);
+        DrawList {
+            texts: vec![span; count],
+            ..DrawList::default()
+        }
+    }
+
+    #[test]
+    fn periodic_purge_drops_slots_retained_after_a_text_spike() {
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        prepare_text_slots(&mut fs, &mut slots, &text_list(200), 1.0);
+        let small = text_list(10);
+        prepare_text_slots(&mut fs, &mut slots, &small, 1.0);
+        // Rétention constatée : les 200 emplacements survivent à la baisse à 10 textes.
+        assert_eq!(slots.len(), 200);
+
+        truncate_idle_text_slots(&mut slots, small.texts.len());
+        assert_eq!(slots.len(), MAX_RETAINED_TEXT_SLOTS);
+
+        // L'image suivante ne reformate rien (aucun set_text) et reste identique au neuf.
+        assert_eq!(prepare_text_slots(&mut fs, &mut slots, &small, 1.0), 0);
+        assert_eq!(layouts(&slots, &small), fresh_layouts(&mut fs, &small, 1.0));
+    }
+
+    #[test]
+    fn periodic_purge_keeps_active_slots_above_the_retention_limit() {
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        let list = text_list(40);
+        prepare_text_slots(&mut fs, &mut slots, &text_list(200), 1.0);
+        prepare_text_slots(&mut fs, &mut slots, &list, 1.0);
+
+        truncate_idle_text_slots(&mut slots, list.texts.len());
+        assert_eq!(slots.len(), 40);
+        assert_eq!(prepare_text_slots(&mut fs, &mut slots, &list, 1.0), 0);
+        assert_eq!(layouts(&slots, &list), fresh_layouts(&mut fs, &list, 1.0));
+    }
+
+    #[test]
+    fn memory_pressure_trim_caps_slots_even_when_more_texts_are_active() {
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        prepare_text_slots(&mut fs, &mut slots, &text_list(40), 1.0);
+        trim_text_slots(&mut slots);
+        assert_eq!(slots.len(), MAX_RETAINED_TEXT_SLOTS);
     }
 }

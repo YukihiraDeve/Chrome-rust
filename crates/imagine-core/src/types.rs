@@ -399,6 +399,7 @@ pub enum InternalPage {
     Import,
     Welcome,
     SplitPicker,
+    Extensions,
 }
 
 impl InternalPage {
@@ -414,6 +415,7 @@ impl InternalPage {
             InternalPage::Import => "imagine://import",
             InternalPage::Welcome => "imagine://welcome",
             InternalPage::SplitPicker => "imagine://split-picker",
+            InternalPage::Extensions => "imagine://extensions",
         }
     }
 
@@ -430,8 +432,16 @@ impl InternalPage {
             "imagine://import" => Some(InternalPage::Import),
             "imagine://welcome" => Some(InternalPage::Welcome),
             "imagine://split-picker" => Some(InternalPage::SplitPicker),
+            "imagine://extensions" | "imagine://store" | "imagine://catalogue" => {
+                Some(InternalPage::Extensions)
+            }
             _ => None,
         }
+    }
+
+    pub fn is_catalog_alias(url: &str) -> bool {
+        let u = url.trim().trim_end_matches('/').to_ascii_lowercase();
+        matches!(u.as_str(), "imagine://store" | "imagine://catalogue")
     }
 }
 
@@ -668,6 +678,7 @@ mod tests {
             InternalPage::Import,
             InternalPage::Welcome,
             InternalPage::SplitPicker,
+            InternalPage::Extensions,
         ] {
             assert_eq!(InternalPage::from_url(p.url()), Some(p));
         }
@@ -677,9 +688,18 @@ mod tests {
     #[test]
     fn new_internal_pages_urls() {
         assert_eq!(InternalPage::History.url(), "imagine://history");
-        assert_eq!(InternalPage::from_url("imagine://bookmarks/"), Some(InternalPage::Bookmarks));
-        assert_eq!(InternalPage::from_url("IMAGINE://Passwords"), Some(InternalPage::Passwords));
-        assert_eq!(InternalPage::from_url("imagine://downloads"), Some(InternalPage::Downloads));
+        assert_eq!(
+            InternalPage::from_url("imagine://bookmarks/"),
+            Some(InternalPage::Bookmarks)
+        );
+        assert_eq!(
+            InternalPage::from_url("IMAGINE://Passwords"),
+            Some(InternalPage::Passwords)
+        );
+        assert_eq!(
+            InternalPage::from_url("imagine://downloads"),
+            Some(InternalPage::Downloads)
+        );
         assert_eq!(
             InternalPage::from_url("IMAGINE://PARAMETRES/"),
             Some(InternalPage::Settings),
@@ -710,10 +730,23 @@ mod tests {
     fn split_layouts_match_the_available_choices() {
         assert_eq!(
             SplitLayout::ALL.map(SplitLayout::label),
-            ["Une page", "2 colonnes", "2 lignes", "3 colonnes", "1 + 2", "Grille de 4"],
+            [
+                "Une page",
+                "2 colonnes",
+                "2 lignes",
+                "3 colonnes",
+                "1 + 2",
+                "Grille de 4"
+            ],
         );
-        assert_eq!(SplitLayout::ALL.map(SplitLayout::pane_count), [1, 2, 2, 3, 3, 4]);
-        assert_eq!(SplitLayout::ALL.map(SplitLayout::is_split), [false, true, true, true, true, true]);
+        assert_eq!(
+            SplitLayout::ALL.map(SplitLayout::pane_count),
+            [1, 2, 2, 3, 3, 4]
+        );
+        assert_eq!(
+            SplitLayout::ALL.map(SplitLayout::is_split),
+            [false, true, true, true, true, true]
+        );
     }
 
     #[test]
@@ -749,9 +782,21 @@ mod tests {
     #[test]
     fn protection_flags() {
         assert!(!TabProtection::default().is_protected());
-        assert!(TabProtection { pinned: true, ..Default::default() }.is_protected());
-        assert!(TabProtection { form_dirty: true, ..Default::default() }.is_protected());
-        assert!(TabProtection { pip: true, ..Default::default() }.is_protected());
+        assert!(TabProtection {
+            pinned: true,
+            ..Default::default()
+        }
+        .is_protected());
+        assert!(TabProtection {
+            form_dirty: true,
+            ..Default::default()
+        }
+        .is_protected());
+        assert!(TabProtection {
+            pip: true,
+            ..Default::default()
+        }
+        .is_protected());
     }
 
     #[test]
@@ -780,7 +825,10 @@ mod tests {
             ("form_dirty", false),
             ("pinned", true),
         ];
-        let expected = TabProtection { pinned: true, ..Default::default() };
+        let expected = TabProtection {
+            pinned: true,
+            ..Default::default()
+        };
         let without_pip = MapDeserializer::<_, Error>::new(flags.into_iter());
         assert_eq!(TabProtection::deserialize(without_pip).unwrap(), expected);
         let with_pip = MapDeserializer::<_, Error>::new(flags.into_iter().chain([("pip", true)]));
@@ -790,7 +838,10 @@ mod tests {
     #[test]
     fn default_shortcuts_match_mockups() {
         let s = default_shortcuts();
-        let got: Vec<_> = s.iter().map(|x| (x.title.as_str(), x.url.as_str(), x.monogram.as_str())).collect();
+        let got: Vec<_> = s
+            .iter()
+            .map(|x| (x.title.as_str(), x.url.as_str(), x.monogram.as_str()))
+            .collect();
         assert_eq!(
             got,
             vec![

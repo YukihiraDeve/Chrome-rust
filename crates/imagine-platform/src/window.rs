@@ -234,9 +234,8 @@ mod tests {
 
     #[test]
     fn windows_caption_buttons_keep_their_full_hit_area() {
-        let hit = |x, y| {
-            win_nchittest_resize(x, y, 800.0, 600.0, WINDOWS_RESIZE_BORDER, 16.0, 138.0)
-        };
+        let hit =
+            |x, y| win_nchittest_resize(x, y, 800.0, 600.0, WINDOWS_RESIZE_BORDER, 16.0, 138.0);
         for (x, y) in [(662.0, 0.0), (700.0, 2.0), (798.0, 2.0), (799.0, 37.0)] {
             assert_eq!(hit(x, y), None, "({x}, {y})");
         }

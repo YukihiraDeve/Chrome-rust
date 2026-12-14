@@ -2,8 +2,8 @@
 
 use std::mem;
 
-use html5ever::tendril::TendrilSink;
 use html5ever::parse_document;
+use html5ever::tendril::TendrilSink;
 use imagine_engine::{ReaderBlock, ReaderDocument};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use url::Url;
@@ -122,7 +122,10 @@ impl Ctx {
 
     fn resolve(&self, href: &str) -> Option<String> {
         let href = href.trim();
-        if href.is_empty() || href.starts_with('#') || href.to_ascii_lowercase().starts_with("javascript:") {
+        if href.is_empty()
+            || href.starts_with('#')
+            || href.to_ascii_lowercase().starts_with("javascript:")
+        {
             return None;
         }
         let url = match &self.base {
@@ -323,11 +326,21 @@ mod tests {
         assert_eq!(d.title, "Mon Titre");
         assert_eq!(d.byline.as_deref(), Some("Ada Lovelace"));
         let b = &d.blocks;
-        assert!(b.contains(&ReaderBlock::Heading { level: 1, text: "Grand titre".into() }));
-        assert!(b.contains(&ReaderBlock::Heading { level: 2, text: "Sous-titre".into() }));
-        assert!(b.contains(&ReaderBlock::Paragraph("Un paragraphe avec un lien.".into())));
+        assert!(b.contains(&ReaderBlock::Heading {
+            level: 1,
+            text: "Grand titre".into()
+        }));
+        assert!(b.contains(&ReaderBlock::Heading {
+            level: 2,
+            text: "Sous-titre".into()
+        }));
+        assert!(b.contains(&ReaderBlock::Paragraph(
+            "Un paragraphe avec un lien.".into()
+        )));
         assert!(b.contains(&ReaderBlock::Quote("Citation".into())));
-        assert!(b.contains(&ReaderBlock::CodeBlock("fn main() {\n    println!(\"hi\");\n}".into())));
+        assert!(b.contains(&ReaderBlock::CodeBlock(
+            "fn main() {\n    println!(\"hi\");\n}".into()
+        )));
         assert!(b.contains(&ReaderBlock::ListItem("Un".into())));
         assert!(b.contains(&ReaderBlock::ListItem("Deux".into())));
         assert!(b.contains(&ReaderBlock::Link {
@@ -344,9 +357,13 @@ mod tests {
 
     #[test]
     fn falls_back_to_main_then_body() {
-        let d = extract_reader_document("https://e.com/", "<body><p>a</p><main><p>b</p></main></body>");
+        let d = extract_reader_document(
+            "https://e.com/",
+            "<body><p>a</p><main><p>b</p></main></body>",
+        );
         assert_eq!(d.blocks, vec![ReaderBlock::Paragraph("b".into())]);
-        let d = extract_reader_document("https://e.com/", "<body><h1>T</h1><p>x</p><p>x</p></body>");
+        let d =
+            extract_reader_document("https://e.com/", "<body><h1>T</h1><p>x</p><p>x</p></body>");
         assert_eq!(d.title, "T");
         assert_eq!(d.blocks.len(), 2); // doublon consécutif supprimé
     }

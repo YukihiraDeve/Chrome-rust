@@ -8,7 +8,8 @@ use crate::split::equalize_ratios;
 use crate::types::{
     default_shortcuts, AccentColor, BookmarksBarMode, ClosedTab, EngineKind, FontSizeSetting,
     InternalPage, LayoutMode, Lifecycle, SafeBrowsingMode, SearchEngineId, Shortcut, SplitEdge,
-    SplitGroup, SplitGroupId, SplitLayout, StartupBehavior, TabId, TabMeta, TabProtection, ThemeMode,
+    SplitGroup, SplitGroupId, SplitLayout, StartupBehavior, TabId, TabMeta, TabProtection,
+    ThemeMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +227,11 @@ impl BrowserState {
     fn insert_tab(&mut self, intent: InputIntent, now_ms: u64) -> TabId {
         let id = self.alloc_id();
         let (url, engine, title) = match intent {
-            InputIntent::Internal(p) => (p.url().to_string(), EngineKind::Native, internal_title(p).to_string()),
+            InputIntent::Internal(p) => (
+                p.url().to_string(),
+                EngineKind::Native,
+                internal_title(p).to_string(),
+            ),
             InputIntent::DirectUrl(u) => (u, EngineKind::WebView, String::new()),
             InputIntent::Search { url, query } => (url, EngineKind::WebView, query),
         };
@@ -830,14 +835,22 @@ impl BrowserState {
         let id = self.active_tab?;
         let intent = classify_input_with_engine(raw, self.settings.search_engine);
         let (url, engine, title) = match &intent {
-            InputIntent::Internal(p) => (p.url().to_string(), EngineKind::Native, internal_title(*p).to_string()),
+            InputIntent::Internal(p) => (
+                p.url().to_string(),
+                EngineKind::Native,
+                internal_title(*p).to_string(),
+            ),
             InputIntent::DirectUrl(u) => (u.clone(), EngineKind::WebView, String::new()),
             InputIntent::Search { url, query } => (url.clone(), EngineKind::WebView, query.clone()),
         };
         let monogram = extract_monogram(&url, &title);
         let t = self.tab_mut(id)?;
         // On garde Reader si l'onglet l'utilisait déjà et que la cible est externe.
-        t.engine = if engine == EngineKind::WebView && t.engine == EngineKind::Reader { EngineKind::Reader } else { engine };
+        t.engine = if engine == EngineKind::WebView && t.engine == EngineKind::Reader {
+            EngineKind::Reader
+        } else {
+            engine
+        };
         t.is_loading = t.engine != EngineKind::Native;
         t.url = url;
         t.title = title;
@@ -852,7 +865,11 @@ impl BrowserState {
     /// Fixe le zoom de l'onglet actif (borné à 0.5..=2.5, arrondi au centième) ; renvoie la valeur appliquée.
     pub fn set_active_zoom(&mut self, factor: f64) -> Option<f64> {
         let id = self.active_tab?;
-        let z = if factor.is_finite() { (factor.clamp(0.5, 2.5) * 100.0).round() / 100.0 } else { 1.0 };
+        let z = if factor.is_finite() {
+            (factor.clamp(0.5, 2.5) * 100.0).round() / 100.0
+        } else {
+            1.0
+        };
         self.tab_mut(id)?.zoom_factor = z;
         Some(z)
     }
@@ -893,9 +910,18 @@ impl BrowserState {
             return None;
         }
         let id = format!("custom-{}", self.next_tab_id_hint());
-        let title = if title.trim().is_empty() { url.clone() } else { title.trim().to_string() };
+        let title = if title.trim().is_empty() {
+            url.clone()
+        } else {
+            title.trim().to_string()
+        };
         let monogram = extract_monogram(&url, &title);
-        self.shortcuts.push(Shortcut { id: id.clone(), title, url, monogram });
+        self.shortcuts.push(Shortcut {
+            id: id.clone(),
+            title,
+            url,
+            monogram,
+        });
         Some(id)
     }
 
@@ -983,6 +1009,7 @@ fn internal_title(p: InternalPage) -> &'static str {
         InternalPage::Import => "Importer",
         InternalPage::Welcome => "Bienvenue",
         InternalPage::SplitPicker => "Nouveau panneau",
+        InternalPage::Extensions => "Extensions",
     }
 }
 
@@ -1014,6 +1041,15 @@ mod tests {
         b.active_tab = None;
         assert_eq!(b.set_active_zoom(1.5), None);
         assert_eq!(b.adjust_active_zoom(0.1), None);
+    }
+
+    #[test]
+    fn extensions_page_title_and_url() {
+        assert_eq!(internal_title(InternalPage::Extensions), "Extensions");
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("imagine://extensions", 1);
+        assert_eq!(s.tab(id).unwrap().title, "Extensions");
+        assert_eq!(s.tab(id).unwrap().url, "imagine://extensions");
     }
 
     #[test]
@@ -1155,7 +1191,10 @@ mod tests {
         assert!(empty.tabs.is_empty());
         assert_eq!(empty.active_tab, None);
         assert_eq!(empty.open_new_tab(9), TabId(2000));
-        assert_eq!(BrowserState::with_id_base(u64::MAX, 10).active_tab, Some(TabId(u64::MAX)));
+        assert_eq!(
+            BrowserState::with_id_base(u64::MAX, 10).active_tab,
+            Some(TabId(u64::MAX))
+        );
     }
 
     #[test]
@@ -1223,9 +1262,15 @@ mod tests {
         let middle = s.open_new_tab(1);
         let last = s.open_new_tab(2);
         assert!(s.move_tab(TabId(1), usize::MAX));
-        assert_eq!(s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [middle, last, TabId(1)]);
+        assert_eq!(
+            s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [middle, last, TabId(1)]
+        );
         assert!(s.move_tab(last, 0));
-        assert_eq!(s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(), [last, middle, TabId(1)]);
+        assert_eq!(
+            s.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [last, middle, TabId(1)]
+        );
         assert_eq!(s.active_tab, Some(last));
         assert!(!s.move_tab(last, 0));
         assert!(!s.move_tab(TabId(999), 1));
@@ -1236,7 +1281,10 @@ mod tests {
         let mut s = BrowserState::new_with_defaults(0);
         let id = s.open_url_in_new_tab("github.com", 5);
         let t = s.tab(id).unwrap();
-        assert_eq!((t.url.as_str(), t.engine, t.monogram.as_str()), ("https://github.com", EngineKind::WebView, "G"));
+        assert_eq!(
+            (t.url.as_str(), t.engine, t.monogram.as_str()),
+            ("https://github.com", EngineKind::WebView, "G")
+        );
         assert_eq!(s.active_tab, Some(id));
         assert_eq!(s.tabs.len(), 2);
     }
@@ -1288,7 +1336,9 @@ mod tests {
         assert!(matches!(intent, InputIntent::Search { .. }));
         let t = s.active_tab_meta().unwrap();
         assert_eq!(t.engine, EngineKind::WebView);
-        assert!(t.url.starts_with("https://www.google.com/search?q=rust+lang"));
+        assert!(t
+            .url
+            .starts_with("https://www.google.com/search?q=rust+lang"));
         assert!(t.is_loading);
         s.navigate_active("imagine://settings", 8);
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);

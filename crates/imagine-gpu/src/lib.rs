@@ -7,4 +7,6 @@ pub mod scene;
 
 pub use pipeline::{QuadInstance, QuadPipeline};
 pub use renderer::{GpuContext, GpuError, GpuResult, GpuSurface};
-pub use scene::{Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, QuadIcon, TextAlign, TextSpan};
+pub use scene::{
+    Color, DrawList, FontWeight, ImageId, ImageQuad, Quad, QuadIcon, TextAlign, TextSpan,
+};

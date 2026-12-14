@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Exemple Imagine MV3",
+  "version": "1.0.0",
+  "description": "Ajoute un bandeau discret sur https://example.org (exemple minimal de content script).",
+  "content_scripts": [
+    {
+      "matches": ["https://example.org/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}

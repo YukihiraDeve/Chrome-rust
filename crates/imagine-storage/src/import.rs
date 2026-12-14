@@ -967,14 +967,15 @@ mod tests {
         fs::create_dir(&profile).unwrap();
         let path = profile.join("places.sqlite");
         let source = Connection::open(&path).unwrap();
-        source.execute_batch(
-            "PRAGMA locking_mode = EXCLUSIVE;
+        source
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
              PRAGMA journal_mode = WAL;
              PRAGMA wal_autocheckpoint = 0;
              CREATE TABLE moz_places (url TEXT);
              INSERT INTO moz_places VALUES ('https://example.org/');",
-        )
-        .unwrap();
+            )
+            .unwrap();
         assert!(TempCopy::sqlite_snapshot(&path).is_err());
 
         let copy = TempCopy::firefox(&path).unwrap();

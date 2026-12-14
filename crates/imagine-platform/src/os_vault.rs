@@ -179,7 +179,9 @@ fn lookup_impl(host: &str) -> Result<Vec<(String, String)>, String> {
     if !out.status.success() || stderr.contains("could not be found") {
         return Ok(Vec::new());
     }
-    Ok(parse_security_output(&stdout, &stderr).into_iter().collect())
+    Ok(parse_security_output(&stdout, &stderr)
+        .into_iter()
+        .collect())
 }
 
 #[cfg(target_os = "macos")]
@@ -388,14 +390,17 @@ fn list_all_impl() -> Result<Vec<(String, String, String)>, String> {
 // ───────────────────────── Sélecteur de fichiers ─────────────────────────
 
 /// Extensions nettoyées (alphanumériques uniquement, sans point).
-#[cfg_attr(not(any(test, target_os = "macos", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
 fn clean_extensions(extensions: &[&str]) -> Vec<String> {
     extensions
         .iter()
         .map(|e| {
             e.trim_start_matches(['*', '.'])
                 .chars()
-                .filter(char::is_ascii_alphanumeric)
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
                 .collect::<String>()
         })
         .filter(|e| !e.is_empty())
@@ -432,6 +437,7 @@ fn powershell_for(title: &str, extensions: &[&str]) -> String {
          $d = New-Object System.Windows.Forms.OpenFileDialog; \
          $d.Title = '{title}'; $d.Filter = '{filter}'; \
          if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
          [Console]::Out.Write($d.FileName) }}"
     )
 }
@@ -453,7 +459,12 @@ pub fn pick_file_dialog(title: &str, extensions: &[&str]) -> Option<PathBuf> {
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Sta", "-Command", &powershell_for(title, extensions)])
+            .args([
+                "-NoProfile",
+                "-Sta",
+                "-Command",
+                &powershell_for(title, extensions),
+            ])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .ok()?;
@@ -483,9 +494,15 @@ mod tests {
     #[test]
     fn extracts_host() {
         assert_eq!(extract_host("https://github.com/login"), "github.com");
-        assert_eq!(extract_host("HTTP://Example.COM:8080/a?b=c#d"), "example.com");
+        assert_eq!(
+            extract_host("HTTP://Example.COM:8080/a?b=c#d"),
+            "example.com"
+        );
         assert_eq!(extract_host("example.org"), "example.org");
-        assert_eq!(extract_host("https://user:pw@sub.Site.io:443"), "sub.site.io");
+        assert_eq!(
+            extract_host("https://user:pw@sub.Site.io:443"),
+            "sub.site.io"
+        );
         assert_eq!(extract_host("http://[::1]:3000/x"), "::1");
         assert_eq!(extract_host("https://Gmail.com./"), "gmail.com");
         assert_eq!(extract_host("https://evil-google.com\\@google.com"), "");
@@ -614,6 +631,13 @@ mod tests {
 
     #[test]
     fn dialog_scripts() {
+        assert!(applescript_for("T", &["imagine-ext"]).contains(r#"of type {"imagine-ext"}"#));
+        assert!(powershell_for("T", &["imagine-ext"]).contains("Fichiers|*.imagine-ext|"));
+        let filters = &["imagine-ext", "json"];
+        assert!(applescript_for("T", filters).contains(r#"of type {"imagine-ext", "json"}"#));
+        let picker = powershell_for("T", filters);
+        assert!(picker.contains("Fichiers|*.imagine-ext;*.json|"));
+        assert!(picker.contains("UTF8Encoding"));
         assert_eq!(
             applescript_for("Choisir \"x\"\\", &["png", ".jpg", "*.t$t"]),
             "POSIX path of (choose file with prompt \"Choisir \\\"x\\\"\\\\\" of type {\"png\", \"jpg\", \"tt\"})"
