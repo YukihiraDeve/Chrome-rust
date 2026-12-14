@@ -1522,7 +1522,11 @@ impl<'a> WindowContext<'a> {
         let input = CompactPointerInput {
             x,
             y,
-            in_bounds,
+            in_bounds: in_bounds
+                && !WinState::classic_omnibox_blocks_tab_reveal(
+                    &self.win.ui,
+                    frame.classic_tabs_autohide,
+                ),
             compact_active: true,
             classic_tabs_autohide: frame.classic_tabs_autohide,
             pinned: self.win.tabs_reveal_pinned(),
@@ -5576,6 +5580,14 @@ impl WinState {
         let pinned = self.tabs_reveal_pinned();
         let overlay_open = self.tabs_reveal_overlay_open();
         let reduce_motion = prefers_reduced_motion();
+        if Self::classic_omnibox_blocks_tab_reveal(&self.ui, reveal_mode && !compact_mode)
+            && self.compact.needs_cursor_tracking(&self.ui, pinned)
+        {
+            // L'omnibox peut s'ouvrir au clavier alors que le délai de survol est déjà armé.
+            self.dirty |=
+                self.compact
+                    .hide_tabs_immediately(&mut self.ui, overlay_open, now, reduce_motion);
+        }
         // Inactivité et pastille : Compact seulement. Révélation des onglets : Compact et Classique masqué.
         self.dirty |= self.compact.sync_active_tab(
             &mut self.ui,
@@ -5625,13 +5637,13 @@ impl WinState {
         self.is_compact_mode() && self.browser.settings.compact_tabs_pinned
     }
 
-    /// Overlay qui maintient la rangée révélée. En Classique, la saisie dans la barre d'adresse
-    /// n'en fait pas partie : la rangée la recouvrirait.
+    fn classic_omnibox_blocks_tab_reveal(ui: &UiState, classic_autohide: bool) -> bool {
+        classic_autohide && ui.omnibox_open && !ui.compact_tabs_revealed
+    }
+
+    /// La saisie et les menus maintiennent la rangée déjà révélée.
     fn tabs_reveal_overlay_open(&self) -> bool {
         self.wants_overlay()
-            && !(self.is_classic_autohide_mode()
-                && self.ui.omnibox_open
-                && !self.ui.omnibox_from_newtab)
     }
 
     fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
@@ -6096,7 +6108,21 @@ mod tests {
         assert!(!ui.compact_tabs_revealed);
         assert!(!controller.needs_cursor_tracking(&ui, false));
 
-        // Un survol immobile déclenche la révélation à 120 ms, sans déplacer la page.
+        // La saisie garde le chrome masqué même lors d'un survol prolongé du bord haut.
+        ui.open_omnibox("https://two.example");
+        let mut editing = point(&hidden, (640.0, 0.0), entered);
+        editing.in_bounds =
+            !WinState::classic_omnibox_blocks_tab_reveal(&ui, editing.classic_tabs_autohide);
+        editing.overlay_open = true;
+        controller.on_pointer(&mut ui, editing);
+        let entered = entered + Duration::from_millis(120);
+        let during_edit = controller.tick(&mut ui, true, false, true, &[], entered, true);
+        assert_eq!(during_edit.next_deadline, None);
+        assert_eq!(frame(&ui).content_rect, hidden.content_rect);
+        assert!(!ui.compact_tabs_revealed);
+        ui.close_omnibox();
+
+        // Un survol immobile révèle les onglets et décale la page à 120 ms.
         controller.on_pointer(
             &mut ui,
             point(
@@ -6119,7 +6145,14 @@ mod tests {
         assert_eq!(due.next_deadline, None);
         let shown = frame(&ui);
         assert!(shown.compact_tabs_visible);
-        assert_eq!(shown.content_rect, hidden.content_rect);
+        assert_eq!(
+            shown.content_rect.y,
+            hidden.content_rect.y + imagine_ui::layout::TAB_BAR_H
+        );
+        assert_eq!(
+            shown.content_rect.height,
+            hidden.content_rect.height - imagine_ui::layout::TAB_BAR_H
+        );
         let (_, tab) = shown.tab_rects[0];
         let keeps = shown.compact_hover_keep_rects.clone();
 
@@ -6130,6 +6163,39 @@ mod tests {
         tick(&mut controller, &mut ui, &keeps, later);
         assert!(ui.compact_tabs_revealed && frame(&ui).compact_tabs_visible);
         assert!(!ui.compact_reading && !ui.compact_pill_expanded);
+
+        // Survol de la barre descendue : la cible d'adresse reste à portée après le délai.
+        let address = shown
+            .hit_boxes
+            .iter()
+            .find(|h| h.action == UiAction::OpenOmnibox)
+            .unwrap()
+            .rect;
+        let on_address = (
+            address.x + address.width / 2.0,
+            address.y + address.height / 2.0,
+        );
+        controller.on_pointer(&mut ui, point(&shown, on_address, later));
+        let later = later + Duration::from_millis(350);
+        tick(&mut controller, &mut ui, &keeps, later);
+        let held = frame(&ui);
+        assert_eq!(held.content_rect, shown.content_rect);
+        assert_eq!(
+            held.hit_test_main(on_address.0, on_address.1),
+            Some(UiAction::OpenOmnibox)
+        );
+
+        // Le pointeur peut parcourir les suggestions de l'omnibox en gardant la géométrie.
+        ui.open_omnibox("https://two.example");
+        assert!(!WinState::classic_omnibox_blocks_tab_reveal(&ui, true));
+        let mut editing = point(&shown, (640.0, 160.0), later);
+        editing.overlay_open = true;
+        controller.on_pointer(&mut ui, editing);
+        let later = later + Duration::from_millis(350);
+        controller.tick(&mut ui, true, false, true, &keeps, later, true);
+        assert_eq!(frame(&ui).content_rect, shown.content_rect);
+        assert!(ui.compact_tabs_revealed);
+        ui.close_omnibox();
 
         // Glisser-déposer d'un onglet : la rangée reste même curseur sur la page.
         ui.dragging_tab = Some(other);
@@ -6143,7 +6209,7 @@ mod tests {
         assert!(ui.compact_tabs_revealed);
         ui.dragging_tab = None;
 
-        // Sortie vers la page : masquage après le délai, sans saut de contenu.
+        // Sortie vers la page : le contenu reprend sa place après le délai de masquage.
         let leave = later + Duration::from_secs(3);
         controller.on_pointer(&mut ui, point(&shown, (640.0, 500.0), leave));
         for (elapsed, visible) in [(349, true), (350, false)] {
@@ -6155,7 +6221,14 @@ mod tests {
             );
             let f = frame(&ui);
             assert_eq!(f.compact_tabs_visible, visible, "{elapsed} ms");
-            assert_eq!(f.content_rect, hidden.content_rect);
+            assert_eq!(
+                f.content_rect,
+                if visible {
+                    shown.content_rect
+                } else {
+                    hidden.content_rect
+                }
+            );
         }
         assert!(!ui.compact_reading);
 

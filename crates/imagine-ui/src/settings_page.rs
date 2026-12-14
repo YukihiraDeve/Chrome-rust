@@ -1,5 +1,9 @@
 //! Navigation, réglages et recherche de la page imagine://settings.
 
+#[cfg(test)]
+#[path = "tests/classic_settings.rs"]
+mod classic_settings;
+
 use std::borrow::Cow;
 
 use imagine_core::{
@@ -482,7 +486,13 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             ]
         }
         Appearance => {
-            let mut rows = vec![
+            let tabs = if s.layout == LayoutMode::Horizontal {
+                row(
+                    "Masquer automatiquement les onglets",
+                    "Approchez le bord haut de la fenêtre pour les afficher",
+                    Switch(s.classic_tabs_autohide, UiAction::ToggleClassicTabsAutohide),
+                )
+            } else {
                 Setting::new(
                     "Toujours afficher les onglets",
                     if s.layout == LayoutMode::Compact {
@@ -495,10 +505,9 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                         s.layout == LayoutMode::Compact,
                         UiAction::ToggleCompactTabsPinned,
                     ),
-                ),
-                bookmarks_bar(),
-                chrome_translucency(),
-            ];
+                )
+            };
+            let mut rows = vec![tabs, bookmarks_bar(), chrome_translucency()];
             if s.chrome_translucent {
                 rows.push(row(
                     "Intensité de transparence",

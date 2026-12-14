@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use imagine_core::{
-    extract_monogram, AvailableUpdate, Bookmark, BookmarksBarMode, InternalPage, UpdateStatus,
-    BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
+    extract_monogram, AvailableUpdate, Bookmark, BookmarksBarMode, InternalPage, LayoutMode,
+    UpdateStatus, BOOKMARKS_BAR_FOLDER_ID, OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, ImageId, Quad, TextAlign, TextSpan};
@@ -443,10 +443,11 @@ fn draw_toggle(
     if row.height < 14.0 || row.width < 40.0 {
         return;
     }
+    let has_shortcut = !shortcut_label.is_empty();
     let long_shortcut = shortcut_label.chars().count() >= 7;
     let sc_font = (if long_shortcut { 10.5_f32 } else { 11.5_f32 }).min(row.height - 3.0);
     let sc_pad = if long_shortcut { 4.0 } else { 8.0 };
-    let sc_w = if !shortcut_label.is_empty() && row.width >= 180.0 {
+    let sc_w = if has_shortcut && row.width >= 180.0 {
         (approx_text_width(shortcut_label, sc_font) + sc_pad).min(row.width * 0.25)
     } else {
         0.0
@@ -485,9 +486,23 @@ fn draw_toggle(
     let base_font = if long_shortcut { 11.5_f32 } else { 12.5_f32 };
     let font = base_font.min(row.height - 4.0);
     if label_w >= font && font >= 8.0 {
-        let line_h = (font * 1.25).min(row.height * 0.5);
-        let two_lines = label_w < 130.0
-            && approx_text_width(label, font) > label_w
+        let text_w = approx_text_width(label, font);
+        let mut line_h = (font * 1.25).min(row.height * 0.5);
+        let mut wrapped_font = font;
+        if !has_shortcut && text_w > label_w {
+            let wrapped_w = label
+                .match_indices(' ')
+                .map(|(i, _)| {
+                    approx_text_width(&label[..i], font)
+                        .max(approx_text_width(&label[i + 1..], font))
+                })
+                .fold(text_w, f32::min);
+            line_h = line_h.min((row.height - 4.0) * 0.5);
+            wrapped_font = font.min(line_h).min(font * label_w / wrapped_w);
+        }
+        let two_lines = (!has_shortcut || label_w < 130.0)
+            && text_w > label_w
+            && wrapped_font >= 8.0
             && row.height >= 2.0 * line_h + 4.0;
         if two_lines {
             let text_h = 2.0 * line_h;
@@ -497,14 +512,18 @@ fn draw_toggle(
                 label_w,
                 text_h,
                 label,
-                font,
+                wrapped_font,
                 pal.text_primary,
             )
             .with_line_height(line_h)
             .multiline();
             p.list.push_text(span);
         } else {
-            let char_factor = if long_shortcut { 0.45 } else { 0.48 };
+            let (font, char_factor) = if !has_shortcut && text_w > label_w {
+                (font.min((font * label_w / text_w).floor().max(8.0)), 0.56)
+            } else {
+                (font, if long_shortcut { 0.45 } else { 0.48 })
+            };
             p.label(
                 r(label_x, row.y, label_w, row.height),
                 &truncate(label, (label_w / (font * char_factor)) as usize),
@@ -587,7 +606,14 @@ fn main_rows(input: &RenderInput<'_>) -> Vec<Row<'static>> {
         item("⚒", "Plus d’outils", "›", hover(MoreTools)),
         Row::Separator,
     ]);
-    if crate::layout::uses_compact_layout(input) {
+    if input.browser.settings.layout == LayoutMode::Horizontal {
+        rows.push(Row::Toggle {
+            label: "Masquer automatiquement les onglets".into(),
+            shortcut: "",
+            value: input.browser.settings.classic_tabs_autohide,
+            action: UiAction::ToggleClassicTabsAutohide,
+        });
+    } else if crate::layout::uses_compact_layout(input) {
         rows.push(Row::Toggle {
             label: "Toujours afficher les onglets".into(),
             shortcut: compact_tabs_shortcut(input.platform),

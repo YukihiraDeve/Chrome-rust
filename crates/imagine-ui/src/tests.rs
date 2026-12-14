@@ -9860,45 +9860,91 @@ fn classic_autohide_hides_tab_row_and_lifts_the_toolbar() {
 }
 
 #[test]
-fn classic_autohide_reveal_overlays_the_toolbar_without_moving_the_page() {
-    let b = autohide_browser();
-    let hidden = build_frame(&test_input(&b, &UiState::default()));
-    for anim in [0.5, 1.0] {
-        let ui = revealed(anim);
-        let f = build_frame(&test_input(&b, &ui));
-        assert_eq!(f.content_rect, hidden.content_rect, "aucun saut à {anim}");
-        assert!(f.compact_tabs_visible);
-        assert_eq!(f.tab_rects.len(), 2);
-        let top = -(1.0 - anim) * TAB_BAR_H;
-        assert_eq!(f.tab_bar_rect.y, top);
-        for (id, rc) in &f.tab_rects {
-            assert!(rc.x >= MAC_TRAFFIC_LIGHTS_W, "feux macOS dégagés");
-            assert!(rc.y + rc.height <= top + TAB_BAR_H);
-            if anim == 1.0 {
-                let (x, y) = center(rc);
-                assert_eq!(f.hit_test_main(x, y), Some(UiAction::ActivateTab(*id)));
-            }
-        }
-        assert_eq!(
-            f.compact_hover_keep_rects,
-            vec![r(0.0, 0.0, 1280.0, TAB_BAR_H)]
+fn classic_autohide_moves_the_toolbar_and_settings_below_the_tabs() {
+    let mut b = autohide_browser();
+    b.navigate_active(InternalPage::Settings.url(), 3);
+    let settings = b.active_tab.unwrap();
+    b.tabs
+        .iter_mut()
+        .find(|t| t.id == settings)
+        .unwrap()
+        .can_go_back = true;
+    let render = |anim, opening| {
+        let ui = UiState {
+            compact_tabs_revealed: opening,
+            settings_section: SettingsSection::Appearance,
+            ..revealed(anim)
+        };
+        build_frame(&test_input(&b, &ui))
+    };
+    let hidden = render(0.0, false);
+    let settings_control = UiAction::SetLayout(LayoutMode::Horizontal);
+    let hidden_settings = find(&hidden, &settings_control);
+    for (anim, opening) in [
+        (0.0, false),
+        (0.5, true),
+        (1.0, true),
+        (0.5, false),
+        (0.0, false),
+    ] {
+        let f = render(anim, opening);
+        let offset = TAB_BAR_H * anim;
+        let url = f
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text == "imagine://settings")
+            .unwrap();
+        let bar = find(&f, &UiAction::OpenOmnibox);
+        assert!(
+            url.y >= offset,
+            "l’URL chevauche la rangée à p={anim} : {url:?}"
         );
+        assert!(url.y >= bar.y && url.y + url.max_height <= bar.y + bar.height);
+        assert_eq!(f.content_rect.y, hidden.content_rect.y + offset);
+        assert_eq!(f.content_rect.height, hidden.content_rect.height - offset);
+        assert_eq!(f.tab_row_bottom, offset);
+        assert_eq!(f.compact_tabs_visible, opening);
+        for action in [
+            UiAction::OpenOmnibox,
+            UiAction::GoBack,
+            UiAction::Reload,
+            UiAction::ToggleMenu,
+        ] {
+            let hit = find(&f, &action);
+            assert_eq!(hit.y, find(&hidden, &action).y + offset);
+            assert!(hit.y >= offset && hit.y + hit.height <= f.content_rect.y);
+            let (x, y) = center(&hit);
+            assert_eq!(f.hit_test_main(x, y), Some(action));
+        }
+        assert_eq!(find(&f, &settings_control).y, hidden_settings.y + offset);
+        if anim == 0.0 {
+            assert!(tab_hits(&f).is_empty());
+        } else {
+            assert_eq!(f.tab_bar_rect.y, offset - TAB_BAR_H);
+            assert_eq!(f.tab_rects.len(), 2);
+            assert!(tab_hits(&f).iter().all(|rc| rc.y + rc.height <= offset));
+            let (_, tab) = f.tab_rects.iter().find(|(id, _)| *id == settings).unwrap();
+            let title = f
+                .main_list
+                .texts
+                .iter()
+                .find(|t| {
+                    t.text == "Réglages"
+                        && t.x >= tab.x
+                        && t.x < tab.x + tab.width
+                        && t.y >= tab.y
+                        && t.y < offset
+                })
+                .unwrap();
+            assert!(title.y + title.max_height <= offset && title.y + title.max_height <= url.y);
+            let (x, _) = center(tab);
+            assert_eq!(
+                f.hit_test_main(x, offset - 1.0),
+                Some(UiAction::ActivateTab(settings))
+            );
+        }
     }
-    // Rangée entièrement révélée : elle masque la barre d'adresse mais la bande basse de la barre
-    // d'outils reste à elle, et la rangée ne déborde jamais sur la page.
-    let f = build_frame(&test_input(&b, &revealed(1.0)));
-    let bar = find(&hidden, &UiAction::OpenOmnibox);
-    assert_ne!(
-        f.hit_test_main(center(&bar).0, center(&bar).1),
-        Some(UiAction::OpenOmnibox)
-    );
-    assert_eq!(
-        f.hit_test_main(640.0, TAB_BAR_H + 2.0),
-        Some(UiAction::StartWindowDrag)
-    );
-    assert!(tab_hits(&f)
-        .iter()
-        .all(|rc| rc.y + rc.height <= f.content_rect.y));
 }
 
 #[test]
@@ -9922,10 +9968,43 @@ fn classic_autohide_hides_window_buttons_at_the_start_of_the_tab_slide_out() {
 #[test]
 fn classic_autohide_keeps_omnibox_uncovered_and_skips_split_view() {
     let mut b = autohide_browser();
-    let mut ui = revealed(1.0);
-    ui.omnibox_open = true;
-    let f = build_frame(&test_input(&b, &ui));
-    assert!(f.tab_rects.is_empty() && !f.compact_tabs_visible);
+    for (anim, opening) in [(0.0, false), (0.5, true), (1.0, true), (0.5, false)] {
+        let mut ui = revealed(anim);
+        ui.compact_tabs_revealed = opening;
+        let render = |ui: &UiState| {
+            build_frame(&RenderInput {
+                height: 240.0,
+                ..test_input(&b, ui)
+            })
+        };
+        let idle = render(&ui);
+        ui.open_omnibox("imagine://settings");
+        ui.omnibox_insert_str("adresse saisie");
+        ui.omnibox_suggestions = (0..8)
+            .map(|i| sugg(&format!("Suggestion {i}"), ""))
+            .collect();
+        let editing = render(&ui);
+        assert_eq!(editing.tab_rects, idle.tab_rects);
+        assert_eq!(editing.content_rect, idle.content_rect);
+        assert_eq!(editing.compact_tabs_visible, idle.compact_tabs_visible);
+        assert_eq!(
+            find(&editing, &UiAction::OpenOmnibox),
+            find(&idle, &UiAction::OpenOmnibox)
+        );
+        let overlay = editing.overlay_rect.unwrap();
+        let panel = editing.overlay_panel_rect.unwrap();
+        assert_eq!(panel.y, TAB_BAR_H * anim + 4.0);
+        let text = editing
+            .overlay_list
+            .as_ref()
+            .unwrap()
+            .texts
+            .iter()
+            .find(|t| t.text == "adresse saisie")
+            .unwrap();
+        assert!(text.y + overlay.y >= panel.y);
+        assert!(assert_overlay_click(&editing, &UiAction::SelectSuggestion(0)).y > panel.y);
+    }
 
     // Split View : la rangée porte les contrôles des panneaux, elle reste fixe.
     let tabs: Vec<TabId> = b.tabs.iter().map(|t| t.id).collect();
@@ -9941,12 +10020,12 @@ fn classic_autohide_keeps_window_controls_and_menu_reachable_at_any_width() {
     let b = autohide_browser();
     for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
         for width in [240.0, 320.0, 480.0, 640.0, 1280.0] {
-            for anim in [0.0, 1.0] {
+            for anim in [0.0, 0.5, 1.0] {
                 let ui = revealed(anim);
                 let f = build_frame(&sized(&b, &ui, platform, width));
                 let ctx = format!("{platform:?} {width} anim={anim}");
                 assert!(f.classic_tabs_autohide, "{ctx}");
-                assert_eq!(f.content_rect.y, TOOLBAR_H, "{ctx}");
+                assert_eq!(f.content_rect.y, TOOLBAR_H + TAB_BAR_H * anim, "{ctx}");
                 for hit in &f.hit_boxes {
                     if hit.rect.width > 0.0 && hit.rect.height > 0.0 {
                         assert!(
@@ -9961,7 +10040,12 @@ fn classic_autohide_keeps_window_controls_and_menu_reachable_at_any_width() {
                     UiAction::WindowMaximize,
                     UiAction::WindowClose,
                 ] {
-                    assert_eq!(has(&f, &action), windows, "{ctx} {action:?}");
+                    let count = f
+                        .hit_boxes
+                        .iter()
+                        .filter(|hit| hit.action == action)
+                        .count();
+                    assert_eq!(count, usize::from(windows), "{ctx} {action:?}");
                     if windows {
                         let rc = find(&f, &action);
                         let (x, y) = center(&rc);
@@ -9970,22 +10054,18 @@ fn classic_autohide_keeps_window_controls_and_menu_reachable_at_any_width() {
                         assert_eq!(f.hit_test_main(x, 4.0), Some(action), "{ctx}");
                     }
                 }
-                if anim == 0.0 {
-                    let menu = find(&f, &UiAction::ToggleMenu);
-                    let (x, y) = center(&menu);
-                    assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleMenu), "{ctx}");
-                    if windows {
-                        let controls = find(&f, &UiAction::WindowMinimize);
-                        assert!(menu.x + menu.width <= controls.x, "{ctx}");
-                    }
-                    if let Some(bar) = f
-                        .hit_boxes
-                        .iter()
-                        .find(|h| h.action == UiAction::OpenOmnibox)
-                    {
-                        assert!(bar.rect.x + bar.rect.width <= menu.x, "{ctx}");
-                    }
-                } else {
+                let menu = find(&f, &UiAction::ToggleMenu);
+                let (x, y) = center(&menu);
+                assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleMenu), "{ctx}");
+                if windows {
+                    let controls = find(&f, &UiAction::WindowMinimize);
+                    assert!(menu.x + menu.width <= controls.x, "{ctx}");
+                }
+                let bar = find(&f, &UiAction::OpenOmnibox);
+                assert!(bar.x + bar.width <= menu.x, "{ctx}");
+                let (x, y) = center(&bar);
+                assert_eq!(f.hit_test_main(x, y), Some(UiAction::OpenOmnibox), "{ctx}");
+                if anim > 0.0 {
                     assert!(!tab_hits(&f).is_empty(), "{ctx}");
                 }
             }
@@ -10026,12 +10106,70 @@ fn classic_autohide_setting_leaves_compact_and_vertical_unchanged() {
 }
 
 #[test]
-fn classic_autohide_docks_bookmarks_bar_under_the_lifted_toolbar() {
-    let mut b = BrowserState::new_with_defaults(0);
-    b.settings.layout = LayoutMode::Horizontal;
+fn classic_autohide_moves_bookmarks_and_menu_anchors_with_the_toolbar() {
+    let mut b = autohide_browser();
     b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
-    let f = build_frame(&test_input(&b, &UiState::default()));
-    assert_eq!(f.content_rect.y, TOOLBAR_H + BOOKMARKS_BAR_H);
+    let bookmarks = [
+        bookmark(1, "Accueil", BOOKMARKS_BAR_FOLDER_ID),
+        bookmark(2, "Le livre", 3),
+    ];
+    let folders = [folder(3, "Rust", BOOKMARKS_BAR_FOLDER_ID)];
+    let data = PageData {
+        bookmarks: &bookmarks,
+        bookmark_folders: &folders,
+        ..PageData::default()
+    };
+    for (anim, opening) in [(0.0, false), (0.5, true), (1.0, true), (0.5, false)] {
+        let mut ui = revealed(anim);
+        ui.compact_tabs_revealed = opening;
+        let f = frame_data(&b, &ui, false, data);
+        let toolbar_bottom = TAB_BAR_H * anim + TOOLBAR_H;
+        assert_eq!(f.content_rect.y, toolbar_bottom + BOOKMARKS_BAR_H);
+        let bookmark_hit = find(&f, &crate::menu::bookmark_action(&bookmarks[0]));
+        assert_eq!(bookmark_hit.y, toolbar_bottom + 4.0);
+        let (x, y) = center(&bookmark_hit);
+        assert_eq!(
+            f.hit_test_main(x, y),
+            Some(crate::menu::bookmark_action(&bookmarks[0]))
+        );
+        let folder_rect = f
+            .bookmark_bar_folder_rects
+            .iter()
+            .find(|(id, _)| *id == 3)
+            .unwrap()
+            .1;
+        let (x, y) = center(&folder_rect);
+        let Some(UiAction::OpenBookmarkBarFolder {
+            folder_id,
+            anchor_x,
+        }) = f.hit_test_main(x, y)
+        else {
+            panic!("dossier de favoris inaccessible à p={anim}");
+        };
+        assert_eq!(folder_id, 3);
+        if opening {
+            assert!(f
+                .compact_hover_keep_rects
+                .iter()
+                .any(|rect| contains(rect, x, y)));
+        }
+        ui.open_bookmark_folder = Some((folder_id, anchor_x));
+        let dropdown = frame_data(&b, &ui, false, data);
+        assert_eq!(
+            dropdown.overlay_panel_rect.unwrap().y,
+            f.content_rect.y + 3.0
+        );
+        assert_overlay_click(&dropdown, &crate::menu::bookmark_action(&bookmarks[1]));
+        ui.open_bookmark_folder = None;
+        ui.menu_open = true;
+        let menu = frame_data(&b, &ui, false, data);
+        let button = find(&f, &UiAction::ToggleMenu);
+        assert_eq!(
+            menu.main_menu_rect.unwrap().y,
+            button.y + button.height + 4.0
+        );
+        assert_overlay_click(&menu, &UiAction::OpenInternalPage(InternalPage::Settings));
+    }
     b.settings.classic_tabs_autohide = false;
     let g = build_frame(&test_input(&b, &UiState::default()));
     assert_eq!(g.content_rect.y, TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H);
