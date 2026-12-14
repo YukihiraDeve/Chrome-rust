@@ -223,6 +223,21 @@ const NOISE_PATHS: &[&str] = &[
     "/recaptcha/api2/",
 ];
 
+/// Anciens délais standard (veille 120 s, protection 10 s) : remplacés par les défauts actuels.
+/// Seule la paire exacte est migrée ; tout autre réglage (Éco, personnalisé) reste intact.
+fn migrate_legacy_memory_delays(settings: &mut AppSettings) {
+    const LEGACY_HIBERNATE_AFTER_MS: u64 = 120_000;
+    const LEGACY_PROTECT_AFTER_MS: u64 = 10_000;
+    let policy = &mut settings.memory_policy;
+    if policy.hibernate_after_ms == LEGACY_HIBERNATE_AFTER_MS
+        && policy.min_protect_after_active_ms == LEGACY_PROTECT_AFTER_MS
+    {
+        let current = imagine_core::MemoryPolicy::default();
+        policy.hibernate_after_ms = current.hibernate_after_ms;
+        policy.min_protect_after_active_ms = current.min_protect_after_active_ms;
+    }
+}
+
 /// `true` si l'URL est une vraie page web à mémoriser dans l'historique.
 pub fn is_recordable_url(url: &str) -> bool {
     let url = url.trim();
@@ -1512,7 +1527,9 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        self.read_json("settings.json").unwrap_or_default()
+        let mut settings: AppSettings = self.read_json("settings.json").unwrap_or_default();
+        migrate_legacy_memory_delays(&mut settings);
+        settings
     }
 
     pub fn has_saved_settings(&self) -> bool {
@@ -2089,6 +2106,95 @@ mod tests {
             let loaded: AppSettings = serde_json::from_value(json.clone()).unwrap();
             assert_eq!(loaded.chrome_opacity, expected);
         }
+    }
+
+    fn write_memory_policy_profile(
+        dir: &std::path::Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) {
+        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+        edit(value["memory_policy"].as_object_mut().unwrap());
+        fs::write(dir.join("settings.json"), value.to_string()).unwrap();
+    }
+
+    #[test]
+    fn legacy_standard_memory_delays_are_migrated_on_load() {
+        let dir = tmpdir("memory-legacy-standard");
+        let storage = Storage::open_at(&dir).unwrap();
+        write_memory_policy_profile(&dir, |policy| {
+            policy.insert("min_protect_after_active_ms".into(), 10_000.into());
+            policy.insert("hibernate_after_ms".into(), 120_000.into());
+            policy.insert("max_live_webviews".into(), 3.into());
+            policy.insert("hibernate_on_os_pressure".into(), false.into());
+        });
+        let policy = storage.load_settings().memory_policy;
+        let current = imagine_core::MemoryPolicy::default();
+        assert_eq!(policy.min_protect_after_active_ms, 60_000);
+        assert_eq!(policy.hibernate_after_ms, 300_000);
+        assert_eq!(policy.max_live_webviews, 3);
+        assert!(!policy.hibernate_on_os_pressure);
+        assert_eq!(policy.throttle_after_ms, current.throttle_after_ms);
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn non_legacy_memory_delays_are_preserved_on_load() {
+        let cases: [(u64, u64, usize); 5] = [
+            (5_000, 60_000, 1),   // Éco
+            (10_000, 300_000, 2), // seul le délai de veille diffère de l'ancien standard
+            (30_000, 120_000, 2), // seule la protection diffère de l'ancien standard
+            (15_000, 90_000, 2),  // personnalisé
+            (60_000, 300_000, 2), // déjà aux défauts actuels
+        ];
+        for (index, (protect, hibernate, live)) in cases.into_iter().enumerate() {
+            let dir = tmpdir(&format!("memory-preserved-{index}"));
+            let storage = Storage::open_at(&dir).unwrap();
+            write_memory_policy_profile(&dir, |policy| {
+                policy.insert("min_protect_after_active_ms".into(), protect.into());
+                policy.insert("hibernate_after_ms".into(), hibernate.into());
+                policy.insert("max_live_webviews".into(), live.into());
+            });
+            let policy = storage.load_settings().memory_policy;
+            assert_eq!(
+                (
+                    policy.min_protect_after_active_ms,
+                    policy.hibernate_after_ms
+                ),
+                (protect, hibernate),
+                "cas {index}"
+            );
+            assert_eq!(policy.max_live_webviews, live, "cas {index}");
+            drop(storage);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn classic_tabs_autohide_persists_and_defaults_on_for_legacy_profiles() {
+        let dir = tmpdir("classic-autohide");
+        let storage = Storage::open_at(&dir).unwrap();
+        let disabled = AppSettings {
+            layout: imagine_core::LayoutMode::Horizontal,
+            classic_tabs_autohide: false,
+            ..AppSettings::default()
+        };
+        storage.save_settings(&disabled).unwrap();
+        assert!(!storage.load_settings().classic_tabs_autohide);
+        assert_eq!(storage.load_settings(), disabled);
+
+        // Profil antérieur à l'option : la clé est absente, le masquage est activé.
+        let mut legacy = serde_json::to_value(&disabled).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("classic_tabs_autohide");
+        fs::write(dir.join("settings.json"), legacy.to_string()).unwrap();
+        let loaded = storage.load_settings();
+        assert!(loaded.classic_tabs_autohide);
+        assert_eq!(loaded.layout, imagine_core::LayoutMode::Horizontal);
+        drop(storage);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

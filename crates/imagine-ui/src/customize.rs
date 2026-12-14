@@ -140,18 +140,28 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
     } else {
         "Disponible en disposition Compacte".to_string()
     };
-    switch_card(
-        p,
-        at(320.0, 48.0),
-        &[Switch {
+    // Même emplacement, réglage propre à la disposition : masquage automatique en Classique,
+    // épinglage en Compacte (désactivé en Verticale).
+    let tabs_switch = if classic {
+        Switch {
+            title: "Masquer automatiquement les onglets",
+            detail: "Approchez le bord haut de la fenêtre pour les afficher",
+            value: settings.classic_tabs_autohide,
+            action: UiAction::ToggleClassicTabsAutohide,
+            enabled: true,
+            height: 48.0,
+        }
+    } else {
+        Switch {
             title: "Toujours afficher les onglets",
             detail: &pin_detail,
             value: settings.compact_tabs_pinned,
             action: UiAction::ToggleCompactTabsPinned,
             enabled: compact,
             height: 48.0,
-        }],
-    );
+        }
+    };
+    switch_card(p, at(320.0, 48.0), &[tabs_switch]);
 
     heading(p, at(384.0, 24.0), "Barre d’outils");
     let toolbar = at(414.0, 96.0);

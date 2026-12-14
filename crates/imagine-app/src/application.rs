@@ -9,7 +9,7 @@ use imagine_core::{
     AppSettings, BrowserState, EngineKind, InternalPage, LayoutMode, MemoryAction, MemoryPressure,
     SplitEdge, StartupBehavior, TabId, UpdateStatus,
 };
-use imagine_engine::EngineEvent;
+use imagine_engine::{EngineEvent, Rect};
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
@@ -18,6 +18,7 @@ use imagine_platform::{
 };
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
+use imagine_ui::layout::TAB_BAR_H;
 use imagine_ui::{BookmarkDragPreview, FrameOutput, PlatformChrome, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
@@ -111,12 +112,14 @@ impl App {
         let mut any_compact = any_transient;
         let mut any_idle = false;
         for win in &self.windows {
-            if win.is_compact_mode() {
+            if win.tabs_reveal_mode() {
                 any_compact = true;
-                any_idle |= win.compact.needs_idle_tracking();
+                if win.is_compact_mode() {
+                    any_idle |= win.compact.needs_idle_tracking();
+                }
                 if win
                     .compact
-                    .needs_cursor_tracking(&win.ui, win.browser.settings.compact_tabs_pinned)
+                    .needs_cursor_tracking(&win.ui, win.tabs_reveal_pinned())
                 {
                     any_transient = true;
                 }
@@ -1235,7 +1238,7 @@ impl App {
         let tab_row_bottom = source
             .last_frame
             .as_ref()
-            .map_or(imagine_ui::layout::TAB_BAR_H, |frame| frame.tab_row_bottom);
+            .map_or(TAB_BAR_H, |frame| frame.tab_row_bottom);
         let local_drop = classify_tab_drop(
             bounds.logical_size(),
             can_split.then_some(source.tab_drop_content),
@@ -1279,8 +1282,18 @@ impl App {
             || target.ui.content_fullscreen
             || target.window.fullscreen().is_some()
             || source.is_private != target.is_private
-            || !contains(frame.tab_bar_rect, point)
         {
+            return None;
+        }
+        let width = target
+            .window
+            .inner_size()
+            .to_logical::<f32>(target.window.scale_factor())
+            .width;
+        if !contains(
+            tab_bar_drop_rect(frame.tab_bar_rect, frame.classic_tabs_autohide, width),
+            point,
+        ) {
             return None;
         }
         Some((key, target.drop_index(frame, point, None)))
@@ -1288,11 +1301,15 @@ impl App {
 
     fn tab_bar_edge(&self, key: u32) -> Option<(ScreenPoint, bool)> {
         let win = &self.windows[self.window_index(key)?];
-        let bar = win.last_frame.as_ref()?.tab_bar_rect;
-        let edge =
-            winit::dpi::LogicalPosition::new(bar.x + bar.width + 4.0, bar.y + bar.height + 4.0)
-                .to_physical(win.window.scale_factor());
-        Some((WindowBounds::of(&win.window)?.screen(edge), bar.y > 0.0))
+        let frame = win.last_frame.as_ref()?;
+        let bounds = WindowBounds::of(&win.window)?;
+        let bar = tab_bar_drop_rect(
+            frame.tab_bar_rect,
+            frame.classic_tabs_autohide,
+            bounds.logical_size().0,
+        );
+        let edge = bounds.screen_from_logical((bar.x + bar.width + 4.0, bar.y + bar.height + 4.0));
+        Some((edge, bar.y > 0.0))
     }
 
     fn follow_live_detached_window(
@@ -2342,6 +2359,19 @@ impl WinState {
     }
 }
 
+fn tab_bar_drop_rect(tab_bar: Rect, classic_tabs_autohide: bool, width: f32) -> Rect {
+    if classic_tabs_autohide {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: TAB_BAR_H,
+        }
+    } else {
+        tab_bar
+    }
+}
+
 fn startup_settings(storage: &Storage, args: &Args) -> (AppSettings, bool) {
     let mut settings = storage.load_settings();
     let has_saved_settings = storage.has_saved_settings();
@@ -2375,6 +2405,33 @@ mod tests {
     use super::*;
     use crate::app::onboarding::save_onboarding_completion;
     use imagine_core::{AvailableUpdate, ThemeMode};
+
+    #[test]
+    fn classic_autohide_tab_drop_uses_the_full_top_band_during_animation() {
+        let width = 800.0;
+        let bar = Rect {
+            x: 80.0,
+            y: 0.0,
+            width: 650.0,
+            height: TAB_BAR_H,
+        };
+        for animated in [
+            Rect::default(),
+            Rect {
+                y: -TAB_BAR_H / 2.0,
+                ..bar
+            },
+            bar,
+        ] {
+            let drop_rect = tab_bar_drop_rect(animated, true, width);
+            assert!(contains(drop_rect, (0.0, 0.0)));
+            assert!(contains(drop_rect, (width - 1.0, TAB_BAR_H - 1.0)));
+            for point in [(-1.0, 0.0), (width, 0.0), (300.0, -1.0), (300.0, TAB_BAR_H)] {
+                assert!(!contains(drop_rect, point), "{point:?}");
+            }
+        }
+        assert_eq!(tab_bar_drop_rect(bar, false, width), bar);
+    }
 
     #[test]
     fn update_checks_only_report_absence_and_errors_when_manual() {

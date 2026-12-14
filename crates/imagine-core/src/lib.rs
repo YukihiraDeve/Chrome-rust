@@ -5,6 +5,7 @@ pub mod extensions;
 pub mod input;
 pub mod memory;
 pub mod password_site;
+pub mod sensitive_page;
 pub mod split;
 pub mod state;
 pub mod types;

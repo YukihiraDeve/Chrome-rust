@@ -17,8 +17,8 @@ impl Default for MemoryPolicy {
         Self {
             max_live_webviews: 2,
             throttle_after_ms: 0,
-            hibernate_after_ms: 120_000,
-            min_protect_after_active_ms: 10_000,
+            hibernate_after_ms: 300_000,
+            min_protect_after_active_ms: 60_000,
             hibernate_on_os_pressure: true,
         }
     }
@@ -56,8 +56,19 @@ pub fn evaluate_memory_policy_with_visible(
 ) -> Vec<MemoryAction> {
     let critical = pressure == MemoryPressure::Critical;
     let max_live = policy.max_live_webviews.max(visible_tabs.len() + 1);
+    // Pages sensibles (paiement, banque, administration, identité…) : aucune décision
+    // automatique, pression critique comprise. Calculé une fois par onglet WebView vivant.
+    let sensitive: Vec<TabId> = tabs
+        .iter()
+        .filter(|t| t.engine == EngineKind::WebView && t.is_sensitive_page())
+        .map(|t| t.id)
+        .collect();
     let eligible_for_hibernate = |t: &TabMeta| -> bool {
-        if visible_tabs.contains(&t.id) || t.engine == EngineKind::Native || t.protection.pip {
+        if visible_tabs.contains(&t.id)
+            || t.engine == EngineKind::Native
+            || t.protection.pip
+            || sensitive.contains(&t.id)
+        {
             return false;
         }
         let p = &t.protection;
@@ -70,6 +81,7 @@ pub fn evaluate_memory_policy_with_visible(
     };
     let eligible_for_throttle = |t: &TabMeta| -> bool {
         !visible_tabs.contains(&t.id)
+            && !sensitive.contains(&t.id)
             && t.engine == EngineKind::WebView
             && t.lifecycle == Lifecycle::Live
             && !t.protection.audio_playing
@@ -152,7 +164,7 @@ pub fn soft_memory_budget_exceeded(total_bytes: u64, web_bytes: u64) -> bool {
 
 /// Onglet web à hiberner en priorité quand le seuil souple est dépassé : le moins récemment
 /// actif parmi les onglets éligibles. Réutilise les protections de la politique (visible,
-/// PiP, audio, capture, téléchargement, formulaire, épinglé, grâce) et respecte
+/// PiP, audio, capture, téléchargement, formulaire, épinglé, grâce, page sensible) et respecte
 /// `hibernate_on_os_pressure`. Aucun effet sous pression critique, déjà traitée ailleurs.
 pub fn soft_budget_release_candidate(
     tabs: &[TabMeta],
@@ -171,6 +183,7 @@ pub fn soft_budget_release_candidate(
                 && !visible_tabs.contains(&t.id)
                 && !t.protection.is_protected()
                 && now_ms.saturating_sub(t.last_active_ms) >= policy.min_protect_after_active_ms
+                && !t.is_sensitive_page()
         })
         .min_by_key(|t| (t.last_active_ms, t.id))
         .map(|t| t.id)
@@ -217,7 +230,7 @@ mod tests {
                 p.hibernate_after_ms,
                 p.min_protect_after_active_ms
             ),
-            (2, 0, 120_000, 10_000)
+            (2, 0, 300_000, 60_000)
         );
         assert!(p.hibernate_on_os_pressure);
     }
@@ -272,7 +285,7 @@ mod tests {
         let tabs = [
             tab(1, Lifecycle::Live, NOW),
             tab(2, Lifecycle::Live, NOW - 1000),
-            tab(3, Lifecycle::Live, NOW - 10_000),
+            tab(3, Lifecycle::Live, NOW - 60_000),
         ];
         assert_eq!(
             run(&tabs, Some(1), MemoryPressure::Normal),
@@ -284,10 +297,69 @@ mod tests {
     }
 
     #[test]
+    fn grace_period_threshold_before_and_after() {
+        let over_cap = |idle: u64, policy: &MemoryPolicy| {
+            let tabs = [
+                tab(1, Lifecycle::Live, NOW),
+                tab(2, Lifecycle::Live, NOW - 1000),
+                tab(3, Lifecycle::Live, NOW - idle),
+            ];
+            evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Normal, policy)
+        };
+        // Avant : 10 s de grâce suffisaient à libérer l'onglet en excès.
+        let legacy = MemoryPolicy {
+            hibernate_after_ms: 120_000,
+            min_protect_after_active_ms: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            over_cap(10_000, &legacy),
+            vec![
+                MemoryAction::Throttle(TabId(2)),
+                MemoryAction::Hibernate(TabId(3))
+            ]
+        );
+        // Après : 60 s de grâce par défaut.
+        let current = MemoryPolicy::default();
+        assert_eq!(
+            over_cap(59_999, &current),
+            vec![
+                MemoryAction::Throttle(TabId(2)),
+                MemoryAction::Throttle(TabId(3))
+            ]
+        );
+        assert_eq!(
+            over_cap(60_000, &current),
+            vec![
+                MemoryAction::Throttle(TabId(2)),
+                MemoryAction::Hibernate(TabId(3))
+            ]
+        );
+    }
+
+    #[test]
+    fn hibernate_after_threshold_before_and_after() {
+        let tabs = [
+            tab(1, Lifecycle::Live, NOW),
+            tab(2, Lifecycle::Throttled, NOW - 120_000),
+        ];
+        // Avant : 2 min suffisaient. Après : l'onglet reste en veille légère jusqu'à 5 min.
+        let legacy = MemoryPolicy {
+            hibernate_after_ms: 120_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Normal, &legacy),
+            vec![MemoryAction::Hibernate(TabId(2))]
+        );
+        assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
+    }
+
+    #[test]
     fn hibernate_after_threshold() {
         let mut tabs = [
             tab(1, Lifecycle::Live, NOW),
-            tab(2, Lifecycle::Throttled, NOW - 119_999),
+            tab(2, Lifecycle::Throttled, NOW - 299_999),
         ];
         assert!(run(&tabs, Some(1), MemoryPressure::Normal).is_empty());
         tabs[1].last_active_ms -= 1;
@@ -351,7 +423,7 @@ mod tests {
     #[test]
     fn live_cap_reserves_a_slot_beyond_the_visible_panes() {
         let tabs: Vec<_> = (1..=6)
-            .map(|id| tab(id, Lifecycle::Live, NOW - 10_000 - id))
+            .map(|id| tab(id, Lifecycle::Live, NOW - 60_000 - id))
             .collect();
         assert_eq!(
             evaluate_memory_policy_with_visible(
@@ -373,7 +445,7 @@ mod tests {
         let tabs: Vec<_> = (1..=7)
             .map(|i| tab(i, Lifecycle::Live, NOW - 125_000 + i * 1000))
             .collect();
-        // Actif = 7. Le plafond de 2 conserve l'onglet 6, inactif depuis moins de 2 min.
+        // Actif = 7. Le plafond de 2 conserve l'onglet 6, le plus récent des onglets d'arrière-plan.
         let a = run(&tabs, Some(7), MemoryPressure::Normal);
         let hib: Vec<_> = a
             .iter()
@@ -551,8 +623,12 @@ mod tests {
             set(&mut t.protection);
             assert_eq!(release(t, &policy), None);
         }
-        // Grâce après activité récente.
+        // Grâce après activité récente (60 s par défaut).
         assert_eq!(release(tab(2, Lifecycle::Live, NOW - 5_000), &policy), None);
+        assert_eq!(
+            release(tab(2, Lifecycle::Live, NOW - 59_999), &policy),
+            None
+        );
         // Natif / déjà hibernée.
         let mut native = base.clone();
         native.engine = EngineKind::Native;
@@ -564,5 +640,109 @@ mod tests {
             ..MemoryPolicy::default()
         };
         assert_eq!(release(base, &off), None);
+    }
+
+    fn at(mut t: TabMeta, url: &str) -> TabMeta {
+        t.url = url.into();
+        t
+    }
+
+    const SENSITIVE_URLS: [&str; 5] = [
+        "https://site.test/#/checkout",
+        "https://demarches.gouv.fr",
+        "https://www.impots.gouv.fr/accueil",
+        "https://shop.test/fr/paiement/carte",
+        "https://accounts.example.org/ServiceLogin?continue=x",
+    ];
+
+    #[test]
+    fn sensitive_pages_get_no_automatic_action_even_under_critical_pressure() {
+        for url in SENSITIVE_URLS {
+            for pressure in [
+                MemoryPressure::Normal,
+                MemoryPressure::Warning,
+                MemoryPressure::Critical,
+            ] {
+                let tabs = [
+                    tab(1, Lifecycle::Live, NOW),
+                    at(tab(2, Lifecycle::Live, 0), url),
+                    at(tab(3, Lifecycle::Throttled, 0), url),
+                    tab(4, Lifecycle::Live, 0),
+                ];
+                let a = run(&tabs, Some(1), pressure);
+                assert!(
+                    !a.iter().any(|x| matches!(
+                        x,
+                        MemoryAction::Throttle(TabId(2 | 3))
+                            | MemoryAction::Hibernate(TabId(2 | 3))
+                    )),
+                    "{url} {pressure:?} -> {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sensitive_pages_are_skipped_by_cap_and_soft_budget_and_ordinary_pages_are_not() {
+        let sensitive = at(
+            tab(2, Lifecycle::Live, NOW - 400_000),
+            "https://site.test/#/checkout",
+        );
+        let ordinary = at(
+            tab(3, Lifecycle::Live, NOW - 300_000),
+            "https://site.test/#/catalog",
+        );
+        let tabs = [tab(1, Lifecycle::Live, NOW), sensitive, ordinary];
+        // Le plus ancien (sensible) est ignoré : l'onglet ordinaire est choisi.
+        assert_eq!(
+            soft_budget_release_candidate(
+                &tabs,
+                &[TabId(1)],
+                NOW,
+                MemoryPressure::Normal,
+                &MemoryPolicy::default()
+            ),
+            Some(TabId(3))
+        );
+        assert_eq!(
+            soft_budget_release_candidate(
+                &tabs[..2],
+                &[TabId(1)],
+                NOW,
+                MemoryPressure::Normal,
+                &MemoryPolicy::default()
+            ),
+            None
+        );
+        // Plafond de WebViews : seul l'onglet ordinaire est hibernable, l'excès reste toléré.
+        let capped = MemoryPolicy {
+            max_live_webviews: 1,
+            ..Default::default()
+        };
+        let a = evaluate_memory_policy(&tabs, Some(TabId(1)), NOW, MemoryPressure::Normal, &capped);
+        assert!(a.contains(&MemoryAction::Hibernate(TabId(3))));
+        assert!(!a.iter().any(|x| matches!(
+            x,
+            MemoryAction::Hibernate(TabId(2)) | MemoryAction::Throttle(TabId(2))
+        )));
+    }
+
+    #[test]
+    fn ordinary_pages_keep_existing_pressure_behaviour() {
+        for url in [
+            "https://example.com",
+            "https://site.test/#/catalog",
+            "https://en.wikipedia.org/wiki/Login",
+        ] {
+            let tabs = [
+                tab(1, Lifecycle::Live, NOW),
+                at(tab(2, Lifecycle::Live, 0), url),
+            ];
+            assert_eq!(
+                run(&tabs, Some(1), MemoryPressure::Critical),
+                vec![MemoryAction::Hibernate(TabId(2))],
+                "{url}"
+            );
+        }
     }
 }

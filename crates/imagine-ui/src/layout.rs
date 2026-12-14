@@ -146,7 +146,11 @@ pub struct FrameOutput {
     /// Régions verre/flou natif `(rect, radius)` de la couche flottante.
     pub floating_backdrop_regions: Vec<(Rect, f32)>,
     pub compact_active: bool,
+    /// Rangée d'onglets affichée (Compact, ou Classique à onglets masqués) : pilote les feux macOS.
     pub compact_tabs_visible: bool,
+    /// Disposition Classique à onglets masqués : la barre d'outils occupe le haut de la fenêtre
+    /// et la rangée d'onglets se révèle par-dessus elle depuis le bord haut.
+    pub classic_tabs_autohide: bool,
     /// Zones où le pointeur maintient la barre d'onglets compacte révélée.
     pub compact_hover_keep_rects: Vec<Rect>,
     /// Rectangle courant de la pilule URL ou de la pastille réduite.
@@ -444,18 +448,20 @@ fn pip_resize_anchor(
 
 /// Rectangle de la barre d'adresse en mode Horizontal (centrée entre boutons gauche et contrôles droite).
 pub fn address_bar_rect(width: f32, show_reader: bool) -> Rect {
-    address_bar_rect_ex(width, show_reader, false, false, false, 0.0)
+    address_bar_rect_ex(width, TAB_BAR_H, show_reader, false, false, false, 0.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn address_bar_rect_ex(
     width: f32,
+    top: f32,
     show_reader: bool,
     show_zoom: bool,
     show_home: bool,
     show_downloads: bool,
     reserved_right: f32,
 ) -> Rect {
-    let right = toolbar_menu_rect(width).x
+    let right = toolbar_menu_rect(width, top).x
         - reserved_right
         - if show_downloads { 32.0 } else { 0.0 }
         - if show_zoom && width >= 560.0 {
@@ -474,7 +480,7 @@ fn address_bar_rect_ex(
     let w = avail.min(660.0);
     r(
         left + (avail - w) / 2.0,
-        TAB_BAR_H + (TOOLBAR_H - 30.0) / 2.0,
+        top + (TOOLBAR_H - 30.0) / 2.0,
         w,
         30.0,
     )
@@ -490,10 +496,56 @@ fn toolbar_nav_count(w: f32) -> usize {
     }
 }
 
-fn toolbar_menu_rect(w: f32) -> Rect {
+fn toolbar_menu_rect(w: f32, top: f32) -> Rect {
     let width = DOTS_W.min(w);
     let margin = 12.0_f32.min((w - width).max(0.0));
-    r(w - margin - width, TAB_BAR_H + 8.0, width, 28.0)
+    r(w - margin - width, top + 8.0, width, 28.0)
+}
+
+/// Placement de la barre d'outils Classique : `top` est son bord haut, `width` la largeur
+/// disponible pour ses contrôles (les boutons de fenêtre Windows occupent le reste à droite).
+#[derive(Debug, Clone, Copy)]
+struct ToolbarFrame {
+    top: f32,
+    width: f32,
+}
+
+/// Vrai quand la disposition Classique masque sa rangée d'onglets : réglage actif, hors Split View
+/// (sa rangée porte les contrôles des panneaux), hors accueil et hors plein écran du contenu.
+pub fn classic_tabs_autohide_active(browser: &BrowserState, ui: &UiState) -> bool {
+    browser.settings.layout == LayoutMode::Horizontal
+        && browser.settings.classic_tabs_autohide
+        && browser.active_split_group().is_none()
+        && ui.onboarding.is_none()
+        && !ui.content_fullscreen
+}
+
+fn classic_toolbar_frame(input: &RenderInput<'_>, w: f32) -> ToolbarFrame {
+    if !classic_tabs_autohide_active(input.browser, input.ui) {
+        return ToolbarFrame {
+            top: TAB_BAR_H,
+            width: w,
+        };
+    }
+    let controls = if input.platform == PlatformChrome::Windows {
+        3.0 * WIN_BTN_H.min(w / 3.0)
+    } else {
+        0.0
+    };
+    ToolbarFrame {
+        top: 0.0,
+        width: (w - controls).max(0.0),
+    }
+}
+
+/// Avancement affiché de la rangée d'onglets Classique masquée : nul pendant la saisie dans la
+/// barre d'adresse, que la rangée recouvrirait.
+fn classic_tabs_anim(input: &RenderInput<'_>) -> f32 {
+    if input.ui.omnibox_open && !input.ui.omnibox_from_newtab {
+        0.0
+    } else {
+        input.ui.compact_tabs_anim.clamp(0.0, 1.0)
+    }
 }
 
 fn shows_reader(tab: Option<&TabMeta>) -> bool {
@@ -583,12 +635,10 @@ fn chrome_layout(
     } else if split_active {
         r(inset, TAB_BAR_H, w - 2.0 * inset, h - TAB_BAR_H - inset)
     } else {
-        r(
-            inset,
-            TAB_BAR_H + TOOLBAR_H,
-            w - 2.0 * inset,
-            h - TAB_BAR_H - TOOLBAR_H - inset,
-        )
+        // Onglets masqués : la page commence sous la barre d'outils, que la rangée d'onglets
+        // révélée recouvre sans jamais déplacer le contenu.
+        let top = classic_toolbar_frame(input, w).top + TOOLBAR_H;
+        r(inset, top, w - 2.0 * inset, (h - top - inset).max(0.0))
     };
     // Les bandeaux réduisent la zone de la WebView pour rester visibles.
     let bookmarks_visible = !vertical
@@ -801,6 +851,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         floating_backdrop_regions: Vec::new(),
         compact_active: false,
         compact_tabs_visible: false,
+        classic_tabs_autohide: false,
         compact_hover_keep_rects: Vec::new(),
         compact_pill_rect: Rect::default(),
         inline_menu_backdrop: None,
@@ -862,12 +913,39 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         out.tab_bar_rect = draw_sidebar(&mut p, input, h, &mut out);
         Anchor::Vertical
     } else {
-        let (tab_bar, menu) = draw_tab_bar(&mut p, input, w, h, &mut out);
-        out.tab_bar_rect = tab_bar;
-        let (bar, y) = if out.split_active {
-            (Rect::default(), TAB_BAR_H)
+        let toolbar = classic_toolbar_frame(input, w);
+        let (bar, y, menu) = if classic_tabs_autohide_active(input.browser, input.ui) {
+            out.classic_tabs_autohide = true;
+            let bar = draw_toolbar(&mut p, input, w, toolbar);
+            let anim = classic_tabs_anim(input);
+            out.compact_tabs_visible = input.ui.compact_tabs_revealed && anim > 0.02;
+            if anim > 0.01 {
+                // La rangée descend du bord haut au-dessus de la barre d'outils (TAB_BAR_H < TOOLBAR_H) :
+                // aucune WebView native n'est recouverte et la page ne bouge pas.
+                let top = -(1.0 - anim) * TAB_BAR_H;
+                p.quad(
+                    r(0.0, top, w, TAB_BAR_H),
+                    pal.chrome_bg.with_alpha(1.0),
+                    0.0,
+                );
+                let (tab_bar, _) = draw_tab_bar(&mut p, input, w, h, top, &mut out);
+                p.separator_h(0.0, top + TAB_BAR_H - 1.0, w);
+                out.tab_bar_rect = tab_bar;
+                out.compact_hover_keep_rects.push(r(0.0, 0.0, w, TAB_BAR_H));
+            }
+            (bar, toolbar.top + TOOLBAR_H, None)
         } else {
-            (draw_toolbar(&mut p, input, w), TAB_BAR_H + TOOLBAR_H)
+            let (tab_bar, menu) = draw_tab_bar(&mut p, input, w, h, 0.0, &mut out);
+            out.tab_bar_rect = tab_bar;
+            if out.split_active {
+                (Rect::default(), TAB_BAR_H, menu)
+            } else {
+                (
+                    draw_toolbar(&mut p, input, w, toolbar),
+                    TAB_BAR_H + TOOLBAR_H,
+                    menu,
+                )
+            }
         };
         p.quad(r(0.0, y, inset, h - y), pal.chrome_bg, 0.0);
         p.quad(r(w - inset, y, inset, h - y), pal.chrome_bg, 0.0);
@@ -878,7 +956,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         );
         Anchor::Horizontal {
             bar,
-            dots: menu.unwrap_or_else(|| toolbar_menu_rect(w)),
+            dots: menu.unwrap_or_else(|| toolbar_menu_rect(toolbar.width, toolbar.top)),
         }
     };
 
@@ -1442,7 +1520,8 @@ fn build_overlay(
                 let height = omnibox::panel_height(input.ui).min(h);
                 let width = bar.width.max(560.0).min((w - 40.0).max(w.min(120.0)));
                 let x = bar.x + (bar.width - width) / 2.0;
-                let y = TAB_BAR_H + 4.0;
+                // 4 px sous le haut de la barre d'outils, qu'elle soit sous les onglets ou en haut.
+                let y = bar.y - (TOOLBAR_H - 30.0) / 2.0 + 4.0;
                 let panel = r(
                     clamp_safe(x, 0.0, w - width),
                     clamp_safe(y, 0.0, h - height),
@@ -1506,7 +1585,7 @@ fn build_overlay(
         (panel, panel, UiAction::TogglePasswordPicker)
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
         let dropdowns = &mut out.bookmark_dropdown_panels;
-        let y = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
+        let y = classic_toolbar_frame(input, w).top + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
         let (panel, bounds) = menu::draw_bookmark_folder_dropdown(
             &mut op,
             input,
@@ -1528,7 +1607,10 @@ fn build_overlay(
         let (vertical, dots) = match anchor {
             Anchor::Vertical => (true, sidebar_menu_rect(h)),
             Anchor::Horizontal { dots, .. } | Anchor::Compact { dots, .. } => (false, dots),
-            Anchor::NewTabSearch(_) | Anchor::SplitPane(_) => (false, toolbar_menu_rect(w)),
+            Anchor::NewTabSearch(_) | Anchor::SplitPane(_) => {
+                let toolbar = classic_toolbar_frame(input, w);
+                (false, toolbar_menu_rect(toolbar.width, toolbar.top))
+            }
         };
         let (panel, bounds) =
             menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
@@ -3171,16 +3253,18 @@ fn draw_horizontal_tabs(
     }
 }
 
+/// Rangée d'onglets Classique dont le bord haut est à `top` (négatif pendant la révélation).
 fn draw_tab_bar(
     p: &mut Painter,
     input: &RenderInput<'_>,
     w: f32,
     h: f32,
+    top: f32,
     out: &mut FrameOutput,
 ) -> (Rect, Option<Rect>) {
     let pal = p.pal;
     let height = TAB_BAR_H.min(h);
-    let chrome = r(0.0, 0.0, w, height);
+    let chrome = r(0.0, top, w, height);
     p.quad(chrome, pal.chrome_bg, 0.0);
     p.hit(chrome, UiAction::StartWindowDrag);
     let (left, right) = match input.platform {
@@ -3189,14 +3273,14 @@ fn draw_tab_bar(
     };
     let available = w - left - right - 4.0;
     let menu = if out.split_active {
-        split_button_rect(left, available, 0.0, height)
+        split_button_rect(left, available, top, height)
     } else {
         None
     };
     let controls_end = menu.map_or(w - right, |menu| menu.x);
-    let button = split_button_rect(left, controls_end - left - 4.0, 0.0, height);
+    let button = split_button_rect(left, controls_end - left - 4.0, top, height);
     let tabs_end = button.map_or(controls_end, |button| button.x - 4.0);
-    let bar = r(left.min(w), 0.0, tabs_end - left, height);
+    let bar = r(left.min(w), top, tabs_end - left, height);
     draw_horizontal_tabs(p, input, bar, None, out);
     if let Some(button) = button {
         split_ui::draw_split_button(p, input, button, 1.0, out);
@@ -3205,7 +3289,7 @@ fn draw_tab_bar(
         p.icon_button(menu, "⋯", pal.text_secondary, UiAction::ToggleMenu);
     }
     if input.platform == PlatformChrome::Windows {
-        draw_window_controls(p, w, 0.0, WIN_BTN_H.min(w / 3.0), height);
+        draw_window_controls(p, w, top, WIN_BTN_H.min(w / 3.0), height);
     }
     (bar, menu)
 }
@@ -3456,15 +3540,25 @@ fn draw_pip_icon(p: &mut Painter, x: f32, y: f32, width: f32, height: f32, color
     );
 }
 
-fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
+fn draw_toolbar(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    full_w: f32,
+    frame: ToolbarFrame,
+) -> Rect {
     let pal = p.pal;
-    p.quad(r(0.0, TAB_BAR_H, w, TOOLBAR_H), pal.toolbar_bg, 0.0);
-    p.separator_h(0.0, TAB_BAR_H + TOOLBAR_H - 1.0, w);
+    let ToolbarFrame { top, width: w } = frame;
+    p.quad(r(0.0, top, full_w, TOOLBAR_H), pal.toolbar_bg, 0.0);
+    p.separator_h(0.0, top + TOOLBAR_H - 1.0, full_w);
+    if top < TAB_BAR_H {
+        // Onglets masqués : les espaces libres de la barre d'outils déplacent la fenêtre.
+        p.hit(r(0.0, top, full_w, TOOLBAR_H), UiAction::StartWindowDrag);
+    }
     let nav_count = toolbar_nav_count(w);
     let show_home = input.browser.settings.show_home_button && w >= 440.0;
     let show_downloads = input.browser.settings.show_downloads_button && w >= 480.0;
     if nav_count > 0 {
-        nav_buttons(p, input, 12.0, TAB_BAR_H + 8.0, 28.0, 32.0, nav_count == 3);
+        nav_buttons(p, input, 12.0, top + 8.0, 28.0, 32.0, nav_count == 3);
     }
 
     let tab = input.browser.active_tab_meta();
@@ -3476,7 +3570,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let zoomed = tab.filter(|t| (t.zoom_factor - 1.0).abs() > 0.01 && w >= 560.0);
     if show_home {
         p.icon_button(
-            r(108.0, TAB_BAR_H + 8.0, 28.0, 28.0),
+            r(108.0, top + 8.0, 28.0, 28.0),
             "⌂",
             pal.text_secondary,
             UiAction::GoHome,
@@ -3492,6 +3586,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     let reserved_right = update_space + if show_pip { PIP_SPACE } else { 0.0 };
     let bar = address_bar_rect_ex(
         w,
+        top,
         show_reader,
         zoomed.is_some(),
         show_home,
@@ -3501,7 +3596,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     draw_address_bar(p, input, bar);
 
     // Contrôles ancrés au bord droit.
-    let dots = toolbar_menu_rect(w);
+    let dots = toolbar_menu_rect(w, top);
     p.icon_button(dots, "⋯", pal.text_secondary, UiAction::ToggleMenu);
     let mut left_edge = dots.x - update_space;
     if show_update {
@@ -3526,7 +3621,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     if let Some(t) = zoomed {
         let rc = r(
             left_edge - 8.0 - ZOOM_W,
-            TAB_BAR_H + (TOOLBAR_H - 24.0) / 2.0,
+            top + (TOOLBAR_H - 24.0) / 2.0,
             ZOOM_W,
             24.0,
         );
@@ -3550,7 +3645,7 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
     if show_reader {
         let rc = r(
             left_edge - 8.0 - READER_W,
-            TAB_BAR_H + (TOOLBAR_H - 26.0) / 2.0,
+            top + (TOOLBAR_H - 26.0) / 2.0,
             READER_W,
             26.0,
         );
@@ -3582,12 +3677,16 @@ fn draw_toolbar(p: &mut Painter, input: &RenderInput<'_>, w: f32) -> Rect {
 
     // Barre de progression façon Safari.
     if tab.is_some_and(|t| t.is_loading) && input.ui.load_progress > 0.0 {
-        let pw = w * input.ui.load_progress.clamp(0.05, 1.0);
+        let pw = full_w * input.ui.load_progress.clamp(0.05, 1.0);
         p.quad(
-            r(0.0, TAB_BAR_H + TOOLBAR_H - PROGRESS_H, pw, PROGRESS_H),
+            r(0.0, top + TOOLBAR_H - PROGRESS_H, pw, PROGRESS_H),
             pal.accent_bright,
             0.0,
         );
+    }
+    if w < full_w {
+        // Boutons de fenêtre Windows : toujours accessibles quand la rangée d'onglets est masquée.
+        draw_window_controls(p, full_w, top, (full_w - w) / 3.0, TOOLBAR_H);
     }
     bar
 }

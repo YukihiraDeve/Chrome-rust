@@ -695,6 +695,12 @@ window.addEventListener('scroll',csched,{passive:true});
 window.addEventListener('pageshow',csched,{passive:true});
 var nv=function(){var h=window.history,n=h.length;P({type:'nav',canBack:n>1,canForward:false})};
 window.addEventListener('load',nv);window.addEventListener('popstate',nv);
+// Routes SPA (pushState/replaceState, fragment) : simple signal regroupé, l'URL est relue nativement.
+var nh=location.href,nq=null,nc=function(){nq=null;if(location.href!==nh){nh=location.href;nv()}};
+var ns=function(){if(nq===null)nq=setTimeout(nc,250)};
+window.addEventListener('hashchange',ns);
+if(window.navigation&&typeof navigation.addEventListener==='function'&&'oncurrententrychange' in navigation){navigation.addEventListener('currententrychange',ns)}
+else{['pushState','replaceState'].forEach(function(k){var o=history[k];if(typeof o==='function')history[k]=function(){var r=o.apply(this,arguments);ns();return r}})}
 const passwordInput = 'input[type=password]';
 const textInput = 'input:is([type=text],[type=tel],:not([type]))';
 const namedIdentifier = 'input[type=email],input[name=identifier],input[autocomplete~="username" i],' +
@@ -1315,6 +1321,9 @@ try {
         let on = build_init_script(true);
         assert!(off.contains("form_dirty") && off.contains("'scroll'") && off.contains("'nav'"));
         assert!(off.contains("'audio'"));
+        // Routes SPA : un signal de navigation, sans transmettre l'URL de la page.
+        assert!(off.contains("currententrychange") && off.contains("'pushState','replaceState'"));
+        assert!(off.contains("hashchange"));
         assert!(!on.contains("__imagineFind"));
         assert!(!off.contains("doubleclick.net"));
         assert!(on.contains("\"doubleclick.net\"") && on.contains("XMLHttpRequest"));

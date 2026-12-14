@@ -607,6 +607,15 @@ pub struct TabMeta {
     pub zoom_factor: f64,
 }
 
+impl TabMeta {
+    /// Page à ne jamais décharger automatiquement (paiement, banque, administration, services
+    /// publics, identité / connexion / validation). Analyse locale de `self.url`, sans effet
+    /// de bord ni journalisation.
+    pub fn is_sensitive_page(&self) -> bool {
+        crate::sensitive_page::is_sensitive_url(&self.url)
+    }
+}
+
 pub const BOOKMARKS_BAR_FOLDER_ID: i64 = 1;
 pub const OTHER_BOOKMARKS_FOLDER_ID: i64 = 2;
 

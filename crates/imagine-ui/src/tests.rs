@@ -75,9 +75,12 @@ fn test_input<'a>(b: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
     }
 }
 
+/// Navigateur de test ; en Classique, la rangée d'onglets reste fixe (géométrie historique).
+/// Les tests du masquage automatique partent de [`autohide_browser`].
 fn browser(layout: LayoutMode) -> BrowserState {
     let mut b = BrowserState::new_with_defaults(0);
     b.settings.layout = layout;
+    b.settings.classic_tabs_autohide = false;
     b
 }
 
@@ -2360,6 +2363,99 @@ fn memory_page_eco_toggle_shows_current_mode() {
             .iter()
             .any(|q| q.x == eco.x && q.y == eco.y && q.fill == fill && q.border_width == border));
     }
+}
+
+#[test]
+fn memory_page_protects_sensitive_background_tabs_including_long_urls() {
+    let long = "t".repeat(9000);
+    let sensitive_urls = [
+        format!("https://shop.test/checkout?token={long}"),
+        format!("https://www.impots.gouv.fr/accueil?jeton={long}"),
+        "https://shop.test/checkout".to_string(),
+    ];
+    let mut b = browser(LayoutMode::Vertical);
+    let sensitive: Vec<_> = sensitive_urls
+        .iter()
+        .map(|u| b.open_url_in_new_tab(u, 1))
+        .collect();
+    let ordinary = b.open_url_in_new_tab("https://site.test/blog", 1);
+    b.open_url_in_new_tab("https://active.test/", 1);
+    b.navigate_active("imagine://memory", 2);
+    let f = frame(
+        &b,
+        &UiState::default(),
+        ResolvedTheme::Dark,
+        PlatformChrome::MacOs,
+        true,
+        None,
+    );
+    assert_drawn(&f);
+    for id in sensitive {
+        let t = b.tab(id).unwrap();
+        assert!(t.is_sensitive_page(), "{id:?}");
+        assert!(!has(&f, &UiAction::HibernateTab(id)), "{id:?}");
+        assert!(has(&f, &UiAction::TogglePinTab(id)));
+    }
+    assert!(has(&f, &UiAction::HibernateTab(ordinary)));
+    let count = |label: &str| f.main_list.texts.iter().filter(|t| t.text == label).count();
+    let (badges, disabled) = (count("Sensible"), count("Protégée"));
+    assert_eq!((badges, disabled), (3, 3));
+    // Seuls les onglets ordinaires gardent une action Hiberner cliquable.
+    let hib_actions = f
+        .hit_boxes
+        .iter()
+        .filter(|h| matches!(h.action, UiAction::HibernateTab(_)))
+        .count();
+    assert_eq!(hib_actions, 1);
+}
+
+#[test]
+fn memory_page_shows_pinned_and_sensitive_badges_inside_the_protection_column() {
+    for w in [1280.0, 700.0] {
+        let mut b = browser(LayoutMode::Vertical);
+        let id = b.open_url_in_new_tab("https://shop.test/checkout", 1);
+        b.toggle_pin(id);
+        b.open_url_in_new_tab("https://active.test/", 1);
+        b.navigate_active("imagine://memory", 2);
+        let ui = UiState::default();
+        let mut input = test_input(&b, &ui);
+        input.width = w;
+        let f = build_frame(&input);
+        let hib = f.main_list.texts.iter().find(|t| t.text == "Protégée");
+        let hib = hib.expect("indication visible");
+        for label in ["Sensible", "Épinglé"] {
+            let badge = f.main_list.texts.iter().find(|t| t.text == label);
+            let badge = badge.unwrap_or_else(|| panic!("badge {label} absent à {w}"));
+            assert!(badge.x + badge.max_width <= hib.x, "{label} déborde à {w}");
+        }
+    }
+}
+
+#[test]
+fn protection_badges_wrap_inside_their_column() {
+    let all = [
+        "Sensible",
+        "Audio",
+        "Capture",
+        "Téléchargement",
+        "Formulaire",
+        "Épinglé",
+    ];
+    // Colonne large : une seule ligne ; colonne étroite : deux lignes, jamais de débordement.
+    for width in [600.0, 266.0, 190.0, 120.0] {
+        let slots = crate::pages::badge_slots(&all, 100.0, width, 0.0);
+        assert_eq!(slots[0].0, "Sensible", "le badge sensible est prioritaire");
+        for (label, rc) in &slots {
+            let inside = rc.x >= 100.0 && rc.x + rc.width <= 100.0 + width + 0.01;
+            assert!(inside, "{label} à {width}");
+            assert!(rc.y >= 0.0 && rc.y + rc.height <= 48.0, "{label} à {width}");
+        }
+        if width >= 600.0 {
+            assert_eq!(slots.len(), all.len());
+            assert!(slots.iter().all(|(_, rc)| rc.y == slots[0].1.y));
+        }
+    }
+    assert_eq!(crate::pages::badge_slots(&[], 0.0, 100.0, 0.0).len(), 0);
 }
 
 #[test]
@@ -9686,5 +9782,293 @@ mod extensions_ui {
             })
             .expect("libellé du bouton d'annulation à 700×520");
         assert_eq!(normal_cancel_span.text, "Annuler");
+    }
+}
+
+// ─────────────── Classique : masquage automatique de la rangée d'onglets ───────────────
+
+fn autohide_browser() -> BrowserState {
+    let mut b = BrowserState::new_with_defaults(0);
+    b.settings.layout = LayoutMode::Horizontal;
+    assert!(b.settings.classic_tabs_autohide, "activé par défaut");
+    b.navigate_active("https://example.com", 1);
+    b.open_url_in_new_tab("https://example.org", 2);
+    b
+}
+
+fn revealed(anim: f32) -> UiState {
+    UiState {
+        compact_tabs_revealed: anim > 0.0,
+        compact_tabs_anim: anim,
+        ..UiState::default()
+    }
+}
+
+fn sized<'a>(
+    b: &'a BrowserState,
+    ui: &'a UiState,
+    platform: PlatformChrome,
+    width: f32,
+) -> RenderInput<'a> {
+    RenderInput {
+        platform,
+        width,
+        ..test_input(b, ui)
+    }
+}
+
+fn tab_hits(f: &FrameOutput) -> Vec<imagine_engine::Rect> {
+    f.hit_boxes
+        .iter()
+        .filter(|h| matches!(h.action, UiAction::ActivateTab(_) | UiAction::NewTab))
+        .map(|h| h.rect)
+        .collect()
+}
+
+#[test]
+fn classic_autohide_hides_tab_row_and_lifts_the_toolbar() {
+    let b = autohide_browser();
+    let ui = UiState::default();
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.classic_tabs_autohide && !f.compact_active);
+    assert!(!f.compact_tabs_visible, "feux macOS masqués avec la rangée");
+    assert!(f.tab_rects.is_empty() && tab_hits(&f).is_empty());
+    assert_eq!(f.content_rect.y, TOOLBAR_H);
+    assert_eq!(f.content_rect.height, 800.0 - TOOLBAR_H);
+    let bar = find(&f, &UiAction::OpenOmnibox);
+    assert!(bar.y > 0.0 && bar.y + bar.height < TOOLBAR_H, "{bar:?}");
+    let menu = find(&f, &UiAction::ToggleMenu);
+    assert!(menu.y + menu.height <= TOOLBAR_H);
+    assert_eq!(f.hit_test_main(640.0, 2.0), Some(UiAction::StartWindowDrag));
+    assert_eq!(
+        f.hit_test_main(center(&bar).0, center(&bar).1),
+        Some(UiAction::OpenOmnibox)
+    );
+
+    // Désactivé : comportement classique actuel, barre d'outils sous la rangée d'onglets.
+    let mut fixed = b.clone();
+    fixed.settings.classic_tabs_autohide = false;
+    let g = build_frame(&test_input(&fixed, &ui));
+    assert!(!g.classic_tabs_autohide);
+    assert_eq!(g.content_rect.y, TAB_BAR_H + TOOLBAR_H);
+    assert_eq!(g.tab_rects.len(), 2);
+    let fixed_bar = find(&g, &UiAction::OpenOmnibox);
+    assert_eq!((fixed_bar.x, fixed_bar.width), (bar.x, bar.width));
+    assert_eq!(fixed_bar.y - bar.y, TAB_BAR_H);
+    assert_eq!(g.hit_test_main(640.0, 2.0), Some(UiAction::StartWindowDrag));
+    assert!(g.compact_hover_keep_rects.is_empty());
+}
+
+#[test]
+fn classic_autohide_reveal_overlays_the_toolbar_without_moving_the_page() {
+    let b = autohide_browser();
+    let hidden = build_frame(&test_input(&b, &UiState::default()));
+    for anim in [0.5, 1.0] {
+        let ui = revealed(anim);
+        let f = build_frame(&test_input(&b, &ui));
+        assert_eq!(f.content_rect, hidden.content_rect, "aucun saut à {anim}");
+        assert!(f.compact_tabs_visible);
+        assert_eq!(f.tab_rects.len(), 2);
+        let top = -(1.0 - anim) * TAB_BAR_H;
+        assert_eq!(f.tab_bar_rect.y, top);
+        for (id, rc) in &f.tab_rects {
+            assert!(rc.x >= MAC_TRAFFIC_LIGHTS_W, "feux macOS dégagés");
+            assert!(rc.y + rc.height <= top + TAB_BAR_H);
+            if anim == 1.0 {
+                let (x, y) = center(rc);
+                assert_eq!(f.hit_test_main(x, y), Some(UiAction::ActivateTab(*id)));
+            }
+        }
+        assert_eq!(
+            f.compact_hover_keep_rects,
+            vec![r(0.0, 0.0, 1280.0, TAB_BAR_H)]
+        );
+    }
+    // Rangée entièrement révélée : elle masque la barre d'adresse mais la bande basse de la barre
+    // d'outils reste à elle, et la rangée ne déborde jamais sur la page.
+    let f = build_frame(&test_input(&b, &revealed(1.0)));
+    let bar = find(&hidden, &UiAction::OpenOmnibox);
+    assert_ne!(
+        f.hit_test_main(center(&bar).0, center(&bar).1),
+        Some(UiAction::OpenOmnibox)
+    );
+    assert_eq!(
+        f.hit_test_main(640.0, TAB_BAR_H + 2.0),
+        Some(UiAction::StartWindowDrag)
+    );
+    assert!(tab_hits(&f)
+        .iter()
+        .all(|rc| rc.y + rc.height <= f.content_rect.y));
+}
+
+#[test]
+fn classic_autohide_hides_window_buttons_at_the_start_of_the_tab_slide_out() {
+    let b = autohide_browser();
+    let build = |ui: &UiState| build_frame(&sized(&b, ui, PlatformChrome::MacOs, 1280.0));
+
+    assert!(!build(&revealed(0.02)).compact_tabs_visible);
+    assert!(build(&revealed(0.03)).compact_tabs_visible);
+
+    let mut hiding = revealed(1.0);
+    hiding.compact_tabs_revealed = false;
+    for anim in [1.0, 0.5] {
+        hiding.compact_tabs_anim = anim;
+        let frame = build(&hiding);
+        assert!(!frame.tab_rects.is_empty());
+        assert!(!frame.compact_tabs_visible, "{anim}");
+    }
+}
+
+#[test]
+fn classic_autohide_keeps_omnibox_uncovered_and_skips_split_view() {
+    let mut b = autohide_browser();
+    let mut ui = revealed(1.0);
+    ui.omnibox_open = true;
+    let f = build_frame(&test_input(&b, &ui));
+    assert!(f.tab_rects.is_empty() && !f.compact_tabs_visible);
+
+    // Split View : la rangée porte les contrôles des panneaux, elle reste fixe.
+    let tabs: Vec<TabId> = b.tabs.iter().map(|t| t.id).collect();
+    b.split_tabs_together(&tabs, None, 3).unwrap();
+    let f = build_frame(&test_input(&b, &UiState::default()));
+    assert!(f.split_active && !f.classic_tabs_autohide);
+    assert_eq!(f.content_rect.y, TAB_BAR_H);
+    assert!(!tab_hits(&f).is_empty());
+}
+
+#[test]
+fn classic_autohide_keeps_window_controls_and_menu_reachable_at_any_width() {
+    let b = autohide_browser();
+    for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+        for width in [240.0, 320.0, 480.0, 640.0, 1280.0] {
+            for anim in [0.0, 1.0] {
+                let ui = revealed(anim);
+                let f = build_frame(&sized(&b, &ui, platform, width));
+                let ctx = format!("{platform:?} {width} anim={anim}");
+                assert!(f.classic_tabs_autohide, "{ctx}");
+                assert_eq!(f.content_rect.y, TOOLBAR_H, "{ctx}");
+                for hit in &f.hit_boxes {
+                    if hit.rect.width > 0.0 && hit.rect.height > 0.0 {
+                        assert!(
+                            hit.rect.x >= -0.01 && hit.rect.x + hit.rect.width <= width + 0.01,
+                            "{ctx} {hit:?}"
+                        );
+                    }
+                }
+                let windows = platform == PlatformChrome::Windows;
+                for action in [
+                    UiAction::WindowMinimize,
+                    UiAction::WindowMaximize,
+                    UiAction::WindowClose,
+                ] {
+                    assert_eq!(has(&f, &action), windows, "{ctx} {action:?}");
+                    if windows {
+                        let rc = find(&f, &action);
+                        let (x, y) = center(&rc);
+                        assert_eq!(f.hit_test_main(x, y), Some(action.clone()), "{ctx}");
+                        // Même colonne masquée ou révélée : le clic au coin ne change pas de cible.
+                        assert_eq!(f.hit_test_main(x, 4.0), Some(action), "{ctx}");
+                    }
+                }
+                if anim == 0.0 {
+                    let menu = find(&f, &UiAction::ToggleMenu);
+                    let (x, y) = center(&menu);
+                    assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleMenu), "{ctx}");
+                    if windows {
+                        let controls = find(&f, &UiAction::WindowMinimize);
+                        assert!(menu.x + menu.width <= controls.x, "{ctx}");
+                    }
+                    if let Some(bar) = f
+                        .hit_boxes
+                        .iter()
+                        .find(|h| h.action == UiAction::OpenOmnibox)
+                    {
+                        assert!(bar.rect.x + bar.rect.width <= menu.x, "{ctx}");
+                    }
+                } else {
+                    assert!(!tab_hits(&f).is_empty(), "{ctx}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn classic_autohide_setting_leaves_compact_and_vertical_unchanged() {
+    for layout in [LayoutMode::Compact, LayoutMode::Vertical] {
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let mut on = autohide_browser();
+            on.settings.layout = layout;
+            let mut off = on.clone();
+            off.settings.classic_tabs_autohide = false;
+            for ui in [UiState::default(), revealed(1.0)] {
+                let a = build_frame(&sized(&on, &ui, platform, 1280.0));
+                let b = build_frame(&sized(&off, &ui, platform, 1280.0));
+                let ctx = format!("{layout:?} {platform:?}");
+                assert!(!a.classic_tabs_autohide, "{ctx}");
+                assert_eq!(a.content_rect, b.content_rect, "{ctx}");
+                assert_eq!(a.tab_rects, b.tab_rects, "{ctx}");
+                assert_eq!(a.compact_tabs_visible, b.compact_tabs_visible, "{ctx}");
+                assert_eq!(
+                    a.hit_boxes
+                        .iter()
+                        .map(|h| (h.rect, h.action.clone()))
+                        .collect::<Vec<_>>(),
+                    b.hit_boxes
+                        .iter()
+                        .map(|h| (h.rect, h.action.clone()))
+                        .collect::<Vec<_>>(),
+                    "{ctx}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn classic_autohide_docks_bookmarks_bar_under_the_lifted_toolbar() {
+    let mut b = BrowserState::new_with_defaults(0);
+    b.settings.layout = LayoutMode::Horizontal;
+    b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
+    let f = build_frame(&test_input(&b, &UiState::default()));
+    assert_eq!(f.content_rect.y, TOOLBAR_H + BOOKMARKS_BAR_H);
+    b.settings.classic_tabs_autohide = false;
+    let g = build_frame(&test_input(&b, &UiState::default()));
+    assert_eq!(g.content_rect.y, TAB_BAR_H + TOOLBAR_H + BOOKMARKS_BAR_H);
+}
+
+#[test]
+fn customize_offers_tab_autohide_only_in_classic_layout() {
+    for layout in [
+        LayoutMode::Horizontal,
+        LayoutMode::Compact,
+        LayoutMode::Vertical,
+    ] {
+        let mut b = autohide_browser();
+        b.settings.layout = layout;
+        let ui = UiState {
+            customize_open: true,
+            ..UiState::default()
+        };
+        let f = build_frame(&test_input(&b, &ui));
+        let classic = layout == LayoutMode::Horizontal;
+        assert_eq!(
+            has(&f, &UiAction::ToggleClassicTabsAutohide),
+            classic,
+            "{layout:?}"
+        );
+        assert_eq!(
+            has(&f, &UiAction::ToggleCompactTabsPinned),
+            layout == LayoutMode::Compact,
+            "{layout:?}"
+        );
+        if classic {
+            let rc = find(&f, &UiAction::ToggleClassicTabsAutohide);
+            let (x, y) = center(&rc);
+            assert_eq!(
+                f.hit_test_main(x, y),
+                Some(UiAction::ToggleClassicTabsAutohide)
+            );
+        }
     }
 }

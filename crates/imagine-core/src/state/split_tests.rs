@@ -307,3 +307,51 @@ fn ratios_equalize_per_group_and_visible_panels_resist_lifecycle_updates() {
     assert!(!b.mark_tab_hibernated(c));
     assert!(b.mark_tab_hibernated(background));
 }
+
+#[test]
+fn split_operations_date_only_tabs_leaving_visibility() {
+    let (mut b, [hidden, a, b1, c]) = browser();
+    // `hidden` est caché : sa date ne doit plus être modifiée ensuite.
+    b.activate_tab(a, 10);
+    b.tab_mut(hidden).unwrap().last_active_ms = 7;
+    // Création du groupe : aucun onglet visible ne disparaît, le caché garde sa date.
+    b.split_tabs_together(&[a, b1], None, 500).unwrap();
+    assert_eq!(b.tab(hidden).unwrap().last_active_ms, 7);
+    assert_eq!(b.visible_tabs(), [a, b1]);
+    // Activer un onglet hors groupe date les deux panneaux qui quittent le premier plan.
+    b.tab_mut(a).unwrap().last_active_ms = 1;
+    b.tab_mut(b1).unwrap().last_active_ms = 2;
+    b.activate_tab(c, 1_000_000);
+    assert_eq!(b.tab(a).unwrap().last_active_ms, 1_000_000);
+    assert_eq!(b.tab(b1).unwrap().last_active_ms, 1_000_000);
+    assert_eq!(b.tab(hidden).unwrap().last_active_ms, 7);
+}
+
+#[test]
+fn leaving_a_group_by_opening_a_tab_dates_every_pane() {
+    let (mut b, [a, b1, c]) = browser();
+    b.split_tabs_together(&[a, b1], None, 5).unwrap();
+    b.tab_mut(a).unwrap().last_active_ms = 1;
+    b.tab_mut(b1).unwrap().last_active_ms = 2;
+    b.tab_mut(c).unwrap().last_active_ms = 3;
+    let opened = b.open_url_in_new_tab("https://new.example.com", 900_000);
+    assert_eq!(b.tab(a).unwrap().last_active_ms, 900_000);
+    assert_eq!(b.tab(b1).unwrap().last_active_ms, 900_000);
+    assert_eq!(b.tab(c).unwrap().last_active_ms, 3);
+    let copy = b.duplicate_tab(opened, 1_200_000).unwrap();
+    assert_eq!(b.tab(opened).unwrap().last_active_ms, 1_200_000);
+    assert_eq!(b.tab(copy).unwrap().last_active_ms, 1_200_000);
+    assert_eq!(b.tab(a).unwrap().last_active_ms, 900_000);
+}
+
+#[test]
+fn collapsing_a_group_to_single_dates_the_panes_that_leave() {
+    let (mut b, [a, b1]) = browser();
+    b.split_tabs_together(&[a, b1], None, 5).unwrap();
+    b.activate_tab(a, 5);
+    b.tab_mut(b1).unwrap().last_active_ms = 1;
+    b.set_active_split_layout(Single, 800_000);
+    assert_eq!(b.visible_tabs(), [a]);
+    assert_eq!(b.tab(b1).unwrap().last_active_ms, 800_000);
+    assert_eq!(b.tab(a).unwrap().last_active_ms, 800_000);
+}

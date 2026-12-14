@@ -20,6 +20,10 @@ pub struct AppSettings {
     pub compact_tabs_pinned: bool,
     #[serde(default)]
     pub compact_hint_dismissed: bool,
+    /// Disposition Classique : la rangée d'onglets se masque et se révèle au bord haut.
+    /// Absent des anciens profils : activé.
+    #[serde(default = "default_true")]
+    pub classic_tabs_autohide: bool,
     pub theme: ThemeMode,
     #[serde(default)]
     pub memory_policy: MemoryPolicy,
@@ -106,6 +110,7 @@ impl Default for AppSettings {
             layout: LayoutMode::Compact,
             compact_tabs_pinned: false,
             compact_hint_dismissed: false,
+            classic_tabs_autohide: true,
             theme: ThemeMode::System,
             memory_policy: MemoryPolicy::default(),
             google_suggestions_enabled: true,
@@ -144,6 +149,7 @@ impl AppSettings {
         self.accent = defaults.accent;
         self.layout = defaults.layout;
         self.compact_tabs_pinned = defaults.compact_tabs_pinned;
+        self.classic_tabs_autohide = defaults.classic_tabs_autohide;
         self.show_home_button = defaults.show_home_button;
         self.show_downloads_button = defaults.show_downloads_button;
         self.show_bookmarks_bar = defaults.show_bookmarks_bar;
@@ -225,6 +231,7 @@ impl BrowserState {
     }
 
     fn insert_tab(&mut self, intent: InputIntent, now_ms: u64) -> TabId {
+        let before = self.visible_tabs();
         let id = self.alloc_id();
         let (url, engine, title) = match intent {
             InputIntent::Internal(p) => (
@@ -255,7 +262,19 @@ impl BrowserState {
             zoom_factor: 1.0,
         });
         self.active_tab = Some(id);
+        self.touch_left_visibility(&before, now_ms);
         id
+    }
+
+    /// Date de sortie du premier plan : les onglets visibles dans `before` qui ne le sont plus
+    /// reçoivent `now_ms`. Les onglets déjà cachés gardent leur date.
+    fn touch_left_visibility(&mut self, before: &[TabId], now_ms: u64) {
+        let after = self.visible_tabs();
+        for id in before.iter().filter(|id| !after.contains(id)) {
+            if let Some(t) = self.tab_mut(*id) {
+                t.last_active_ms = now_ms;
+            }
+        }
     }
 
     /// Ferme un onglet. L'actif est remplacé par son voisin ; fermer le dernier ouvre un nouvel onglet.
@@ -281,6 +300,7 @@ impl BrowserState {
     /// Retire un onglet pour le transférer vers une autre fenêtre.
     pub fn detach_tab(&mut self, id: TabId, now_ms: u64) -> Option<TabMeta> {
         let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let before = self.visible_tabs();
         let neighbor_in_group = self.split_membership(id).and_then(|(group, pane)| {
             let panes = &self.split_groups[group].panes;
             panes
@@ -301,6 +321,7 @@ impl BrowserState {
                 self.activate_tab(neighbor, now_ms);
             }
         }
+        self.touch_left_visibility(&before, now_ms);
         Some(tab)
     }
 
@@ -343,6 +364,7 @@ impl BrowserState {
     /// Duplique l'onglet `id` juste à côté et l'active.
     pub fn duplicate_tab(&mut self, id: TabId, now_ms: u64) -> Option<TabId> {
         let pos = self.tabs.iter().position(|t| t.id == id)?;
+        let before = self.visible_tabs();
         let src = self.tabs[pos].clone();
         let new_id = self.alloc_id();
         let mut copy = src;
@@ -359,6 +381,7 @@ impl BrowserState {
         copy.snapshot_path = None;
         self.tabs.insert(self.split_tab_range(pos).end, copy);
         self.active_tab = Some(new_id);
+        self.touch_left_visibility(&before, now_ms);
         Some(new_id)
     }
 
@@ -439,6 +462,7 @@ impl BrowserState {
 
     /// Active un onglet ; un onglet WebView hibernée/throttled repasse `Live`.
     pub fn activate_tab(&mut self, id: TabId, now_ms: u64) -> bool {
+        let before = self.visible_tabs();
         let Some(t) = self.tab_mut(id) else {
             return false;
         };
@@ -453,6 +477,7 @@ impl BrowserState {
         if let Some((group, pane)) = self.split_membership(id) {
             self.split_groups[group].active_pane = pane;
         }
+        self.touch_left_visibility(&before, now_ms);
         true
     }
 
@@ -477,6 +502,12 @@ impl BrowserState {
     }
 
     pub fn set_active_split_layout(&mut self, layout: SplitLayout, now: u64) {
+        let before = self.visible_tabs();
+        self.set_active_split_layout_inner(layout, now);
+        self.touch_left_visibility(&before, now);
+    }
+
+    fn set_active_split_layout_inner(&mut self, layout: SplitLayout, now: u64) {
         let Some(active) = self.active_tab else {
             return;
         };
@@ -541,6 +572,7 @@ impl BrowserState {
                 return None;
             }
         }
+        let before = self.visible_tabs();
         let first = self.tabs.iter().position(|tab| tabs.contains(&tab.id))?;
         let anchor = self.tabs[self.split_tab_range(first).start].id;
         let focus = self
@@ -548,7 +580,9 @@ impl BrowserState {
             .filter(|tab| tabs.contains(tab))
             .unwrap_or(tabs[0]);
         self.remove_split_memberships(tabs);
-        Some(self.place_split_group(None, layout, tabs.to_vec(), anchor, focus, now))
+        let group = self.place_split_group(None, layout, tabs.to_vec(), anchor, focus, now);
+        self.touch_left_visibility(&before, now);
+        Some(group)
     }
 
     pub fn split_tab_with_active(
@@ -588,9 +622,12 @@ impl BrowserState {
             .active_tab
             .filter(|tab| panes.contains(tab))
             .unwrap_or(partner);
+        let before = self.visible_tabs();
         self.remove_split_memberships(&[dragged_or_other]);
         let group = self.split_membership(partner).map(|(index, _)| index);
-        Some(self.place_split_group(group, layout, panes, anchor, focus, now))
+        let id = self.place_split_group(group, layout, panes, anchor, focus, now);
+        self.touch_left_visibility(&before, now);
+        Some(id)
     }
 
     pub fn replace_split_pane_with_tab(
@@ -606,13 +643,16 @@ impl BrowserState {
         {
             return false;
         }
+        let before = self.visible_tabs();
         self.remove_split_memberships(&[chosen_tab]);
         if let Some((group, pane)) = self.split_membership(picker_tab) {
             self.split_groups[group].panes[pane] = chosen_tab;
         }
         self.place_split_panes(&[chosen_tab], picker_tab);
         self.tabs.retain(|tab| tab.id != picker_tab);
-        self.activate_tab(chosen_tab, now)
+        let activated = self.activate_tab(chosen_tab, now);
+        self.touch_left_visibility(&before, now);
+        activated
     }
 
     pub fn swap_split_pane_next(&mut self, tab: TabId) -> bool {
@@ -649,6 +689,7 @@ impl BrowserState {
             return false;
         };
         let last = *group.panes.last().unwrap();
+        let before = self.visible_tabs();
         self.remove_split_memberships(&[tab]);
         if tab != last {
             let from = self.tabs.iter().position(|meta| meta.id == tab).unwrap();
@@ -659,6 +700,7 @@ impl BrowserState {
         if self.active_tab == Some(tab) {
             self.activate_tab(tab, now);
         }
+        self.touch_left_visibility(&before, now);
         true
     }
 
@@ -1075,6 +1117,76 @@ mod tests {
     }
 
     #[test]
+    fn opening_or_duplicating_dates_the_tab_leaving_the_foreground() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("https://a.com", 1_000);
+        let hidden = s.open_url_in_new_tab("https://h.com", 2_000);
+        let b = s.open_url_in_new_tab("https://b.com", 900_000);
+        // `a` a été quitté à 2 000 puis n'a plus bougé : sa date ne change pas.
+        assert_eq!(s.tab(a).unwrap().last_active_ms, 2_000);
+        // `hidden` (affiché de 2 000 à 900 000) est daté à la sortie.
+        assert_eq!(s.tab(hidden).unwrap().last_active_ms, 900_000);
+        assert_eq!(s.tab(b).unwrap().last_active_ms, 900_000);
+        let d = s.duplicate_tab(b, 1_500_000).unwrap();
+        assert_eq!(s.tab(b).unwrap().last_active_ms, 1_500_000);
+        assert_eq!(s.tab(d).unwrap().last_active_ms, 1_500_000);
+        // Onglet déjà caché : date intacte.
+        assert_eq!(s.tab(hidden).unwrap().last_active_ms, 900_000);
+        assert_eq!(s.tab(a).unwrap().last_active_ms, 2_000);
+    }
+
+    #[test]
+    fn activate_tab_dates_the_departing_tab_and_keeps_hidden_dates() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let a = s.open_url_in_new_tab("https://a.com", 100);
+        let b = s.open_url_in_new_tab("https://b.com", 200);
+        let c = s.open_url_in_new_tab("https://c.com", 300);
+        assert!(s.activate_tab(a, 600_000));
+        assert_eq!(s.tab(c).unwrap().last_active_ms, 600_000);
+        assert_eq!(s.tab(b).unwrap().last_active_ms, 300);
+        // Réactiver l'onglet déjà actif ne date personne d'autre.
+        assert!(s.activate_tab(a, 700_000));
+        assert_eq!(s.tab(c).unwrap().last_active_ms, 600_000);
+        assert_eq!(s.tab(b).unwrap().last_active_ms, 300);
+    }
+
+    #[test]
+    fn foreground_exit_grace_is_measured_from_the_switch_not_the_first_display() {
+        use crate::{evaluate_memory_policy, MemoryAction, MemoryPolicy, MemoryPressure};
+        let mut s = BrowserState::new_empty_with_id_base(1);
+        let a = s.open_url_in_new_tab("https://a.com", 0);
+        let b = s.open_url_in_new_tab("https://b.com", 0);
+        let c = s.open_url_in_new_tab("https://c.com", 0);
+        s.activate_tab(a, 0);
+
+        // `a` reste affiché 10 min, puis on bascule sur `b`.
+        let switch = 600_000;
+        s.activate_tab(b, switch);
+        // Troisième WebView vivante, plus récente : `a` est le seul candidat au dépassement.
+        s.tab_mut(c).unwrap().last_active_ms = switch + 1;
+        let policy = MemoryPolicy::default();
+        let decide = |s: &BrowserState, now, pressure| {
+            evaluate_memory_policy(&s.tabs, s.active_tab, now, pressure, &policy)
+                .contains(&MemoryAction::Hibernate(a))
+        };
+        // Dépassement de budget (une seule WebView max) : protégé jusqu'à +59 999 ms.
+        let one = MemoryPolicy {
+            max_live_webviews: 1,
+            ..MemoryPolicy::default()
+        };
+        let over = |now| {
+            evaluate_memory_policy(&s.tabs, s.active_tab, now, MemoryPressure::Normal, &one)
+                .contains(&MemoryAction::Hibernate(a))
+        };
+        assert!(!over(switch + 59_999));
+        assert!(over(switch + 60_000));
+        // Sans dépassement (c est libérée) : veille normale à 5 min après la sortie.
+        assert!(s.mark_tab_hibernated(c));
+        assert!(!decide(&s, switch + 299_999, MemoryPressure::Normal));
+        assert!(decide(&s, switch + 300_000, MemoryPressure::Normal));
+    }
+
+    #[test]
     fn close_other_tabs_keeps_pinned_and_target() {
         let mut s = BrowserState::new_with_defaults(0);
         let a = s.open_url_in_new_tab("https://a.com", 1);
@@ -1102,6 +1214,7 @@ mod tests {
         assert_eq!(s.settings.layout, LayoutMode::Compact);
         assert!(!s.settings.compact_tabs_pinned);
         assert!(!s.settings.compact_hint_dismissed);
+        assert!(s.settings.classic_tabs_autohide);
         assert_eq!(s.settings.bookmarks_bar_mode, BookmarksBarMode::NewTabOnly);
         assert!(s.settings.chrome_translucent);
         assert_eq!(s.settings.chrome_opacity, DEFAULT_CHROME_OPACITY);
@@ -1137,6 +1250,7 @@ mod tests {
             accent: AccentColor::Green,
             layout: LayoutMode::Vertical,
             compact_tabs_pinned: true,
+            classic_tabs_autohide: false,
             show_home_button: true,
             show_downloads_button: true,
             show_bookmarks_bar: false,

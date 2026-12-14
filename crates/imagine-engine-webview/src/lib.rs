@@ -771,6 +771,18 @@ const fn pip_set_detached_script(detached: bool) -> &'static str {
     }
 }
 
+/// URL de document principal lue nativement, retenue seulement si elle peut remplacer l'URL
+/// connue de l'onglet : jamais vide, `about:`/`data:`/`blob:`, bruit technique, illisible ou
+/// d'un schéma que l'onglet ne saurait pas recharger.
+pub fn restorable_document_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || is_subframe_or_noise_url(raw) {
+        return None;
+    }
+    let url = url::Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https" | "file").then(|| raw.to_owned())
+}
+
 fn secure_url(raw: &str) -> Option<String> {
     let mut url = url::Url::parse(raw).ok()?;
     if url.scheme() != "http" {
@@ -1250,6 +1262,18 @@ impl WebViewTabRenderer {
 
     pub fn native_view(&self) -> &WebView {
         &self.webview
+    }
+
+    /// URL du document principal selon le moteur (WKWebView `URL`, WebView2 `Source`), à jour
+    /// après `pushState`/`replaceState` et les fragments, contrairement aux événements de
+    /// navigation. Lecture d'une propriété native, sans aller-retour vers la page ni confiance
+    /// dans un message du script. `None` si illisible, vide ou transitoire (`about:blank`…).
+    pub fn document_url(&self) -> Option<String> {
+        self.webview
+            .url()
+            .ok()
+            .as_deref()
+            .and_then(restorable_document_url)
     }
 
     pub fn is_throttled(&self) -> bool {
@@ -2029,6 +2053,34 @@ mod tests {
             false
         ));
         assert!(!should_allow_popup("mailto:someone@example.com", false));
+    }
+
+    #[test]
+    fn native_document_url_keeps_full_route_and_rejects_transient_reads() {
+        // Route SPA complète : chemin, requête et fragment conservés tels quels.
+        assert_eq!(
+            restorable_document_url(" https://site.test/dossier/42?vue=detail#section ").as_deref(),
+            Some("https://site.test/dossier/42?vue=detail#section")
+        );
+        assert_eq!(
+            restorable_document_url("file:///tmp/page.html").as_deref(),
+            Some("file:///tmp/page.html")
+        );
+        // Lecture vide, transitoire ou technique : l'URL connue de l'onglet doit rester.
+        for raw in [
+            "",
+            "   ",
+            "about:blank",
+            "about:srcdoc",
+            "data:text/html,x",
+            "blob:https://site.test/0b1c",
+            "javascript:void(0)",
+            "pas une url",
+            "imagine://reglages",
+            "https://securepubads.g.doubleclick.net/x",
+        ] {
+            assert_eq!(restorable_document_url(raw), None, "{raw:?}");
+        }
     }
 
     #[test]

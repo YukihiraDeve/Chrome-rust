@@ -315,6 +315,8 @@ pub enum UiAction {
     DeleteBookmarkFolder(i64),
     OpenBookmarkFolderInManager(i64),
     ToggleCompactTabsPinned,
+    /// Disposition Classique : active ou non le masquage automatique de la rangée d'onglets.
+    ToggleClassicTabsAutohide,
     ExpandCompactPill,
     DismissCompactHint,
     ToggleSplitPopover,
@@ -492,8 +494,9 @@ pub struct UiState {
     /// Réserve de l'espace pour afficher le toast au-dessus de la WebView native.
     pub dock_toast: bool,
     pub context_menu: Option<ContextMenuState>,
+    /// Rangée d'onglets temporairement révélée (Compact, ou Classique à onglets masqués).
     pub compact_tabs_revealed: bool,
-    /// 0.0 = masqué, 1.0 = affiché.
+    /// 0.0 = masqué, 1.0 = affiché (Compact, ou Classique à onglets masqués).
     pub compact_tabs_anim: f32,
     pub compact_reading: bool,
     /// `true` quand la souris survole la pastille réduite pour la ré-agrandir.

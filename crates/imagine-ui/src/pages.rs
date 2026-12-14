@@ -541,9 +541,13 @@ fn engine_label(e: EngineKind) -> &'static str {
     }
 }
 
-fn protection_badges(t: &TabMeta) -> Vec<&'static str> {
+/// Libellé du badge de protection des pages sensibles (paiement, administration, connexion…).
+const SENSITIVE_BADGE: &str = "Sensible";
+
+fn protection_badges(t: &TabMeta, sensitive: bool) -> Vec<&'static str> {
     let pr = &t.protection;
     [
+        (sensitive, SENSITIVE_BADGE),
         (pr.audio_playing, "Audio"),
         (pr.media_capture, "Capture"),
         (pr.downloading, "Téléchargement"),
@@ -553,6 +557,42 @@ fn protection_badges(t: &TabMeta) -> Vec<&'static str> {
     .into_iter()
     .filter_map(|(on, l)| on.then_some(l))
     .collect()
+}
+
+/// Place les badges dans `[x, x + width]` sur une ou deux lignes (cellule de 48 px) : aucun badge
+/// ne déborde de la colonne ; ceux qui ne tiennent même pas sur la 2ᵉ ligne sont omis.
+pub(crate) fn badge_slots(
+    badges: &[&'static str],
+    x: f32,
+    width: f32,
+    y: f32,
+) -> Vec<(&'static str, Rect)> {
+    const GAP: f32 = 4.0;
+    let sizes: Vec<f32> = badges
+        .iter()
+        .map(|b| (approx_text_width(b, 10.5) + 14.0).min(width.max(0.0)))
+        .collect();
+    let total: f32 = sizes.iter().sum::<f32>() + GAP * badges.len().saturating_sub(1) as f32;
+    let two_lines = total > width;
+    let mut out = Vec::with_capacity(badges.len());
+    let (mut line, mut bx) = (0usize, x);
+    for (b, bw) in badges.iter().zip(sizes) {
+        if bx > x && bx + bw > x + width {
+            line += 1;
+            bx = x;
+        }
+        if line > 1 {
+            break;
+        }
+        let by = if two_lines {
+            y + 4.0 + 22.0 * line as f32
+        } else {
+            y + 14.0
+        };
+        out.push((*b, r(bx, by, bw, 20.0)));
+        bx += bw + GAP;
+    }
+    out
 }
 
 fn column(rc: Rect, max_w: f32) -> Rect {
@@ -715,11 +755,10 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             12.5,
             pal.text_secondary,
         );
-        let mut bx = cols[3];
-        for b in protection_badges(t) {
-            let bw = approx_text_width(b, 10.5) + 14.0;
-            p.badge(r(bx, y + 14.0, bw, 20.0), b, 10.5);
-            bx += bw + 4.0;
+        let sensitive = t.is_sensitive_page();
+        let badges = protection_badges(t, sensitive);
+        for (b, slot) in badge_slots(&badges, cols[3], cols[4] - cols[3] - 4.0, y) {
+            p.badge(slot, b, 10.5);
         }
         p.label(
             r(cols[4], y, cols[5] - cols[4], 48.0),
@@ -738,14 +777,19 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         p.centered(pin, pin_label, 11.5, pal.text_secondary, FontWeight::Medium);
         p.hit(pin, UiAction::TogglePinTab(t.id));
         let hib = r(cols[5] + 90.0, y + 9.0, 78.0, 30.0);
-        let can = t.engine != EngineKind::Native && !active && t.lifecycle != Lifecycle::Hibernated;
+        // Une page sensible n'est jamais hibernée : action désactivée et libellé explicite.
+        let can = t.engine != EngineKind::Native
+            && !active
+            && !sensitive
+            && t.lifecycle != Lifecycle::Hibernated;
         p.bordered(hib, pal.surface_alt, 8.0, pal.border);
         let c = if can {
             pal.text_secondary
         } else {
             pal.text_muted.with_alpha(0.5)
         };
-        p.centered(hib, "Hiberner", 11.5, c, FontWeight::Medium);
+        let hib_label = if sensitive { "Protégée" } else { "Hiberner" };
+        p.centered(hib, hib_label, 11.5, c, FontWeight::Medium);
         if can {
             p.hit(hib, UiAction::HibernateTab(t.id));
         }

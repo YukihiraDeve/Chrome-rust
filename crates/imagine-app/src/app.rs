@@ -189,6 +189,9 @@ fn change_preferences(settings: &mut AppSettings, action: UiAction) -> bool {
         UiAction::ToggleCompactTabsPinned => {
             settings.compact_tabs_pinned = !settings.compact_tabs_pinned
         }
+        UiAction::ToggleClassicTabsAutohide => {
+            settings.classic_tabs_autohide = !settings.classic_tabs_autohide
+        }
         UiAction::DismissCompactHint => settings.compact_hint_dismissed = true,
         UiAction::SetTheme(theme) => settings.theme = theme,
         UiAction::SetAccent(accent) => settings.accent = accent,
@@ -687,6 +690,7 @@ impl<'a> WindowContext<'a> {
                     self.win.ui.find_results = None;
                     self.refresh_page_data();
                 }
+                TabSideEffect::ActiveRouteChanged => self.refresh_page_data(),
                 TabSideEffect::TabCreated(tab) => {
                     self.leave_fullscreen(true);
                     self.register_tab(tab);
@@ -1506,22 +1510,23 @@ impl<'a> WindowContext<'a> {
     }
 
     fn update_compact_pointer(&mut self, x: f32, y: f32, in_bounds: bool) {
-        if !self.win.is_compact_mode() {
+        if !self.win.tabs_reveal_mode() {
             return;
         }
         let Some(frame) = self.win.last_frame.as_ref() else {
             return;
         };
-        if !frame.compact_active {
+        if !(frame.compact_active || frame.classic_tabs_autohide) {
             return;
         }
         let input = CompactPointerInput {
             x,
             y,
             in_bounds,
-            compact_active: frame.compact_active,
-            pinned: self.win.browser.settings.compact_tabs_pinned,
-            overlay_open: self.win.wants_overlay(),
+            compact_active: true,
+            classic_tabs_autohide: frame.classic_tabs_autohide,
+            pinned: self.win.tabs_reveal_pinned(),
+            overlay_open: self.win.tabs_reveal_overlay_open(),
             hover_keep_rects: &frame.compact_hover_keep_rects,
             pill_rect: frame.compact_pill_rect,
             now: Instant::now(),
@@ -2842,11 +2847,11 @@ impl<'a> WindowContext<'a> {
                     self.win.ui.page_scroll_y = 0.0;
                 } else if self.win.ui.history_search_focused {
                     self.win.ui.history_search_focused = false;
-                } else if self.win.is_compact_mode()
+                } else if self.win.tabs_reveal_mode()
                     && self.win.ui.compact_tabs_revealed
-                    && !self.win.browser.settings.compact_tabs_pinned
+                    && !self.win.tabs_reveal_pinned()
                 {
-                    let overlay_open = self.win.wants_overlay();
+                    let overlay_open = self.win.tabs_reveal_overlay_open();
                     self.win.compact.hide_tabs_immediately(
                         &mut self.win.ui,
                         overlay_open,
@@ -3712,18 +3717,10 @@ impl<'a> WindowContext<'a> {
                 self.command = Some(WindowCommand::HibernateBackground { notify: true });
             }
             UiAction::ToggleEcoMode => {
-                let policy = &mut self.win.browser.settings.memory_policy;
-                let enable = policy.max_live_webviews > 1;
-                policy.throttle_after_ms = 0;
+                let enable = toggle_eco_policy(&mut self.win.browser.settings.memory_policy);
                 let toast = if enable {
-                    policy.max_live_webviews = 1;
-                    policy.min_protect_after_active_ms = 5_000;
-                    policy.hibernate_after_ms = 60_000;
                     "Mode Éco activé (1 WebView max)"
                 } else {
-                    policy.max_live_webviews = 2;
-                    policy.min_protect_after_active_ms = 10_000;
-                    policy.hibernate_after_ms = 120_000;
                     "Mode Standard (2 WebViews max)"
                 };
                 self.save_settings();
@@ -4172,6 +4169,7 @@ impl<'a> WindowContext<'a> {
             UiAction::SetLayout(_)
             | UiAction::SetTheme(_)
             | UiAction::SetAccent(_)
+            | UiAction::ToggleClassicTabsAutohide
             | UiAction::ToggleHomeButton
             | UiAction::ToggleDownloadsButton
             | UiAction::ToggleBookmarksBar
@@ -5018,8 +5016,10 @@ impl<'a> WindowContext<'a> {
             self.win.hide_floating_layer();
         }
 
-        self.win
-            .sync_window_buttons(out.compact_active, out.compact_tabs_visible);
+        self.win.sync_window_buttons(
+            out.compact_active || out.classic_tabs_autohide,
+            out.compact_tabs_visible,
+        );
 
         if std::iter::once(&out.main_list)
             .chain(out.overlay_list.as_ref())
@@ -5572,9 +5572,11 @@ impl WinState {
         // Mode, épinglage et menus ne dépendent pas de l'état compact : calculés une seule fois.
         let active_tab = self.browser.active_tab_meta().map(|t| (t.id, t.engine));
         let compact_mode = self.is_compact_mode();
-        let pinned = self.browser.settings.compact_tabs_pinned;
-        let overlay_open = self.wants_overlay();
+        let reveal_mode = self.tabs_reveal_mode();
+        let pinned = self.tabs_reveal_pinned();
+        let overlay_open = self.tabs_reveal_overlay_open();
         let reduce_motion = prefers_reduced_motion();
+        // Inactivité et pastille : Compact seulement. Révélation des onglets : Compact et Classique masqué.
         self.dirty |= self.compact.sync_active_tab(
             &mut self.ui,
             active_tab,
@@ -5590,7 +5592,7 @@ impl WinState {
             .map_or(&[][..], |frame| frame.compact_hover_keep_rects.as_slice());
         let tick = self.compact.tick(
             &mut self.ui,
-            compact_mode,
+            reveal_mode,
             pinned,
             overlay_open,
             keep,
@@ -5606,6 +5608,30 @@ impl WinState {
             && !self.ui.compact_force_classic
             && self.ui.onboarding.is_none()
             && !self.ui.content_fullscreen
+    }
+
+    /// Disposition Classique dont la rangée d'onglets est masquée (même règle que le rendu).
+    pub(crate) fn is_classic_autohide_mode(&self) -> bool {
+        imagine_ui::layout::classic_tabs_autohide_active(&self.browser, &self.ui)
+    }
+
+    /// La rangée d'onglets se révèle au bord haut : Compact, ou Classique à onglets masqués.
+    pub(crate) fn tabs_reveal_mode(&self) -> bool {
+        self.is_compact_mode() || self.is_classic_autohide_mode()
+    }
+
+    /// L'épinglage n'existe qu'en Compact : en Classique masqué la rangée se masque toujours.
+    pub(crate) fn tabs_reveal_pinned(&self) -> bool {
+        self.is_compact_mode() && self.browser.settings.compact_tabs_pinned
+    }
+
+    /// Overlay qui maintient la rangée révélée. En Classique, la saisie dans la barre d'adresse
+    /// n'en fait pas partie : la rangée la recouvrirait.
+    fn tabs_reveal_overlay_open(&self) -> bool {
+        self.wants_overlay()
+            && !(self.is_classic_autohide_mode()
+                && self.ui.omnibox_open
+                && !self.ui.omnibox_from_newtab)
     }
 
     fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
@@ -5701,12 +5727,13 @@ impl WinState {
             self.ui.compact_force_classic = false;
         }
         let compact_active = self.is_compact_mode();
-        let pinned = self.browser.settings.compact_tabs_pinned;
-        let overlay_open = self.wants_overlay();
+        let reveal_mode = self.tabs_reveal_mode();
+        let pinned = self.tabs_reveal_pinned();
+        let overlay_open = self.tabs_reveal_overlay_open();
         let reduce_motion = prefers_reduced_motion();
         self.compact.on_layout_changed(
             &mut self.ui,
-            compact_active,
+            reveal_mode,
             pinned,
             overlay_open,
             now,
@@ -5724,7 +5751,11 @@ impl WinState {
         );
         if !compact_active {
             self.hide_floating_layer();
-            self.sync_window_buttons(false, true);
+            // Classique masqué : les feux suivent la rangée d'onglets au prochain rendu,
+            // sans réapparaître un instant au-dessus de la barre d'outils.
+            if !self.is_classic_autohide_mode() {
+                self.sync_window_buttons(false, true);
+            }
         }
     }
 
@@ -5952,12 +5983,203 @@ impl WinState {
     }
 }
 
+/// Bascule le mode Éco explicite ; renvoie `true` s'il vient d'être activé. Le retour au
+/// standard restaure les seuils depuis `MemoryPolicy::default()`.
+fn toggle_eco_policy(policy: &mut imagine_core::MemoryPolicy) -> bool {
+    let enable = policy.max_live_webviews > 1;
+    policy.throttle_after_ms = 0;
+    if enable {
+        policy.max_live_webviews = 1;
+        policy.min_protect_after_active_ms = 5_000;
+        policy.hibernate_after_ms = 60_000;
+    } else {
+        let standard = imagine_core::MemoryPolicy::default();
+        policy.max_live_webviews = standard.max_live_webviews;
+        policy.min_protect_after_active_ms = standard.min_protect_after_active_ms;
+        policy.hibernate_after_ms = standard.hibernate_after_ms;
+    }
+    enable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use imagine_core::{
         AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode,
     };
+
+    #[test]
+    fn classic_autohide_reveals_at_top_edge_holds_while_used_and_hides_after_leaving() {
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        browser.settings.layout = LayoutMode::Horizontal;
+        assert!(browser.settings.classic_tabs_autohide);
+        browser.open_url_in_new_tab("https://one.example", 0);
+        let other = browser.open_url_in_new_tab("https://two.example", 1);
+        assert_eq!(browser.tab(other).unwrap().engine, EngineKind::WebView);
+        let frame = |ui: &UiState| {
+            build_frame(&RenderInput {
+                browser: &browser,
+                ui,
+                theme: imagine_core::ResolvedTheme::Light,
+                chrome_translucent_effective: true,
+                platform: PlatformChrome::current(),
+                memory: MemorySnapshot {
+                    app_bytes: 0,
+                    web_subprocesses_bytes: 0,
+                    total_bytes: 0,
+                    subprocess_count: 0,
+                    pressure: imagine_core::MemoryPressure::Normal,
+                    metric_name: "test",
+                },
+                reader_doc: None,
+                pane_reader_docs: &[],
+                pane_reader_scrolls: &[],
+                width: 1280.0,
+                height: 800.0,
+                resize_inset: 0.0,
+                inline_overlay: false,
+                overlay_opaque: false,
+                floating_separate_layer: true,
+                native_glass_active: false,
+                data: imagine_ui::PageData::default(),
+            })
+        };
+        // Même entrée qu'`update_compact_pointer` en Classique masqué : actif, jamais épinglé.
+        fn point(frame: &FrameOutput, (x, y): (f32, f32), now: Instant) -> CompactPointerInput<'_> {
+            assert!(frame.classic_tabs_autohide && !frame.compact_active);
+            CompactPointerInput {
+                x,
+                y,
+                now,
+                in_bounds: true,
+                compact_active: true,
+                classic_tabs_autohide: frame.classic_tabs_autohide,
+                pinned: false,
+                overlay_open: false,
+                hover_keep_rects: &frame.compact_hover_keep_rects,
+                pill_rect: frame.compact_pill_rect,
+                reduce_motion: true,
+            }
+        }
+        let tick = |controller: &mut CompactController, ui: &mut UiState, keeps: &[Rect], at| {
+            controller.tick(ui, true, false, false, keeps, at, true)
+        };
+
+        let now = Instant::now();
+        let mut controller = CompactController::new(now);
+        let mut ui = UiState::default();
+        // Inactivité et pastille réservées au Compact : jamais armées en Classique.
+        controller.sync_active_tab(
+            &mut ui,
+            Some((other, EngineKind::WebView)),
+            false,
+            false,
+            false,
+            now,
+            true,
+        );
+        let hidden = frame(&ui);
+        assert!(!hidden.compact_tabs_visible && hidden.tab_rects.is_empty());
+
+        // Survol de la barre d'outils hors bande haute : rien.
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 20.0), now));
+        assert!(!ui.compact_tabs_revealed);
+        // Une traversée de la bande haute ne révèle rien, même après l'échéance initiale.
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 0.0), now));
+        assert!(!ui.compact_tabs_revealed);
+        assert!(controller.needs_cursor_tracking(&ui, false));
+        let crossed = now + Duration::from_millis(40);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 20.0), crossed));
+        let entered = now + Duration::from_millis(120);
+        let cancelled = tick(&mut controller, &mut ui, &[], entered);
+        assert_eq!(cancelled.next_deadline, None);
+        assert!(!ui.compact_tabs_revealed);
+        assert!(!controller.needs_cursor_tracking(&ui, false));
+
+        // Un survol immobile déclenche la révélation à 120 ms, sans déplacer la page.
+        controller.on_pointer(
+            &mut ui,
+            point(
+                &hidden,
+                (640.0, imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H),
+                entered,
+            ),
+        );
+        let before = tick(
+            &mut controller,
+            &mut ui,
+            &[],
+            entered + Duration::from_millis(119),
+        );
+        let now = entered + Duration::from_millis(120);
+        assert_eq!(before.next_deadline, Some(now));
+        assert!(!ui.compact_tabs_revealed);
+        let due = tick(&mut controller, &mut ui, &[], now);
+        assert!(due.dirty);
+        assert_eq!(due.next_deadline, None);
+        let shown = frame(&ui);
+        assert!(shown.compact_tabs_visible);
+        assert_eq!(shown.content_rect, hidden.content_rect);
+        let (_, tab) = shown.tab_rects[0];
+        let keeps = shown.compact_hover_keep_rects.clone();
+
+        // Survol d'un onglet : la rangée reste, même bien après le délai.
+        let on_tab = (tab.x + tab.width / 2.0, tab.y + tab.height / 2.0);
+        controller.on_pointer(&mut ui, point(&shown, on_tab, now));
+        let later = now + Duration::from_secs(5);
+        tick(&mut controller, &mut ui, &keeps, later);
+        assert!(ui.compact_tabs_revealed && frame(&ui).compact_tabs_visible);
+        assert!(!ui.compact_reading && !ui.compact_pill_expanded);
+
+        // Glisser-déposer d'un onglet : la rangée reste même curseur sur la page.
+        ui.dragging_tab = Some(other);
+        controller.on_pointer(&mut ui, point(&shown, (640.0, 500.0), later));
+        tick(
+            &mut controller,
+            &mut ui,
+            &keeps,
+            later + Duration::from_secs(2),
+        );
+        assert!(ui.compact_tabs_revealed);
+        ui.dragging_tab = None;
+
+        // Sortie vers la page : masquage après le délai, sans saut de contenu.
+        let leave = later + Duration::from_secs(3);
+        controller.on_pointer(&mut ui, point(&shown, (640.0, 500.0), leave));
+        for (elapsed, visible) in [(349, true), (350, false)] {
+            tick(
+                &mut controller,
+                &mut ui,
+                &keeps,
+                leave + Duration::from_millis(elapsed),
+            );
+            let f = frame(&ui);
+            assert_eq!(f.compact_tabs_visible, visible, "{elapsed} ms");
+            assert_eq!(f.content_rect, hidden.content_rect);
+        }
+        assert!(!ui.compact_reading);
+
+        let now = leave + Duration::from_millis(400);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 0.0), now));
+        let mut outside = point(&hidden, (640.0, 0.0), now + Duration::from_millis(40));
+        outside.in_bounds = false;
+        controller.on_pointer(&mut ui, outside);
+        let now = now + Duration::from_millis(120);
+        assert_eq!(tick(&mut controller, &mut ui, &[], now).next_deadline, None);
+        assert!(!ui.compact_tabs_revealed);
+
+        // Un glissement en cours révèle la rangée sans attendre le délai de survol.
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 0.0), now));
+        ui.dragging_tab = Some(other);
+        let drag = tick(
+            &mut controller,
+            &mut ui,
+            &[],
+            now + Duration::from_millis(1),
+        );
+        assert_eq!(drag.next_deadline, None);
+        assert!(ui.compact_tabs_revealed && frame(&ui).compact_tabs_visible);
+    }
 
     #[test]
     fn compact_split_tabs_hide_after_leaving_the_floating_controls() {
@@ -5968,6 +6190,7 @@ mod tests {
                 now,
                 in_bounds: true,
                 compact_active: frame.compact_active,
+                classic_tabs_autohide: frame.classic_tabs_autohide,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &frame.compact_hover_keep_rects,
@@ -6519,6 +6742,25 @@ mod tests {
     }
 
     #[test]
+    fn classic_tabs_autohide_toggles_and_resets_to_enabled() {
+        let mut settings = AppSettings {
+            layout: LayoutMode::Horizontal,
+            ..AppSettings::default()
+        };
+        assert!(settings.classic_tabs_autohide);
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ToggleClassicTabsAutohide
+        ));
+        assert!(!settings.classic_tabs_autohide);
+        assert!(change_preferences(
+            &mut settings,
+            UiAction::ResetAppearanceDefaults
+        ));
+        assert!(settings.classic_tabs_autohide);
+    }
+
+    #[test]
     fn compact_preferences_toggle_pin_and_dismiss_hint() {
         let mut settings = AppSettings::default();
         assert!(!settings.compact_tabs_pinned);
@@ -6582,5 +6824,31 @@ mod tests {
         assert_eq!(title, "Rust ");
         edit_text(&mut title, &mut selected, EditCmd::DeleteWordBackward);
         assert!(title.is_empty());
+    }
+
+    #[test]
+    fn eco_toggle_restores_standard_memory_delays_from_defaults() {
+        let standard = imagine_core::MemoryPolicy::default();
+        let mut policy = standard.clone();
+        policy.hibernate_on_os_pressure = false;
+
+        assert!(toggle_eco_policy(&mut policy));
+        assert_eq!(
+            (
+                policy.max_live_webviews,
+                policy.min_protect_after_active_ms,
+                policy.hibernate_after_ms
+            ),
+            (1, 5_000, 60_000)
+        );
+
+        assert!(!toggle_eco_policy(&mut policy));
+        assert_eq!(policy.max_live_webviews, standard.max_live_webviews);
+        assert_eq!(policy.min_protect_after_active_ms, 60_000);
+        assert_eq!(policy.hibernate_after_ms, 300_000);
+        assert!(
+            !policy.hibernate_on_os_pressure,
+            "autres réglages conservés"
+        );
     }
 }

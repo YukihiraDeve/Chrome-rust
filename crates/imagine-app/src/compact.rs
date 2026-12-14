@@ -9,6 +9,8 @@ use imagine_ui::{UiState, COMPACT_TOP_EDGE_TRIGGER_H};
 
 /// Délai avant masquage automatique de la barre d'onglets compacte après sortie du survol.
 pub const TABS_HIDE_DELAY: Duration = Duration::from_millis(350);
+/// Durée de survol du bord haut avant de révéler la rangée Classique masquée.
+const CLASSIC_TABS_REVEAL_DELAY: Duration = Duration::from_millis(120);
 /// Durée des transitions ease-out de la barre d'onglets et de la pastille URL.
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Marge confortable autour de la pastille réduite pour déclencher sa ré-expansion.
@@ -148,6 +150,7 @@ pub struct CompactPointerInput<'a> {
     pub y: f32,
     pub in_bounds: bool,
     pub compact_active: bool,
+    pub classic_tabs_autohide: bool,
     pub pinned: bool,
     pub overlay_open: bool,
     pub hover_keep_rects: &'a [Rect],
@@ -167,6 +170,7 @@ pub struct CompactTickOutput {
 /// Machine à états par fenêtre pour le chrome horizontal compact/flottant.
 #[derive(Debug)]
 pub struct CompactController {
+    tabs_reveal_deadline: Option<Instant>,
     tabs_hide_deadline: Option<Instant>,
     tabs_anim: AnimTrack,
     pill_anim: AnimTrack,
@@ -185,6 +189,7 @@ pub struct CompactController {
 impl CompactController {
     pub fn new(now: Instant) -> Self {
         Self {
+            tabs_reveal_deadline: None,
             tabs_hide_deadline: None,
             tabs_anim: AnimTrack::new(0.0, now),
             pill_anim: AnimTrack::new(0.0, now),
@@ -224,6 +229,7 @@ impl CompactController {
     pub fn needs_cursor_tracking(&self, ui: &UiState, pinned: bool) -> bool {
         (ui.compact_tabs_revealed && !pinned)
             || ui.compact_pill_expanded
+            || self.tabs_reveal_deadline.is_some()
             || self.tabs_hide_deadline.is_some()
     }
 
@@ -407,6 +413,7 @@ impl CompactController {
     pub fn on_pointer(&mut self, ui: &mut UiState, input: CompactPointerInput<'_>) -> bool {
         self.last_cursor = Some((input.x, input.y, input.in_bounds));
         if !input.compact_active {
+            self.tabs_reveal_deadline = None;
             return false;
         }
         let mut changed = false;
@@ -427,12 +434,16 @@ impl CompactController {
         }
         changed |= self.sync_idle(ui, input.pinned, input.overlay_open, input.now);
 
-        if over_top_edge {
-            if !input.pinned && !ui.compact_tabs_revealed {
+        let reveal = over_top_edge && !input.pinned && !ui.compact_tabs_revealed;
+        if reveal && input.classic_tabs_autohide && ui.dragging_tab.is_none() {
+            self.tabs_reveal_deadline
+                .get_or_insert(input.now + CLASSIC_TABS_REVEAL_DELAY);
+        } else {
+            self.tabs_reveal_deadline = None;
+            if reveal {
                 ui.compact_tabs_revealed = true;
                 changed = true;
             }
-            self.tabs_hide_deadline = None;
         }
 
         if input.pinned || ui.dragging_tab.is_some() {
@@ -502,6 +513,7 @@ impl CompactController {
             ui.compact_tabs_revealed = false;
             changed = true;
         }
+        self.tabs_reveal_deadline = None;
         self.tabs_hide_deadline = None;
         if ui.compact_reading && ui.compact_pill_expanded && !overlay_open {
             ui.compact_pill_expanded = false;
@@ -521,6 +533,7 @@ impl CompactController {
         now: Instant,
         reduce_motion: bool,
     ) {
+        self.tabs_reveal_deadline = None;
         if !compact_active {
             ui.compact_tabs_revealed = false;
             ui.compact_tabs_anim = 0.0;
@@ -543,7 +556,7 @@ impl CompactController {
         self.sync_anim_targets(ui, true, pinned, overlay_open, now, reduce_motion);
     }
 
-    /// Fait avancer le délai d'auto-masquage et les animations ease-out.
+    /// Fait avancer les délais de révélation et de masquage, puis les animations ease-out.
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
@@ -556,6 +569,7 @@ impl CompactController {
         reduce_motion: bool,
     ) -> CompactTickOutput {
         if !compact_active {
+            self.tabs_reveal_deadline = None;
             self.tabs_hide_deadline = None;
             self.tabs_anim.active = false;
             self.pill_anim.active = false;
@@ -576,6 +590,17 @@ impl CompactController {
 
         self.cursor_in_keep = cursor_in_keep;
         dirty |= self.sync_idle(ui, pinned, overlay_open, now);
+
+        if pinned || ui.dragging_tab.is_some() || ui.compact_tabs_revealed {
+            self.tabs_reveal_deadline = None;
+        } else if self
+            .tabs_reveal_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.tabs_reveal_deadline = None;
+            ui.compact_tabs_revealed = true;
+            dirty = true;
+        }
 
         if pinned || ui.dragging_tab.is_some() {
             self.tabs_hide_deadline = None;
@@ -620,7 +645,10 @@ impl CompactController {
         CompactTickOutput {
             dirty,
             animating: tabs_animating || pill_animating,
-            next_deadline: earliest(self.tabs_hide_deadline, self.idle_deadline_value()),
+            next_deadline: earliest(
+                earliest(self.tabs_reveal_deadline, self.tabs_hide_deadline),
+                self.idle_deadline_value(),
+            ),
         }
     }
 
@@ -747,6 +775,7 @@ mod tests {
                 y: 200.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -766,6 +795,7 @@ mod tests {
                 y: COMPACT_TOP_EDGE_TRIGGER_H,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -810,6 +840,7 @@ mod tests {
                 y: 220.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -828,6 +859,7 @@ mod tests {
                 y: 30.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -855,6 +887,7 @@ mod tests {
                 y: 3.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -874,6 +907,7 @@ mod tests {
                 y: -10.0,
                 in_bounds: false,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -922,6 +956,7 @@ mod tests {
             y,
             in_bounds: true,
             compact_active: true,
+            classic_tabs_autohide: false,
             pinned: false,
             overlay_open: false,
             hover_keep_rects: &keeps,
@@ -976,6 +1011,7 @@ mod tests {
                 y: 400.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: true,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -1048,6 +1084,7 @@ mod tests {
                 y: pill.y + 10.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -1077,6 +1114,7 @@ mod tests {
                 y: 300.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -1120,6 +1158,7 @@ mod tests {
                 y: 2.0,
                 in_bounds: true,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -1201,6 +1240,7 @@ mod tests {
                     y,
                     in_bounds: true,
                     compact_active: true,
+                    classic_tabs_autohide: false,
                     pinned: false,
                     overlay_open: false,
                     hover_keep_rects: &keeps,
@@ -1565,6 +1605,7 @@ mod tests {
                 y: 20.0,
                 in_bounds: false,
                 compact_active: true,
+                classic_tabs_autohide: false,
                 pinned: false,
                 overlay_open: false,
                 hover_keep_rects: &keeps,
@@ -1719,6 +1760,7 @@ mod tests {
                             y,
                             in_bounds: true,
                             compact_active: true,
+                            classic_tabs_autohide: false,
                             pinned: false,
                             overlay_open: false,
                             hover_keep_rects: keeps,

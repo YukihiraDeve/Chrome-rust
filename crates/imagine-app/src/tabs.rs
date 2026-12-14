@@ -60,6 +60,9 @@ pub enum TabSideEffect {
     },
     /// L'URL de l'onglet actif a changé (favori / identifiants à rafraîchir).
     ActiveUrlChanged,
+    /// L'URL de l'onglet actif a changé sans changer de document (route SPA lue nativement) :
+    /// seules les données de page sont à rafraîchir, plein écran et recherche restent intacts.
+    ActiveRouteChanged,
     PaneActivated(TabId),
     TabCreated(TabId),
     FullscreenChanged {
@@ -123,6 +126,9 @@ pub struct TabManager {
     extensions: Vec<InstalledExtension>,
     /// Pas de nouvelle libération au seuil souple avant cet instant (mesures encore périmées).
     soft_budget_settle_until_ms: u64,
+    /// Doublure de la lecture native d'URL (valeur brute, filtrée comme en production).
+    #[cfg(test)]
+    test_document_urls: HashMap<TabId, String>,
 }
 
 /// Applique les extensions à une vue web vivante du profil normal ; jamais en navigation
@@ -199,6 +205,8 @@ impl TabManager {
             failed_webviews: HashSet::new(),
             soft_budget_settle_until_ms: 0,
             extensions: Vec::new(),
+            #[cfg(test)]
+            test_document_urls: HashMap::new(),
         }
     }
 
@@ -534,14 +542,43 @@ impl TabManager {
 
     /// Hiberne un onglet (jamais l'actif) : la WebView est détruite.
     pub fn hibernate(&mut self, b: &mut BrowserState, id: TabId) -> bool {
-        if b.visible_tabs().contains(&id)
-            || b.tab(id).is_some_and(|t| t.protection.pip)
-            || !b.mark_tab_hibernated(id)
-        {
+        if b.visible_tabs().contains(&id) || b.tab(id).is_some_and(|t| t.protection.pip) {
+            return false;
+        }
+        // Les routes SPA (pushState/replaceState) n'émettent aucun événement de navigation :
+        // l'URL réellement affichée est relue avant destruction, sinon le réveil rechargerait
+        // une URL périmée (souvent la racine du site).
+        self.capture_document_url(b, id);
+        // Paiement, banque, connexion… : jamais détruite, même sur demande manuelle ou sous
+        // pression critique, jugée sur la route réelle qui vient d'être relue.
+        if b.tab(id).is_some_and(TabMeta::is_sensitive_page) || !b.mark_tab_hibernated(id) {
             return false;
         }
         self.drop_tab(id);
         true
+    }
+
+    /// URL du document lue nativement dans la WebView vivante (`None` sans WebView ou si la
+    /// lecture est vide, transitoire ou en erreur).
+    fn live_document_url(&self, id: TabId) -> Option<String> {
+        #[cfg(test)]
+        if let Some(raw) = self.test_document_urls.get(&id) {
+            return imagine_engine_webview::restorable_document_url(raw);
+        }
+        match self.live.get(&id) {
+            Some(LiveTab::WebView(view)) => view.document_url(),
+            _ => None,
+        }
+    }
+
+    /// Reporte sur l'onglet l'URL du document lue nativement dans sa WebView vivante.
+    /// Sans WebView ou sur lecture inutilisable, l'URL connue est conservée.
+    fn capture_document_url(&self, b: &mut BrowserState, id: TabId) -> bool {
+        let native = self.live_document_url(id);
+        b.tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .is_some_and(|t| adopt_document_url(t, native))
     }
 
     pub fn close(&mut self, b: &mut BrowserState, ui: &mut UiState, id: TabId, now: u64) -> bool {
@@ -766,6 +803,8 @@ impl TabManager {
             tracing::error!("onglet {tab_id:?} planté : {reason}");
             self.pending_effects
                 .push(TabSideEffect::TabMediaReset(tab_id));
+            // La relance doit viser la dernière route affichée, pas la dernière navigation.
+            self.capture_document_url(b, tab_id);
             self.drop_tab(tab_id);
             self.failed_webviews.insert(tab_id);
             mark_hibernated_forced(b, tab_id);
@@ -838,6 +877,11 @@ impl TabManager {
             } => {
                 t.can_go_back = can_go_back;
                 t.can_go_forward = can_go_forward;
+                // Signal du script (chargement, popstate, route SPA) : il ne fait que déclencher
+                // une relecture native, l'URL déclarée par la page n'est jamais crue.
+                if adopt_document_url(t, self.live_document_url(tab_id)) && is_active {
+                    self.pending_effects.push(TabSideEffect::ActiveRouteChanged);
+                }
             }
             EngineEvent::AudioPlaying { playing, .. } => t.protection.audio_playing = playing,
             EngineEvent::FullscreenChanged { tab, active } => {
@@ -996,6 +1040,10 @@ impl TabManager {
         for b in browsers {
             let visible = b.visible_tabs();
             for t in &mut b.tabs {
+                // Candidats d'arrière-plan : la politique juge la route réellement affichée.
+                if !visible.contains(&t.id) {
+                    adopt_document_url(t, self.live_document_url(t.id));
+                }
                 t.approx_ram_bytes = if matches!(self.live.get(&t.id), Some(LiveTab::WebView(_))) {
                     web_bytes / webviews
                 } else {
@@ -1078,6 +1126,20 @@ pub(crate) fn tab_should_hide_in_sync_visible(
     !panes.iter().any(|&(pane, _)| pane == tab)
         && inline_pip != Some(tab)
         && detached_pip != Some(tab)
+}
+
+/// Adopte l'URL du document lue nativement : même document (route SPA ou fragment), donc ni
+/// remise à zéro des protections et médias, ni entrée d'historique. Une lecture absente ou
+/// inutilisable (`None`) laisse l'URL connue intacte. `true` si l'URL a changé.
+fn adopt_document_url(t: &mut TabMeta, native: Option<String>) -> bool {
+    match native {
+        Some(url) if !url.is_empty() && url != t.url => {
+            t.monogram = extract_monogram(&url, &t.title);
+            t.url = url;
+            true
+        }
+        _ => false,
+    }
 }
 
 fn mark_hibernated_forced(b: &mut BrowserState, id: TabId) {
@@ -1462,6 +1524,148 @@ mod tests {
                 TabSideEffect::ActiveUrlChanged
             ]
         );
+    }
+
+    /// Onglet d'arrière-plan resté sur `root` pour les événements de navigation, avec une
+    /// lecture native simulée (`None` : aucune URL lisible, comme un renderer non WebView).
+    fn background_tab_with_native_url(
+        root: &str,
+        native: Option<&str>,
+    ) -> (BrowserState, TabManager, TabId) {
+        let mut b = BrowserState::new_empty_with_id_base(1);
+        let bg = b.open_url_in_new_tab(root, 0);
+        let active = b.open_url_in_new_tab("https://autre.test/", 0);
+        assert_eq!(b.visible_tabs(), vec![active]);
+        let mut m = manager_with_reader(bg);
+        if let Some(raw) = native {
+            m.test_document_urls.insert(bg, raw.into());
+        }
+        (b, m, bg)
+    }
+
+    #[test]
+    fn spa_route_is_captured_before_hibernation_and_reused_on_wake() {
+        const ROUTE: &str = "https://site.test/dossier/42?vue=detail#section";
+        // pushState sans rechargement : aucun UrlChanged, seule la lecture native la connaît.
+        let (mut b, mut m, bg) = background_tab_with_native_url("https://site.test/", Some(ROUTE));
+        assert!(m.hibernate(&mut b, bg));
+        let tab = b.tab(bg).unwrap();
+        assert_eq!(tab.lifecycle, Lifecycle::Hibernated);
+        assert_eq!(tab.url, ROUTE);
+        assert!(!m.live.contains_key(&bg));
+        // Un événement tardif de l'ancienne vue ne ramène pas l'onglet à la racine.
+        let st = Storage::open_in_memory().unwrap();
+        let late = EngineEvent::UrlChanged {
+            tab: bg,
+            url: "https://site.test/".into(),
+        };
+        assert!(!m.handle_event(&mut b, &st, (bg, late), 1, true));
+        assert_eq!(b.tab(bg).unwrap().url, ROUTE);
+        // Le réveil recrée la vue sur `meta.url` (sync_pane) ; la session persiste la même URL.
+        let saved = session_from_browser(&b);
+        assert!(saved.tabs.iter().any(|t| t.url == ROUTE));
+    }
+
+    #[test]
+    fn unusable_native_reads_keep_the_known_url_on_hibernation() {
+        const KNOWN: &str = "https://site.test/dossier/7?vue=liste#haut";
+        for native in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("about:blank"),
+            Some("data:text/html,x"),
+            Some("imagine://reglages"),
+            Some("pas une url"),
+        ] {
+            let (mut b, mut m, bg) = background_tab_with_native_url(KNOWN, native);
+            assert!(m.hibernate(&mut b, bg), "{native:?}");
+            assert_eq!(b.tab(bg).unwrap().url, KNOWN, "{native:?}");
+        }
+    }
+
+    #[test]
+    fn spa_route_to_a_sensitive_page_keeps_the_webview_alive() {
+        let (mut b, mut m, bg) = background_tab_with_native_url(
+            "https://site.test/",
+            Some("https://site.test/checkout"),
+        );
+        // Gouverneur sous pression critique : il juge la route réelle, pas la racine connue.
+        let actions = m.memory_actions(
+            [&mut b],
+            MemoryPolicy::default().hibernate_after_ms * 2,
+            MemoryPressure::Critical,
+            0,
+            None,
+            &MemoryPolicy::default(),
+        );
+        assert_eq!(b.tab(bg).unwrap().url, "https://site.test/checkout");
+        assert!(
+            !actions.contains(&MemoryAction::Hibernate(bg)),
+            "{actions:?}"
+        );
+        // Action explicite (gouverneur ou demande manuelle) : refusée elle aussi.
+        assert!(!m.apply_memory_action(&mut b, MemoryAction::Hibernate(bg)));
+        assert!(!m.hibernate(&mut b, bg));
+        assert!(m.live.contains_key(&bg));
+        assert_ne!(b.tab(bg).unwrap().lifecycle, Lifecycle::Hibernated);
+        // Retour à une route ordinaire : l'hibernation redevient possible.
+        m.test_document_urls
+            .insert(bg, "https://site.test/catalogue".into());
+        assert!(m.hibernate(&mut b, bg));
+        assert_eq!(b.tab(bg).unwrap().url, "https://site.test/catalogue");
+    }
+
+    #[test]
+    fn navigation_signal_adopts_the_native_route_without_resetting_the_document() {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.navigate_active("https://site.test/", 0);
+        let id = b.active_tab.unwrap();
+        b.tabs[0].protection.form_dirty = true;
+        b.tabs[0].protection.audio_playing = true;
+        let mut m = manager_with_reader(id);
+        let st = Storage::open_in_memory().unwrap();
+        let signal = || EngineEvent::NavigationState {
+            tab: id,
+            can_go_back: true,
+            can_go_forward: false,
+        };
+        // Lecture native indisponible : le signal ne touche pas à l'URL.
+        assert!(m.handle_event(&mut b, &st, (id, signal()), 1, true));
+        assert_eq!(b.tab(id).unwrap().url, "https://site.test/");
+        assert!(m.pending_effects.is_empty());
+        // Route SPA : URL complète reprise, barre d'adresse notifiée, même document.
+        let route = "https://site.test/dossier/42?vue=detail#section";
+        m.test_document_urls.insert(id, route.into());
+        assert!(m.handle_event(&mut b, &st, (id, signal()), 2, true));
+        let tab = b.tab(id).unwrap();
+        assert_eq!(tab.url, route);
+        assert!(tab.can_go_back);
+        assert!(tab.protection.form_dirty && tab.protection.audio_playing);
+        assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveRouteChanged]);
+        assert!(!m.pending_effects.contains(&TabSideEffect::ActiveUrlChanged));
+        assert!(st.recent_history(10).unwrap().is_empty());
+        // Signal répété sans changement de route : aucun effet supplémentaire.
+        m.pending_effects.clear();
+        assert!(m.handle_event(&mut b, &st, (id, signal()), 3, true));
+        assert!(m.pending_effects.is_empty());
+        // Fragment seul lu nativement : même document, donc même effet léger.
+        m.test_document_urls
+            .insert(id, "https://site.test/dossier/42?vue=detail#autre".into());
+        assert!(m.handle_event(&mut b, &st, (id, signal()), 4, true));
+        assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveRouteChanged]);
+        assert!(b.tab(id).unwrap().protection.form_dirty);
+        // Navigation réelle (UrlChanged vers un autre document) : sortie du plein écran conservée.
+        m.pending_effects.clear();
+        let nav = EngineEvent::UrlChanged {
+            tab: id,
+            url: "https://site.test/ailleurs".into(),
+        };
+        assert!(m.handle_event(&mut b, &st, (id, nav), 5, true));
+        assert!(m.pending_effects.contains(&TabSideEffect::ActiveUrlChanged));
+        assert!(!m
+            .pending_effects
+            .contains(&TabSideEffect::ActiveRouteChanged));
     }
 
     #[test]
@@ -1866,30 +2070,47 @@ mod tests {
         let high = Some(1500 << 20);
         let throttle = [MemoryAction::Throttle(background)];
         let hibernate = [MemoryAction::Hibernate(background)];
-        assert_eq!(evaluate(11_000, None), throttle);
-        assert_eq!(evaluate(12_000, Some(1000 << 20)), throttle);
-        assert_eq!(evaluate(13_000, high), hibernate);
+        // Délais dérivés de la politique (grâce 60 s, hibernation 300 s) : la libération souple
+        // n'intervient qu'après la grâce et bien avant l'hibernation normale.
+        let policy = MemoryPolicy::default();
+        let grace = policy.min_protect_after_active_ms;
+        assert!(grace + 3_000 + SOFT_MEMORY_SETTLE_MS < policy.hibernate_after_ms);
+        assert_eq!(evaluate(grace - 1, high), throttle);
+        assert_eq!(evaluate(grace + 1_000, None), throttle);
+        assert_eq!(evaluate(grace + 2_000, Some(1000 << 20)), throttle);
+        assert_eq!(evaluate(grace + 3_000, high), hibernate);
         // Le même état est délibérément présenté à nouveau sans exécuter les actions.
-        assert_eq!(evaluate(13_000 + SOFT_MEMORY_SETTLE_MS - 1, high), throttle);
-        assert_eq!(evaluate(13_000 + SOFT_MEMORY_SETTLE_MS, high), hibernate);
+        assert_eq!(
+            evaluate(grace + 3_000 + SOFT_MEMORY_SETTLE_MS - 1, high),
+            throttle
+        );
+        assert_eq!(
+            evaluate(grace + 3_000 + SOFT_MEMORY_SETTLE_MS, high),
+            hibernate
+        );
     }
 
     #[test]
     fn soft_budget_does_not_add_to_normal_hibernations_or_touch_visible_windows() {
-        let mut first = BrowserState::new_empty_with_id_base(1);
-        let oldest = first.open_url_in_new_tab("https://a.example", 0);
-        let other = first.open_url_in_new_tab("https://b.example", 90_000);
-        let active = first.open_url_in_new_tab("https://c.example", 90_000);
-        let mut second = BrowserState::new_empty_with_id_base(100);
-        second.open_url_in_new_tab("https://d.example", 0);
-        let mut manager = manager_with_reader(active);
         let policy = MemoryPolicy {
             max_live_webviews: 4,
             ..MemoryPolicy::default()
         };
+        // `oldest` dépasse le délai d'hibernation ; `other` a passé la grâce (candidat souple)
+        // sans atteindre ce délai : seule l'hibernation normale doit être émise.
+        let now = policy.hibernate_after_ms + 5_000;
+        let other_since = now - (policy.min_protect_after_active_ms + 5_000);
+        assert!(now - other_since < policy.hibernate_after_ms);
+        let mut first = BrowserState::new_empty_with_id_base(1);
+        let oldest = first.open_url_in_new_tab("https://a.example", 0);
+        let other = first.open_url_in_new_tab("https://b.example", other_since);
+        let active = first.open_url_in_new_tab("https://c.example", other_since);
+        let mut second = BrowserState::new_empty_with_id_base(100);
+        second.open_url_in_new_tab("https://d.example", 0);
+        let mut manager = manager_with_reader(active);
         let actions = manager.memory_actions(
             [&mut first, &mut second],
-            125_000,
+            now,
             MemoryPressure::Normal,
             1200 << 20,
             Some(1500 << 20),
@@ -1916,10 +2137,11 @@ mod tests {
             ..MemoryPolicy::default()
         };
         let mut m = manager_with_reader(active);
+        let after_grace = MemoryPolicy::default().min_protect_after_active_ms + 1_000;
         for pressure in [MemoryPressure::Normal, MemoryPressure::Critical] {
             let actions = m.memory_actions(
                 [&mut first, &mut second],
-                11_000,
+                after_grace,
                 pressure,
                 0,
                 None,
