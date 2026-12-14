@@ -4886,20 +4886,24 @@ fn update_menu_prioritizes_installation_and_displays_progress() {
         update_status: available_update(),
         ..UiState::default()
     };
-    let compact = build_frame(&RenderInput {
+    let narrow = build_frame(&RenderInput {
         width: 240.0,
         height: 180.0,
         ..test_input(&b, &ui)
     });
-    assert_overlay_click(&compact, &UiAction::InstallUpdate);
-    assert!(compact
+    assert_overlay_click(&narrow, &UiAction::InstallUpdate);
+    assert!(narrow
         .overlay_list
         .unwrap()
         .texts
         .iter()
         .any(|t| t.text.starts_with("Mettre à jour")));
 
-    for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+    for layout in [
+        LayoutMode::Horizontal,
+        LayoutMode::Vertical,
+        LayoutMode::Compact,
+    ] {
         let b = browser(layout);
         let mut ui = UiState {
             menu_open: true,
@@ -4909,6 +4913,14 @@ fn update_menu_prioritizes_installation_and_displays_progress() {
         let f = build_frame(&test_input(&b, &ui));
         let install = assert_overlay_click(&f, &UiAction::InstallUpdate);
         assert!(install.y < assert_overlay_click(&f, &UiAction::NewTab).y);
+        if layout != LayoutMode::Compact {
+            assert!(has(&f, &UiAction::InstallUpdate));
+            assert!(f
+                .main_list
+                .texts
+                .iter()
+                .any(|t| t.text == "↑ Mettre à jour"));
+        }
         assert!(f
             .overlay_list
             .unwrap()
@@ -4925,6 +4937,34 @@ fn update_menu_prioritizes_installation_and_displays_progress() {
             2
         );
 
+        ui.update_status = UpdateStatus::UpToDate;
+        for inline_overlay in [false, true] {
+            let f = build_frame(&RenderInput {
+                inline_overlay,
+                ..test_input(&b, &ui)
+            });
+            assert!(!has(&f, &UiAction::InstallUpdate), "{layout:?}");
+            assert!(!f
+                .overlay_hit_boxes
+                .iter()
+                .any(|h| h.action == UiAction::InstallUpdate));
+            assert!(f
+                .main_list
+                .texts
+                .iter()
+                .chain(f.overlay_list.iter().flat_map(|list| &list.texts))
+                .all(|t| !t.text.contains("Mettre à jour")));
+            if inline_overlay {
+                let (x, y) = center(&find(&f, &UiAction::CheckForUpdates));
+                assert_eq!(f.hit_test_main(x, y), Some(UiAction::CheckForUpdates));
+            } else {
+                assert_overlay_click(&f, &UiAction::CheckForUpdates);
+            }
+        }
+
+        if layout == LayoutMode::Compact {
+            continue;
+        }
         for (status, menu_text, pill_text) in [
             (
                 UpdateStatus::Downloading {
@@ -4965,9 +5005,6 @@ fn update_menu_prioritizes_installation_and_displays_progress() {
                 .iter()
                 .any(|t| t.text == menu_text));
         }
-        ui.update_status = UpdateStatus::UpToDate;
-        let f = build_frame(&test_input(&b, &ui));
-        assert_overlay_click(&f, &UiAction::CheckForUpdates);
     }
 }
 

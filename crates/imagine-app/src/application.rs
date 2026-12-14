@@ -2129,34 +2129,33 @@ fn apply_update_event(
     quit: &mut bool,
     spawn_update: impl FnOnce(&StagedUpdate) -> Result<(), String>,
 ) -> Option<String> {
+    use crate::updater::{is_newer_version, CURRENT_VERSION};
+
     let (next_status, toast) = match event {
-        UpdateEvent::CheckFinished {
-            manual,
-            result: Ok(Some(update)),
-        } => {
-            let toast = manual.then(|| format!("Mise à jour v{} disponible", update.version));
-            (UpdateStatus::Available(update), toast)
-        }
-        UpdateEvent::CheckFinished {
-            manual: true,
-            result: Ok(None),
-        } => (UpdateStatus::UpToDate, Some("Imagine est à jour.".into())),
-        UpdateEvent::CheckFinished {
-            manual: false,
-            result: Ok(None),
-        } => return None,
-        UpdateEvent::CheckFinished {
-            manual: false,
-            result: Err(e),
-        } => {
-            tracing::debug!("vérification mise à jour ignorée : {e}");
+        UpdateEvent::CheckFinished { .. }
+            if matches!(
+                status,
+                UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+            ) =>
+        {
             return None;
         }
-        UpdateEvent::CheckFinished {
-            manual: true,
-            result: Err(e),
-        }
-        | UpdateEvent::InstallFailed(e) => (UpdateStatus::Error(e.clone()), Some(e)),
+        UpdateEvent::CheckFinished { manual, result } => match result {
+            Ok(Some(update)) if is_newer_version(CURRENT_VERSION, &update.version) => {
+                let toast = manual.then(|| format!("Mise à jour v{} disponible", update.version));
+                (UpdateStatus::Available(update), toast)
+            }
+            Ok(_) => (
+                UpdateStatus::UpToDate,
+                manual.then(|| "Imagine est à jour.".into()),
+            ),
+            Err(e) if manual => (UpdateStatus::Error(e.clone()), Some(e)),
+            Err(e) => {
+                tracing::debug!("vérification mise à jour ignorée : {e}");
+                return None;
+            }
+        },
+        UpdateEvent::InstallFailed(e) => (UpdateStatus::Error(e.clone()), Some(e)),
         UpdateEvent::DownloadProgress {
             version,
             progress_pct,
@@ -2433,17 +2432,21 @@ mod tests {
         assert_eq!(tab_bar_drop_rect(bar, false, width), bar);
     }
 
-    #[test]
-    fn update_checks_only_report_absence_and_errors_when_manual() {
-        let update = AvailableUpdate {
-            version: "2.0.0".into(),
-            tag: "v2.0.0".into(),
+    fn update_offer(version: &str) -> AvailableUpdate {
+        AvailableUpdate {
+            version: version.into(),
+            tag: format!("v{version}"),
             release_url: String::new(),
             asset_name: String::new(),
             download_url: String::new(),
             checksum_url: String::new(),
             asset_size: None,
-        };
+        }
+    }
+
+    #[test]
+    fn update_checks_set_status_but_only_show_toasts_when_manual() {
+        let update = update_offer("2.0.0");
         for manual in [false, true] {
             let initial_status = if manual {
                 UpdateStatus::Checking
@@ -2458,11 +2461,7 @@ mod tests {
                 ),
                 (
                     Ok(None),
-                    if manual {
-                        UpdateStatus::UpToDate
-                    } else {
-                        UpdateStatus::Idle
-                    },
+                    UpdateStatus::UpToDate,
                     manual.then_some("Imagine est à jour."),
                 ),
                 (
@@ -2488,6 +2487,124 @@ mod tests {
                 assert_eq!(status, expected_status);
                 assert_eq!(toast.as_deref(), expected_toast);
                 assert!(pending.is_none() && !quit);
+            }
+        }
+    }
+
+    #[test]
+    fn update_check_clears_the_installed_release_and_can_offer_a_newer_release() {
+        use crate::updater::{parse_latest_release_for_platform, parse_semver, CURRENT_VERSION};
+
+        let release = |version: &str, installed: &str| {
+            let asset = |name: String| {
+                let url = format!(
+                    "https://github.com/YukihiraDeve/Chrome-rust/releases/download/v{version}/{name}"
+                );
+                serde_json::json!({ "name": name, "browser_download_url": url })
+            };
+            let name = format!("Imagine-{version}-windows-x64.exe");
+            let json = serde_json::json!({
+                "tag_name": format!("v{version}"),
+                "draft": false,
+                "prerelease": false,
+                "assets": [asset(name.clone()), asset(format!("{name}.sha256"))],
+            });
+            parse_latest_release_for_platform(&json.to_string(), installed, "windows", "x86_64")
+        };
+        let previous_offer = release("0.5.8", "0.3.3").unwrap().unwrap();
+        let newer_version = format!("{}.0.0", parse_semver(CURRENT_VERSION).unwrap().0 + 1);
+        let newer_offer = release(&newer_version, CURRENT_VERSION).unwrap().unwrap();
+        let mut status = UpdateStatus::Available(previous_offer);
+        let mut pending = None;
+        let mut quit = false;
+
+        for (result, expected_status) in [
+            (release("0.5.8", CURRENT_VERSION), UpdateStatus::UpToDate),
+            (
+                Ok(Some(newer_offer.clone())),
+                UpdateStatus::Available(newer_offer),
+            ),
+        ] {
+            let toast = apply_update_event(
+                UpdateEvent::CheckFinished {
+                    manual: false,
+                    result,
+                },
+                &mut status,
+                &mut pending,
+                &mut quit,
+                |_| unreachable!(),
+            );
+            assert_eq!(status, expected_status);
+            assert!(toast.is_none());
+            assert!(pending.is_none() && !quit);
+        }
+    }
+
+    #[test]
+    fn update_checks_reject_stale_offers_and_keep_the_existing_offer_when_offline() {
+        use crate::updater::CURRENT_VERSION;
+
+        let offer = UpdateStatus::Available(update_offer(CURRENT_VERSION));
+        for (manual, result, expected_status, expected_toast) in [
+            (false, Err("Hors ligne".into()), offer.clone(), None),
+            (
+                false,
+                Ok(Some(update_offer(CURRENT_VERSION))),
+                UpdateStatus::UpToDate,
+                None,
+            ),
+            (
+                true,
+                Ok(Some(update_offer("0.3.3"))),
+                UpdateStatus::UpToDate,
+                Some("Imagine est à jour."),
+            ),
+        ] {
+            let mut status = offer.clone();
+            let mut pending = None;
+            let mut quit = false;
+            let toast = apply_update_event(
+                UpdateEvent::CheckFinished { manual, result },
+                &mut status,
+                &mut pending,
+                &mut quit,
+                |_| unreachable!(),
+            );
+            assert_eq!(status, expected_status);
+            assert_eq!(toast.as_deref(), expected_toast);
+            assert!(pending.is_none() && !quit);
+        }
+    }
+
+    #[test]
+    fn update_checks_do_not_replace_download_or_installation_status() {
+        let update = update_offer("2.0.0");
+        for initial_status in [
+            UpdateStatus::Downloading {
+                version: update.version.clone(),
+                progress_pct: Some(50),
+            },
+            UpdateStatus::Installing {
+                version: update.version.clone(),
+            },
+        ] {
+            for manual in [false, true] {
+                for result in [Ok(None), Ok(Some(update.clone())), Err("Hors ligne".into())] {
+                    let mut status = initial_status.clone();
+                    let mut pending = None;
+                    let mut quit = false;
+                    let toast = apply_update_event(
+                        UpdateEvent::CheckFinished { manual, result },
+                        &mut status,
+                        &mut pending,
+                        &mut quit,
+                        |_| unreachable!(),
+                    );
+                    assert_eq!(status, initial_status);
+                    assert!(toast.is_none());
+                    assert!(pending.is_none() && !quit);
+                }
             }
         }
     }
