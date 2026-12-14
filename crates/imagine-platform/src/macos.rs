@@ -14,11 +14,12 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSColor, NSEvent, NSPasteboard, NSPasteboardTypeString, NSScreen,
     NSSpellChecker, NSTitlebarSeparatorStyle, NSToolbar, NSUserInterfaceItemIdentification, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
-    NSWindowToolbarStyle,
+    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowTitleVisibility, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSDictionary, NSNumber, NSObject, NSString, NSUserDefaults, NSURL,
+    MainThreadMarker, NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString,
+    NSUserDefaults, NSURL,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
@@ -500,6 +501,41 @@ pub fn configure_main_window(window: &Window) {
     w.setToolbar(Some(&toolbar));
     w.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
     w.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+}
+
+pub fn configure_pip_window(window: &Window) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(w) = ns_window(window) else { return };
+    NSWindow::setAllowsAutomaticWindowTabbing(false, mtm);
+    if let Some(view) = w.contentView() {
+        deny_implicit_window_drag_for_winit_view(&view);
+    }
+    // Fenêtre totalement indépendante du navigateur (jamais addChildWindow).
+    w.setOpaque(false);
+    w.setBackgroundColor(Some(&NSColor::clearColor()));
+    w.setHasShadow(true);
+    w.setMovableByWindowBackground(false);
+    w.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+}
+
+pub fn set_window_frame(window: &Window, x: f64, y: f64, width: f64, height: f64) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(w) = ns_window(window) else { return };
+    let Some(main_screen) = NSScreen::screens(mtm).firstObject() else {
+        return;
+    };
+    let screen_height = main_screen.frame().size.height;
+    let appkit_y = crate::window::top_left_to_appkit_origin(screen_height, y, height);
+    let content_rect = NSRect::new(NSPoint::new(x, appkit_y), NSSize::new(width, height));
+    let frame = w.frameRectForContentRect(content_rect);
+    w.setFrame_display(frame, true);
 }
 
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {

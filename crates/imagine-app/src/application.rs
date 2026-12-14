@@ -23,7 +23,12 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
-use winit::window::{Icon, Window, WindowId};
+use winit::window::{Window, WindowId};
+
+#[path = "detached_pip.rs"]
+mod detached_pip;
+
+use detached_pip::{load_window_icon, DetachedPipWindow};
 
 use super::drag::{
     bookmark_drag_offsets, bookmark_storage_index, classify_tab_drop, contains, drop_index,
@@ -63,6 +68,7 @@ pub struct App {
     idle_motion_gate: IdleMotionGate,
     // De l'arrière vers l'avant. Les surfaces sont détruites avant le GPU partagé.
     windows: Vec<WinState>,
+    detached_pip: Option<DetachedPipWindow>,
     shared: Option<Shared>,
     failed: bool,
 }
@@ -85,6 +91,7 @@ impl App {
             cursor_monitor_idle: Arc::new(AtomicBool::new(false)),
             idle_motion_gate: IdleMotionGate::default(),
             windows: Vec::new(),
+            detached_pip: None,
             shared: None,
             failed: false,
         }
@@ -209,6 +216,7 @@ impl App {
             page_tools_rx,
             pointer_drag: None,
             native_url_drag: None,
+            detached_pip: None,
         });
         let shared = self.shared.as_mut().expect("application initialisée");
         shared.reload_bookmarks();
@@ -532,6 +540,9 @@ impl App {
                         .show_toast(format!("{count} onglet(s) mis en veille"));
                 }
             }
+            WindowCommand::TogglePipDetach(tab) => {
+                self.toggle_pip_detach(el, source, tab);
+            }
         }
     }
 
@@ -545,6 +556,7 @@ impl App {
 
     fn remove_window(&mut self, index: usize) {
         // Les WebViews ne doivent pas survivre à leur fenêtre parente.
+        let key = self.windows[index].key;
         let win = &mut self.windows[index];
         win.destroy_overlay();
         win.destroy_floating();
@@ -556,6 +568,8 @@ impl App {
             shared.tabs.drop_tab(tab.id);
             shared.owner.remove(&tab.id);
         }
+        // Détruit l'éventuelle fenêtre PiP dédiée APRÈS `drop_tab` de tous les onglets.
+        self.drop_detached_pip_for_window(key);
         self.windows.remove(index);
         self.clear_cancelled_drag();
         self.refresh_cursor_monitor_flags();
@@ -694,6 +708,9 @@ impl App {
         {
             return false;
         }
+        if self.detached_pip.as_ref().is_some_and(|d| d.tab == tab) {
+            self.attach_detached_pip(false);
+        }
         let shared = self.shared.as_mut().expect("application initialisée");
         if self.windows[from].browser.active_tab == Some(tab) {
             WindowContext::new(&mut self.windows[from], shared).leave_fullscreen(true);
@@ -809,7 +826,9 @@ impl App {
         if let Some(shared) = self.shared.as_mut() {
             shared.tabs.clear();
             shared.owner.clear();
+            shared.detached_pip = None;
         }
+        self.detached_pip = None;
         self.windows.clear();
         self.sync_mascot_texture();
         self.refresh_cursor_monitor_flags();
@@ -925,10 +944,17 @@ impl App {
 
     fn route_engine_events(&mut self, el: &ActiveEventLoop) {
         while let Some((tab, event)) = self.shared.as_ref().and_then(|s| s.tabs.try_event()) {
-            let shared = self.shared.as_mut().expect("application initialisée");
-            let Some(&key) = shared.owner.get(&tab) else {
+            let Some(&key) = self.shared.as_ref().and_then(|s| s.owner.get(&tab)) else {
                 continue;
             };
+            if let EngineEvent::Pip(action) = event {
+                if self.is_detached_pip(key, tab) && self.handle_detached_pip_action(action) {
+                    self.reconcile_detached_pip();
+                    continue;
+                }
+            }
+            let title_changed = matches!(event, EngineEvent::TitleChanged { .. });
+            let shared = self.shared.as_mut().expect("application initialisée");
             let Some(win) = self.windows.iter_mut().find(|win| win.key == key) else {
                 continue;
             };
@@ -966,7 +992,11 @@ impl App {
             if let Some(command) = cx.command {
                 self.execute_command(el, key, command);
             }
+            if title_changed && self.is_detached_pip(key, tab) {
+                self.sync_detached_pip_title();
+            }
             self.sync_windows();
+            self.reconcile_detached_pip();
             if downloads_changed {
                 for win in &mut self.windows {
                     win.dirty |= win
@@ -1070,6 +1100,7 @@ impl App {
         self.route_engine_events(el);
         self.poll_updater();
         self.sync_windows();
+        self.reconcile_detached_pip();
         self.poll_omnibox();
         self.poll_url_drag();
         self.clear_cancelled_drag();
@@ -1146,6 +1177,17 @@ impl App {
         if shared.last_session_save.elapsed() >= SESSION_INTERVAL {
             shared.last_session_save = Instant::now();
             self.save_session(false);
+        }
+        self.reconcile_detached_pip();
+        if self.detached_pip_dragging() {
+            let frame_delay = self
+                .detached_pip
+                .as_ref()
+                .and_then(|d| self.window_index(d.owner_key))
+                .map_or(std::time::Duration::from_millis(16), |i| {
+                    self.windows[i].frame_interval()
+                });
+            delay = delay.min(frame_delay);
         }
         self.refresh_cursor_monitor_flags();
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
@@ -1863,6 +1905,12 @@ impl ApplicationHandler<UserEvent> for App {
             self.route_engine_events(el);
             self.exit_if_requested(el);
         }
+        if self.is_detached_pip_window(id) {
+            self.detached_pip_event(event);
+            self.reconcile_detached_pip();
+            self.exit_if_requested(el);
+            return;
+        }
         let found = self.windows.iter().enumerate().find_map(|(i, win)| {
             if win.window.id() == id {
                 Some((i, EventTarget::Main))
@@ -2030,6 +2078,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.update_drag(el, screen);
         }
         self.sync_windows();
+        self.reconcile_detached_pip();
         self.poll_omnibox();
         self.sync_mascot_texture();
         self.refresh_cursor_monitor_flags();
@@ -2159,16 +2208,7 @@ fn create_window(
     position: Option<Position>,
     active: bool,
 ) -> Result<Arc<Window>, String> {
-    let icon = image::load_from_memory_with_format(
-        include_bytes!("../../../assets/mascot-64.png"),
-        image::ImageFormat::Png,
-    )
-    .ok()
-    .and_then(|image| {
-        let rgba = image.into_rgba8();
-        let (width, height) = rgba.dimensions();
-        Icon::from_rgba(rgba.into_raw(), width, height).ok()
-    });
+    let icon = load_window_icon();
     let attrs = Window::default_attributes()
         .with_title("Imagine")
         .with_window_icon(icon)

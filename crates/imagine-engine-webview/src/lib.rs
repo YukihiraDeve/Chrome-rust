@@ -66,6 +66,11 @@ fn pip_region_diameter(width: i32, height: i32, scale: f64) -> i32 {
     ((2.0 * PIP_CORNER_RADIUS * scale).round() as i32).clamp(0, width.min(height).max(0))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn should_apply_windows_child_pip_region(floating: bool, detached: bool) -> bool {
+    floating && !detached
+}
+
 /// Conserve une fenêtre native pour les popups et les flux d'authentification.
 pub fn should_allow_popup(url: &str, has_explicit_size: bool) -> bool {
     let url = url.trim();
@@ -729,6 +734,7 @@ impl WebViewHub {
             visible: true,
             content_fullscreen: false,
             pip_floating,
+            pip_detached: false,
             #[cfg(target_os = "macos")]
             saved_masks_to_bounds: None,
             #[cfg(target_os = "windows")]
@@ -755,6 +761,14 @@ impl WebViewHub {
 
 fn require_https(settings: &AppSettings) -> bool {
     settings.always_https || settings.safe_browsing == SafeBrowsingMode::Enhanced
+}
+
+const fn pip_set_detached_script(detached: bool) -> &'static str {
+    if detached {
+        "window.__imaginePip && window.__imaginePip.setDetached(true)"
+    } else {
+        "window.__imaginePip && window.__imaginePip.setDetached(false)"
+    }
 }
 
 fn secure_url(raw: &str) -> Option<String> {
@@ -1163,6 +1177,7 @@ pub struct WebViewTabRenderer {
     visible: bool,
     content_fullscreen: bool,
     pip_floating: Rc<Cell<bool>>,
+    pip_detached: bool,
     // L'IPC et la navigation peuvent remettre `pip_floating` à zéro avant la remise en page.
     #[cfg(target_os = "macos")]
     saved_masks_to_bounds: Option<bool>,
@@ -1264,6 +1279,16 @@ impl WebViewTabRenderer {
         self.content_fullscreen
     }
 
+    pub fn set_pip_detached(&mut self, detached: bool) {
+        if self.pip_detached == detached {
+            return;
+        }
+        self.pip_detached = detached;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_native_pip_mask(self.pip_floating.get());
+        let _ = self.eval(pip_set_detached_script(detached));
+    }
+
     /// Sous Windows, le parent détermine les pixels, même si le DPI enfant est en retard.
     pub fn set_pane_bounds(
         &mut self,
@@ -1287,6 +1312,9 @@ impl WebViewTabRenderer {
                 self.bounds_dirty = false;
             }
             self.bounds = bounds;
+            if self.pip_floating.get() {
+                self.sync_native_pip_mask(true);
+            }
             Ok(())
         }
         #[cfg(not(target_os = "windows"))]
@@ -1424,7 +1452,7 @@ impl WebViewTabRenderer {
         // SAFETY: HWND enfant vivant sur le thread de la WebView. SetWindowRgn
         // prend possession de la région uniquement en cas de succès.
         unsafe {
-            if !floating {
+            if !should_apply_windows_child_pip_region(floating, self.pip_detached) {
                 if self.native_pip_rounded && SetWindowRgn(hwnd, null_mut(), 1) != 0 {
                     self.native_pip_rounded = false;
                     self.native_pip_rgn_key = None;
@@ -1637,7 +1665,12 @@ impl TabRenderer for WebViewTabRenderer {
             "window.__imaginePip && window.__imaginePip.setFloating(false)"
         };
         match self.eval(script) {
-            Ok(()) => self.pip_floating.set(floating),
+            Ok(()) => {
+                self.pip_floating.set(floating);
+                if floating {
+                    let _ = self.eval(pip_set_detached_script(self.pip_detached));
+                }
+            }
             Err(e) => tracing::warn!("affichage de la vidéo PiP : {e}"),
         }
     }
@@ -1650,6 +1683,9 @@ impl TabRenderer for WebViewTabRenderer {
 
     fn exit_pip(&mut self) {
         self.pip_floating.set(false);
+        self.pip_detached = false;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_native_pip_mask(false);
         if let Err(e) = self.eval("window.__imaginePip && window.__imaginePip.exit()") {
             tracing::warn!("fermeture PiP : {e}");
         }
@@ -2211,5 +2247,25 @@ mod tests {
         });
         let s: LogicalSize<f64> = r.size.to_logical(1.0);
         assert_eq!((s.width, s.height), (1.0, 1.0));
+    }
+
+    #[test]
+    fn pip_detached_script_matches_bridge_contract() {
+        assert_eq!(
+            pip_set_detached_script(true),
+            "window.__imaginePip && window.__imaginePip.setDetached(true)"
+        );
+        assert_eq!(
+            pip_set_detached_script(false),
+            "window.__imaginePip && window.__imaginePip.setDetached(false)"
+        );
+    }
+
+    #[test]
+    fn windows_child_pip_region_applies_only_when_floating_and_inline() {
+        assert!(should_apply_windows_child_pip_region(true, false));
+        assert!(!should_apply_windows_child_pip_region(true, true));
+        assert!(!should_apply_windows_child_pip_region(false, false));
+        assert!(!should_apply_windows_child_pip_region(false, true));
     }
 }

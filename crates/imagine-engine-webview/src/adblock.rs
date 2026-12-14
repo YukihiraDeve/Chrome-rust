@@ -111,6 +111,8 @@ if (window === window.top) {
     let aspectHandlers = null;
     let lastAspect = null;
     let removeOverlay = null;
+    let detached = false;
+    let refreshDetach = null;
     let videoPresent = null;
     let presenceTimer = null;
     const pipAction = (action, fields) => P({type: 'pip', action, ...fields});
@@ -276,13 +278,14 @@ if (window === window.top) {
             .controls {
                 position: absolute;
                 z-index: 3;
-                right: 18px;
+                right: clamp(8px, calc(100% - 152px), 18px);
                 bottom: 8px;
                 display: flex;
-                gap: 4px;
-                padding: 4px;
+                align-items: center;
+                gap: 2px;
+                padding: 3px;
                 box-sizing: border-box;
-                max-width: calc(100% - 36px);
+                max-width: calc(100% - 16px);
                 border-radius: 8px;
                 background: rgba(0, 0, 0, .75);
                 opacity: 0;
@@ -293,17 +296,25 @@ if (window === window.top) {
             .controls[data-visible] button, .controls:focus-within button { pointer-events: auto; }
             button {
                 appearance: none;
+                box-sizing: border-box;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
                 min-width: 0;
-                width: 32px;
-                min-height: 30px;
+                width: 26px;
+                min-height: 26px;
                 padding: 2px;
                 border: 0;
                 border-radius: 4px;
                 background: transparent;
                 color: white;
-                font: 16px system-ui, sans-serif;
+                font: 15px/1 system-ui, sans-serif;
                 overflow: hidden;
                 cursor: pointer;
+            }
+            button svg {
+                display: block;
+                flex-shrink: 0;
             }
             button:hover, button:focus-visible { background: #ffffff33; }
         `;
@@ -332,8 +343,33 @@ if (window === window.top) {
             bar.appendChild(button);
             return button;
         };
+        const svgNs = 'http://www.w3.org/2000/svg';
+        const makeDetachIcon = isDetached => {
+            const svg = document.createElementNS(svgNs, 'svg');
+            for (const [k, v] of [
+                ['viewBox', '0 0 16 16'],
+                ['width', '15'],
+                ['height', '15'],
+                ['fill', 'none'],
+                ['stroke', 'currentColor'],
+                ['stroke-width', '1.6'],
+                ['stroke-linecap', 'round'],
+                ['stroke-linejoin', 'round'],
+                ['aria-hidden', 'true'],
+            ]) svg.setAttribute(k, v);
+            for (const d of [
+                'M8.5 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5v-5',
+                isDetached ? 'M11.5 8.5h-4v-4M14 2L7.5 8.5' : 'M10 2h4v4M14 2L7.5 8.5',
+            ]) {
+                const path = document.createElementNS(svgNs, 'path');
+                path.setAttribute('d', d);
+                svg.appendChild(path);
+            }
+            return svg;
+        };
         const playback = addButton('▶', 'Lecture', togglePlayback);
         const volume = addButton('🔊', 'Couper le son', () => { video.muted = !video.muted; });
+        const detachButton = addButton('', 'Détacher dans une fenêtre', () => pipAction('toggle-detach'));
         addButton('↗', 'Retour à l’onglet', () => pipAction('focus-tab'));
         addButton('×', 'Fermer PiP', () => pipAction('close'));
         shadow.appendChild(controlsStyle);
@@ -345,12 +381,22 @@ if (window === window.top) {
             labelButton(playback, '⏸', 'Pause');
         const refreshVolume = () => video.muted ? labelButton(volume, '🔇', 'Rétablir le son') :
             labelButton(volume, '🔊', 'Couper le son');
+        refreshDetach = () => {
+            const label = detached ? 'Rattacher au navigateur' : 'Détacher dans une fenêtre';
+            detachButton.textContent = '';
+            detachButton.appendChild(makeDetachIcon(detached));
+            detachButton.title = label;
+            detachButton.setAttribute('aria-label', label);
+            host.toggleAttribute('data-detached', detached);
+            bar.toggleAttribute('data-detached', detached);
+        };
         for (const event of ['play', 'pause', 'ended', 'emptied']) {
             video.addEventListener(event, refreshPlayback, options);
         }
         video.addEventListener('volumechange', refreshVolume, options);
         refreshPlayback();
         refreshVolume();
+        refreshDetach();
 
         const showControls = () => bar.setAttribute('data-visible', '');
         root.addEventListener('pointerenter', showControls, options);
@@ -473,6 +519,7 @@ if (window === window.top) {
         video.setAttribute('data-imagine-pip-video', '1');
         root.classList.add('__imagine-pip-active');
         removeOverlay = () => {
+            refreshDetach = null;
             handlers.abort();
             finishDrag();
             cancelClick();
@@ -485,14 +532,25 @@ if (window === window.top) {
     }
 
     function exit() {
-        if (!pipVideo) return;
+        if (!pipVideo) {
+            detached = false;
+            refreshDetach = null;
+            return;
+        }
         const video = pipVideo;
         setFloating(false);
+        detached = false;
+        refreshDetach = null;
         aspectHandlers?.abort();
         aspectHandlers = null;
         pipVideo = null;
         video.dispatchEvent(new Event('leavepictureinpicture'));
         pipAction('exit');
+    }
+
+    function setDetached(next) {
+        detached = Boolean(next);
+        refreshDetach?.();
     }
 
     function rejectShadowVideo(video) {
@@ -593,7 +651,7 @@ if (window === window.top) {
         exit();
         return Promise.resolve();
     };
-    window.__imaginePip = {request, setFloating, exit};
+    window.__imaginePip = {request, setFloating, setDetached, exit};
 }
 const dirtyFields = new Set();
 let dirty = false;
@@ -826,9 +884,9 @@ XMLHttpRequest.prototype.send=function(){if(this.__blk){var x=this;setTimeout(fu
 /// Construit le script d'initialisation (surveillance + bloqueur optionnel).
 pub fn build_init_script(adblock_enabled: bool) -> String {
     let mut s = String::with_capacity(BASE_SCRIPT.len());
-    // Supprime une indentation de source, en gardant les sauts de ligne JavaScript.
+    // Supprime l'indentation de source, en gardant les sauts de ligne JavaScript.
     for line in BASE_SCRIPT.lines() {
-        s.push_str(line.strip_prefix("    ").unwrap_or(line));
+        s.push_str(line.trim_start());
         s.push('\n');
     }
     if adblock_enabled {
@@ -938,7 +996,7 @@ mod tests {
         for hook in [
             "P({type: 'video', present})",
             "HTMLVideoElement.prototype.requestPictureInPicture = function()",
-            "window.__imaginePip = {request, setFloating, exit}",
+            "window.__imaginePip = {request, setFloating, setDetached, exit}",
         ] {
             assert!(pip.contains(hook), "{hook}");
         }
@@ -1117,6 +1175,36 @@ try {
         }
         assert!(!BASE_SCRIPT.contains("innerHTML"));
         assert!(!BASE_SCRIPT.contains("Changer de coin"));
+    }
+
+    #[test]
+    fn floating_pip_exposes_detach_toggle_button_and_compact_controls() {
+        let script = build_init_script(false);
+        for expected in [
+            "toggle-detach",
+            "setDetached",
+            "Détacher dans une fenêtre",
+            "Rattacher au navigateur",
+            "host.toggleAttribute('data-detached', detached)",
+            "width: 26px;",
+            "min-height: 26px;",
+            "gap: 2px;",
+            "padding: 3px;",
+            "max-width: calc(100% - 16px);",
+        ] {
+            assert!(script.contains(expected), "missing {expected}");
+        }
+        let volume_pos = script.find("Couper le son").unwrap();
+        let detach_pos = script.find("pipAction('toggle-detach')").unwrap();
+        let focus_pos = script.find("pipAction('focus-tab')").unwrap();
+        assert!(
+            volume_pos < detach_pos && detach_pos < focus_pos,
+            "le bouton détacher doit se situer entre Volume et Retour à l’onglet"
+        );
+        let (_, exit_fn) = script.split_once("function exit() {").unwrap();
+        let (exit_fn, _) = exit_fn.split_once("function setDetached(next)").unwrap();
+        assert!(exit_fn.contains("detached = false;"));
+        assert!(exit_fn.contains("refreshDetach = null;"));
     }
 
     #[test]

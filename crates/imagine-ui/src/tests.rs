@@ -660,6 +660,226 @@ fn pip_resize_respects_tight_anchors_and_centers_side_handles_when_space_allows(
 }
 
 #[test]
+fn detached_pip_min_size_enforces_controls_width_and_min_side() {
+    let (w_16_9, h_16_9) = crate::detached_pip_min_size(16.0 / 9.0);
+    assert_eq!(w_16_9, 200.0);
+    assert!((h_16_9 - 112.5).abs() < 0.001);
+
+    let (w_9_16, h_9_16) = crate::detached_pip_min_size(9.0 / 16.0);
+    assert_eq!(w_9_16, 200.0);
+    assert!((h_9_16 - 200.0 / (9.0 / 16.0)).abs() < 0.001);
+    assert!(h_9_16 >= 110.0);
+
+    let (w_21_9, h_21_9) = crate::detached_pip_min_size(21.0 / 9.0);
+    assert!((w_21_9 - 110.0 * (21.0 / 9.0)).abs() < 0.001);
+    assert!((h_21_9 - 110.0).abs() < 0.001);
+
+    assert_eq!(
+        crate::detached_pip_min_size(f32::NAN),
+        crate::detached_pip_min_size(DEFAULT_PIP_ASPECT)
+    );
+}
+
+#[test]
+fn detached_pip_initial_rect_handles_valid_and_empty_inline_rects() {
+    let valid_inline = r(840.0, 480.0, 384.0, 216.0);
+    assert_eq!(
+        crate::detached_pip_initial_rect((120.0, 80.0), valid_inline, 16.0 / 9.0),
+        r(960.0, 560.0, 384.0, 216.0)
+    );
+    // Fenêtre navigateur sur un écran secondaire à coordonnées négatives + clamp min/max.
+    assert_eq!(
+        crate::detached_pip_initial_rect((-1920.0, -200.0), r(30.0, 40.0, 120.0, 67.5), 16.0 / 9.0),
+        r(-1890.0, -160.0, 200.0, 112.5)
+    );
+    assert_eq!(
+        crate::detached_pip_initial_rect((10.0, 20.0), r(5.0, 15.0, 3000.0, 1687.5), 9.0 / 16.0),
+        r(15.0, 35.0, 675.0, 1200.0)
+    );
+
+    // inline_rect vide (Rect::default() ou dimensions <= 0) : repli sur TARGET_AREA à +48,+48.
+    assert_eq!(
+        crate::detached_pip_initial_rect((200.0, 100.0), Rect::default(), 16.0 / 9.0),
+        r(248.0, 148.0, 384.0, 216.0)
+    );
+    let portrait_default =
+        crate::detached_pip_initial_rect((-1440.0, -900.0), Rect::default(), 9.0 / 16.0);
+    assert_eq!(portrait_default.x, -1392.0);
+    assert_eq!(portrait_default.y, -852.0);
+    assert!((portrait_default.width - 216.0).abs() < 0.001);
+    assert!((portrait_default.height - 384.0).abs() < 0.001);
+    assert_eq!(
+        crate::detached_pip_initial_rect((0.0, 0.0), r(10.0, 10.0, -5.0, 100.0), 16.0 / 9.0),
+        r(48.0, 48.0, 384.0, 216.0)
+    );
+}
+
+#[test]
+fn detached_pip_move_is_unclamped_including_negative_screen_coordinates() {
+    let start = r(320.0, 180.0, 384.0, 216.0);
+    for (dx, dy, expected_x, expected_y) in [
+        (45.0, -30.0, 365.0, 150.0),
+        (-2200.0, -1200.0, -1880.0, -1020.0),
+        (4500.0, 2800.0, 4820.0, 2980.0),
+    ] {
+        assert_eq!(
+            crate::apply_detached_pip_drag(start, PipDragMode::Move, dx, dy, DEFAULT_PIP_ASPECT),
+            r(expected_x, expected_y, 384.0, 216.0)
+        );
+    }
+
+    let negative_start = r(-1600.0, -700.0, 216.0, 384.0);
+    assert_eq!(
+        crate::apply_detached_pip_drag(
+            negative_start,
+            PipDragMode::Move,
+            -350.0,
+            -250.0,
+            9.0 / 16.0
+        ),
+        r(-1950.0, -950.0, 216.0, 384.0)
+    );
+}
+
+#[test]
+fn detached_pip_resize_preserves_opposite_anchor_and_aspect_for_all_handles_and_clamps() {
+    use PipDragMode::*;
+    let handles = [
+        (North, 0.0_f32, -1.0_f32),
+        (South, 0.0, 1.0),
+        (East, 1.0, 0.0),
+        (West, -1.0, 0.0),
+        (NorthWest, -1.0, -1.0),
+        (NorthEast, 1.0, -1.0),
+        (SouthWest, -1.0, 1.0),
+        (SouthEast, 1.0, 1.0),
+    ];
+
+    for aspect in [16.0 / 9.0, 9.0 / 16.0, 21.0 / 9.0] {
+        let (min_w, min_h) = crate::detached_pip_min_size(aspect);
+        let max_w = 1600.0_f32.min(1200.0 * aspect);
+        let max_h = max_w / aspect;
+        let start = r(-400.0, 220.0, 360.0, 360.0 / aspect);
+
+        for (mode, hx, hy) in handles {
+            let anchor = |rect: Rect| {
+                (
+                    rect.x + rect.width * (1.0 - hx) * 0.5,
+                    rect.y + rect.height * (1.0 - hy) * 0.5,
+                )
+            };
+            let (sx, sy) = anchor(start);
+
+            // Redimensionnement nominal (agrandissement et réduction dans les bornes).
+            for width_delta in [48.0_f32, -36.0] {
+                let rect = crate::apply_detached_pip_drag(
+                    start,
+                    mode,
+                    hx * width_delta,
+                    hy * width_delta / aspect,
+                    aspect,
+                );
+                assert!(
+                    (rect.width - (start.width + width_delta)).abs() < 0.001,
+                    "{aspect} {mode:?} {rect:?}"
+                );
+                assert!(
+                    (rect.width / rect.height - aspect).abs() < 0.001,
+                    "{aspect} {mode:?} {rect:?}"
+                );
+                let (ax, ay) = anchor(rect);
+                assert!(
+                    (ax - sx).abs() < 0.001 && (ay - sy).abs() < 0.001,
+                    "{aspect} {mode:?} anchor ({ax}, {ay}) != ({sx}, {sy})"
+                );
+            }
+
+            // Clamping minimal lors d'une réduction extrême.
+            let shrunk =
+                crate::apply_detached_pip_drag(start, mode, -hx * 5000.0, -hy * 5000.0, aspect);
+            assert!(
+                (shrunk.width - min_w).abs() < 0.001,
+                "{aspect} {mode:?} {shrunk:?}"
+            );
+            assert!(
+                (shrunk.height - min_h).abs() < 0.001,
+                "{aspect} {mode:?} {shrunk:?}"
+            );
+            assert!((shrunk.width / shrunk.height - aspect).abs() < 0.001);
+            let (ax_min, ay_min) = anchor(shrunk);
+            assert!(
+                (ax_min - sx).abs() < 0.001 && (ay_min - sy).abs() < 0.001,
+                "{aspect} {mode:?} min anchor ({ax_min}, {ay_min}) != ({sx}, {sy})"
+            );
+
+            // Clamping maximal lors d'un agrandissement extrême.
+            let grown =
+                crate::apply_detached_pip_drag(start, mode, hx * 5000.0, hy * 5000.0, aspect);
+            assert!(
+                (grown.width - max_w).abs() < 0.001,
+                "{aspect} {mode:?} {grown:?}"
+            );
+            assert!(
+                (grown.height - max_h).abs() < 0.001,
+                "{aspect} {mode:?} {grown:?}"
+            );
+            assert!((grown.width / grown.height - aspect).abs() < 0.001);
+            let (ax_max, ay_max) = anchor(grown);
+            assert!(
+                (ax_max - sx).abs() < 0.001 && (ay_max - sy).abs() < 0.001,
+                "{aspect} {mode:?} max anchor ({ax_max}, {ay_max}) != ({sx}, {sy})"
+            );
+        }
+    }
+}
+
+#[test]
+fn detached_pip_rect_for_aspect_preserves_center_and_adapts_ratio() {
+    let mut previous = r(-600.0, 240.0, 384.0, 216.0);
+    let expected_cx = previous.x + previous.width * 0.5;
+    let expected_cy = previous.y + previous.height * 0.5;
+    let expected_area = previous.width * previous.height;
+
+    for aspect in [9.0 / 16.0, 21.0 / 9.0, 4.0 / 3.0, 1.0, 16.0 / 9.0] {
+        let rect = crate::detached_pip_rect_for_aspect(previous, aspect);
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        assert!((cx - expected_cx).abs() < 0.001, "{aspect} {rect:?}");
+        assert!((cy - expected_cy).abs() < 0.001, "{aspect} {rect:?}");
+        assert!(
+            (rect.width / rect.height - aspect).abs() < 0.001,
+            "{aspect} {rect:?}"
+        );
+        assert!(
+            (rect.width * rect.height - expected_area).abs() < 1.0,
+            "{aspect} {rect:?}"
+        );
+        previous = rect;
+    }
+
+    // Ratio déjà dans la tolérance ±0.01 : conserve la largeur courante autour du même centre.
+    let near_same = r(100.0, 200.0, 400.0, 226.0);
+    let adapted_same = crate::detached_pip_rect_for_aspect(near_same, 16.0 / 9.0);
+    assert_eq!(adapted_same.width, 400.0);
+    assert!((adapted_same.height - 225.0).abs() < 0.001);
+    assert!((adapted_same.x + adapted_same.width * 0.5 - 300.0).abs() < 0.001);
+    assert!((adapted_same.y + adapted_same.height * 0.5 - 313.0).abs() < 0.001);
+
+    // Clamping aux bornes min et max tout en préservant le centre.
+    let tiny = crate::detached_pip_rect_for_aspect(r(90.0, 190.0, 20.0, 20.0), 16.0 / 9.0);
+    assert_eq!(tiny.width, 200.0);
+    assert!((tiny.height - 112.5).abs() < 0.001);
+    assert!((tiny.x + tiny.width * 0.5 - 100.0).abs() < 0.001);
+    assert!((tiny.y + tiny.height * 0.5 - 200.0).abs() < 0.001);
+
+    let huge = crate::detached_pip_rect_for_aspect(r(0.0, 0.0, 3000.0, 3000.0), 9.0 / 16.0);
+    assert_eq!(huge.width, 675.0);
+    assert_eq!(huge.height, 1200.0);
+    assert!((huge.x + huge.width * 0.5 - 1500.0).abs() < 0.001);
+    assert!((huge.y + huge.height * 0.5 - 1500.0).abs() < 0.001);
+}
+
+#[test]
 fn toolbar_pip_button_is_conditional_and_has_its_own_space() {
     let mut b = browser(LayoutMode::Horizontal);
     let tab = b.open_url_in_new_tab("https://example.com", 0);

@@ -272,6 +272,53 @@ impl TabManager {
         }
     }
 
+    pub fn set_pip_detached(&mut self, tab: TabId, detached: bool) {
+        if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab) {
+            view.set_pip_detached(detached);
+        }
+    }
+
+    pub fn has_live_webview(&self, tab: TabId) -> bool {
+        matches!(self.live.get(&tab), Some(LiveTab::WebView(_)))
+    }
+
+    pub fn sync_detached_pip(
+        &mut self,
+        b: &mut BrowserState,
+        tab: TabId,
+        bounds: Rect,
+        window: &Window,
+    ) -> bool {
+        let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab) else {
+            return false;
+        };
+        if !resume_pip_view(view) {
+            return false;
+        }
+        b.mark_tab_live(tab);
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: bounds.width.max(1.0),
+            height: bounds.height.max(1.0),
+        };
+        let _ = view.set_pane_bounds(bounds, window);
+        view.set_pip_detached(true);
+        view.set_pip_overlay(true);
+        let _ = view.set_visible(true);
+        view.raise_to_top();
+        true
+    }
+
+    pub fn set_detached_pip_bounds(&mut self, tab: TabId, bounds: Rect, window: &Window) {
+        if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab) {
+            if let Err(e) = view.set_pane_bounds(bounds, window) {
+                tracing::warn!("action moteur échouée : {e}");
+            }
+            view.set_pip_overlay(true);
+        }
+    }
+
     pub fn enter_pip(&mut self, browser: &mut BrowserState, ui: &mut UiState, tab: TabId) -> bool {
         if !browser.tab(tab).is_some_and(|t| {
             t.engine == EngineKind::WebView && t.lifecycle != Lifecycle::Hibernated
@@ -313,6 +360,7 @@ impl TabManager {
             if let Some(meta) = browser.tabs.iter_mut().find(|t| t.id == tab) {
                 meta.protection.pip = false;
             }
+            self.set_pip_detached(tab, false);
             self.set_pip_overlay(tab, false);
             if exit {
                 self.exit_pip(tab);
@@ -539,14 +587,15 @@ impl TabManager {
         panes: &[(TabId, Rect)],
         active: Option<TabId>,
         pip: Option<(TabId, Rect)>,
+        detached_pip: Option<TabId>,
         hide: bool,
         private: bool,
     ) -> bool {
-        let pip = pip.filter(|(id, _)| !hide && !panes.iter().any(|&(pane, _)| pane == *id));
+        let pip = pip.filter(|(id, _)| {
+            !hide && detached_pip != Some(*id) && !panes.iter().any(|&(pane, _)| pane == *id)
+        });
         for tab in &b.tabs {
-            if !panes.iter().any(|&(pane, _)| pane == tab.id)
-                && !pip.is_some_and(|(id, _)| id == tab.id)
-            {
+            if tab_should_hide_in_sync_visible(tab.id, panes, pip.map(|(id, _)| id), detached_pip) {
                 if let Some(LiveTab::WebView(view)) = self.live.get_mut(&tab.id) {
                     let _ = view.set_visible(false);
                     view.set_pip_overlay(false);
@@ -1018,6 +1067,17 @@ fn resume_pip_view(view: &mut WebViewTabRenderer) -> bool {
         }
     }
     true
+}
+
+pub(crate) fn tab_should_hide_in_sync_visible(
+    tab: TabId,
+    panes: &[(TabId, Rect)],
+    inline_pip: Option<TabId>,
+    detached_pip: Option<TabId>,
+) -> bool {
+    !panes.iter().any(|&(pane, _)| pane == tab)
+        && inline_pip != Some(tab)
+        && detached_pip != Some(tab)
 }
 
 fn mark_hibernated_forced(b: &mut BrowserState, id: TabId) {
@@ -1688,6 +1748,55 @@ mod tests {
             (ui.pip_corner, ui.pip_custom_rect),
             (PipCorner::BottomRight, None)
         );
+    }
+
+    #[test]
+    fn sync_visible_never_hides_a_detached_pip_tab() {
+        let active = TabId(1);
+        let detached = TabId(2);
+        let inline = TabId(3);
+        let background = TabId(4);
+        let panes = [(active, Rect::default())];
+
+        // L'onglet en PiP détaché n'est jamais masqué par sync_visible, même sans PiP inline.
+        assert!(!tab_should_hide_in_sync_visible(
+            active,
+            &panes,
+            None,
+            Some(detached)
+        ));
+        assert!(!tab_should_hide_in_sync_visible(
+            detached,
+            &panes,
+            None,
+            Some(detached)
+        ));
+        assert!(tab_should_hide_in_sync_visible(
+            background,
+            &panes,
+            None,
+            Some(detached)
+        ));
+        // Un PiP inline reste protégé lorsqu'il n'est pas masqué ; les autres sont masqués.
+        assert!(!tab_should_hide_in_sync_visible(
+            inline,
+            &panes,
+            Some(inline),
+            Some(detached)
+        ));
+        assert!(tab_should_hide_in_sync_visible(
+            inline,
+            &panes,
+            None,
+            Some(detached)
+        ));
+        // Même si aucun panneau n'est affiché (ex. repli inline d'un menu), le PiP détaché reste intouché.
+        assert!(!tab_should_hide_in_sync_visible(
+            detached,
+            &[],
+            None,
+            Some(detached)
+        ));
     }
 
     #[test]

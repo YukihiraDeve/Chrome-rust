@@ -133,6 +133,49 @@ pub fn configure_main_window(window: &Window) {
     let _ = window;
 }
 
+/// Convertit une ordonnée `y` exprimée depuis le haut de l'écran principal
+/// (avec une fenêtre de hauteur `height`) en coordonnée `origin.y` AppKit
+/// (origine en bas à gauche de l'écran principal).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn top_left_to_appkit_origin(main_screen_height: f64, y: f64, height: f64) -> f64 {
+    main_screen_height - y - height
+}
+
+/// Déplace et redimensionne atomiquement une fenêtre (en particulier borderless PiP)
+/// sans saut d'ancre entre position et taille.
+///
+/// Unités attendues :
+/// - macOS : points logiques écran (origine en haut à gauche de l'écran principal).
+/// - Windows : pixels physiques écran.
+/// - Autres OS : coordonnées logiques.
+pub fn set_window_frame(window: &Window, x: f64, y: f64, width: f64, height: f64) {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return;
+    }
+    let width = width.max(1.0);
+    let height = height.max(1.0);
+    #[cfg(target_os = "macos")]
+    crate::macos::set_window_frame(window, x, y, width, height);
+    #[cfg(target_os = "windows")]
+    crate::windows::set_window_frame(window, x, y, width, height);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        use winit::dpi::{LogicalPosition, LogicalSize};
+        let _ = window.request_inner_size(LogicalSize::new(width, height));
+        window.set_outer_position(LogicalPosition::new(x, y));
+    }
+}
+
+/// Configure une fenêtre PiP autonome, toujours au premier plan et sans lien parent-enfant.
+pub fn configure_pip_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    crate::macos::configure_pip_window(window);
+    #[cfg(target_os = "windows")]
+    crate::windows::configure_pip_window(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
+}
+
 /// Configure le fond translucide natif et indique s'il est actif.
 pub fn set_window_translucent(window: &Window, enabled: bool, dark: bool) -> bool {
     #[cfg(target_os = "macos")]
@@ -275,6 +318,54 @@ mod tests {
         assert_eq!(
             resize_direction(5.0, 40.0, 6.0, 80.0, 4.0, 10.0),
             Some(East)
+        );
+    }
+
+    #[test]
+    fn top_left_to_appkit_origin_keeps_anchors_and_center_invariant() {
+        let screen_h = 900.0;
+
+        // Fenêtre initiale 16:9 à (200, 120) de taille 480x270.
+        let (x0, y0, w0, h0): (f64, f64, f64, f64) = (200.0, 120.0, 480.0, 270.0);
+        let appkit_y0 = top_left_to_appkit_origin(screen_h, y0, h0);
+        assert!((appkit_y0 - 510.0).abs() < 1e-9);
+        let appkit_top0 = appkit_y0 + h0;
+        let appkit_bottom0 = appkit_y0;
+        let appkit_center_y0 = appkit_y0 + h0 * 0.5;
+
+        // 1) Redimensionnement SouthEast : coin haut-gauche fixe (y inchangé, h augmente).
+        let (w_se, h_se): (f64, f64) = (640.0, 360.0);
+        let appkit_y_se = top_left_to_appkit_origin(screen_h, y0, h_se);
+        assert!(
+            ((appkit_y_se + h_se) - appkit_top0).abs() < 1e-9,
+            "le bord supérieur AppKit doit rester invariant en SouthEast"
+        );
+        assert!((appkit_y_se - (appkit_y0 - (h_se - h0))).abs() < 1e-9);
+        assert!((x0 - 200.0).abs() < 1e-9);
+        assert!((w_se - 640.0).abs() < 1e-9);
+
+        // 2) Redimensionnement NorthWest : coin bas-droite fixe (y + h inchangé).
+        let (w_nw, h_nw): (f64, f64) = (640.0, 360.0);
+        let y_nw = (y0 + h0) - h_nw;
+        let appkit_y_nw = top_left_to_appkit_origin(screen_h, y_nw, h_nw);
+        assert!(
+            (appkit_y_nw - appkit_bottom0).abs() < 1e-9,
+            "le bord inférieur AppKit doit rester invariant en NorthWest"
+        );
+        assert!(((x0 + w0 - w_nw) + w_nw - (x0 + w0)).abs() < 1e-9);
+
+        // 3) Changement de ratio 16:9 -> 9:16 à surface constante : centre vertical invariant.
+        let area = w0 * h0;
+        let aspect_portrait = 9.0 / 16.0;
+        let w_portrait = (area * aspect_portrait).sqrt();
+        let h_portrait = w_portrait / aspect_portrait;
+        let cy0 = y0 + h0 * 0.5;
+        let y_portrait = cy0 - h_portrait * 0.5;
+        let appkit_y_portrait = top_left_to_appkit_origin(screen_h, y_portrait, h_portrait);
+        let appkit_center_y_portrait = appkit_y_portrait + h_portrait * 0.5;
+        assert!(
+            (appkit_center_y_portrait - appkit_center_y0).abs() < 1e-9,
+            "le centre vertical AppKit doit rester strictement invariant lors du passage 16:9 -> 9:16"
         );
     }
 }

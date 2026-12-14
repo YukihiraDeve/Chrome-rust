@@ -403,6 +403,8 @@ struct Shared {
     page_tools_rx: crossbeam_channel::Receiver<page_tools::PageToolResult>,
     pointer_drag: Option<PointerDrag>,
     native_url_drag: Option<u32>,
+    /// Fenêtre propriétaire et onglet actuellement hébergés par la fenêtre PiP dédiée.
+    detached_pip: Option<(u32, TabId)>,
 }
 
 impl Shared {
@@ -504,6 +506,7 @@ struct ContentFullscreen {
 }
 
 /// Les actions qui changent la liste des fenêtres sont appliquées par App après le callback.
+#[derive(Debug, PartialEq, Eq)]
 enum WindowCommand {
     SaveSession,
     Open { urls: Vec<String>, private: bool },
@@ -512,6 +515,7 @@ enum WindowCommand {
     Detach(TabId),
     MoveTab { tab: TabId, target: u32 },
     HibernateBackground { notify: bool },
+    TogglePipDetach(TabId),
 }
 
 struct WindowContext<'a> {
@@ -939,7 +943,19 @@ impl<'a> WindowContext<'a> {
         self.win.ui.dock_toast = true;
     }
 
+    fn detached_pip_tab(&self) -> Option<TabId> {
+        self.shared
+            .detached_pip
+            .filter(|&(owner_key, _)| owner_key == self.win.key)
+            .map(|(_, tab)| tab)
+    }
+
     fn pip_action(&mut self, tab: TabId, action: PipAction) {
+        if let Some(command) = pip_action_command(self.win.ui.pip_tab, tab, action) {
+            self.command = Some(command);
+            return;
+        }
+        let detached_pip = self.detached_pip_tab();
         match action {
             PipAction::Enter => {
                 if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
@@ -960,9 +976,9 @@ impl<'a> WindowContext<'a> {
             PipAction::AspectRatio { width, height } => {
                 let content = self.win.last_frame.as_ref().map(|frame| frame.content_rect);
                 if update_pip_aspect(&mut self.win.ui, tab, width, height, content) {
-                    if let Some((_, rect)) = content
-                        .and_then(|content| pip_target(&self.win.browser, &self.win.ui, content))
-                    {
+                    if let Some((_, rect)) = content.and_then(|content| {
+                        pip_target(&self.win.browser, &self.win.ui, content, detached_pip)
+                    }) {
                         if let Some(drag) = &mut self.win.pip_drag {
                             // Les deltas reçus restent relatifs au début du geste.
                             drag.start_rect = rect;
@@ -975,13 +991,13 @@ impl<'a> WindowContext<'a> {
             }
             PipAction::Exit => self.stop_pip(tab, false),
             PipAction::Close => self.stop_pip(tab, true),
-            PipAction::FocusTab | PipAction::NextCorner if self.win.ui.pip_tab == Some(tab) => {
-                let action = if action == PipAction::FocusTab {
-                    UiAction::FocusPipTab
-                } else {
-                    UiAction::CyclePipCorner
-                };
-                self.dispatch(action);
+            PipAction::FocusTab if self.win.ui.pip_tab == Some(tab) => {
+                self.dispatch(UiAction::FocusPipTab);
+            }
+            PipAction::NextCorner
+                if self.win.ui.pip_tab == Some(tab) && detached_pip != Some(tab) =>
+            {
+                self.dispatch(UiAction::CyclePipCorner);
             }
             PipAction::DragStart(mode) if self.win.ui.pip_tab == Some(tab) => {
                 self.win.pip_drag = self
@@ -989,7 +1005,12 @@ impl<'a> WindowContext<'a> {
                     .last_frame
                     .as_ref()
                     .and_then(|frame| {
-                        pip_target(&self.win.browser, &self.win.ui, frame.content_rect)
+                        pip_target(
+                            &self.win.browser,
+                            &self.win.ui,
+                            frame.content_rect,
+                            detached_pip,
+                        )
                     })
                     .map(|(_, start_rect)| PipDragState {
                         mode,
@@ -1006,7 +1027,7 @@ impl<'a> WindowContext<'a> {
                 let Some(frame) = &self.win.last_frame else {
                     return;
                 };
-                if self.win.browser.active_tab == Some(tab) {
+                if self.win.browser.active_tab == Some(tab) || detached_pip == Some(tab) {
                     self.win.pip_drag = None;
                     return;
                 }
@@ -1031,7 +1052,8 @@ impl<'a> WindowContext<'a> {
                 self.win.bring_floating_to_front();
             }
             PipAction::DragEnd if self.win.ui.pip_tab == Some(tab) => self.win.pip_drag = None,
-            PipAction::FocusTab
+            PipAction::ToggleDetach
+            | PipAction::FocusTab
             | PipAction::NextCorner
             | PipAction::DragStart(_)
             | PipAction::DragMove { .. }
@@ -4742,6 +4764,7 @@ impl<'a> WindowContext<'a> {
             native_glass_active,
             &readers,
         );
+        let detached_pip = self.detached_pip_tab();
         let pip_can_cover_overlay = overlay_requested
             && !active_is_webview
             && !self.win.overlay_failed
@@ -4750,6 +4773,7 @@ impl<'a> WindowContext<'a> {
                 &self.win.browser,
                 &self.win.ui,
                 imagine_ui::layout::content_bounds(&input),
+                detached_pip,
             )
             .is_some();
         let mac_floating_covers_overlay = cfg!(target_os = "macos")
@@ -4868,7 +4892,12 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.pip_custom_rect = Some(rect);
             }
         }
-        let mut pip_target = pip_target(&self.win.browser, &self.win.ui, out.content_rect);
+        let mut pip_target = pip_target(
+            &self.win.browser,
+            &self.win.ui,
+            out.content_rect,
+            detached_pip,
+        );
         // En repli inline, la WebView native couvrirait les menus.
         let hide = overlay_requested && (visible_has_webview || pip_target.is_some()) && inline;
         if hide {
@@ -4901,6 +4930,7 @@ impl<'a> WindowContext<'a> {
                 panes,
                 active,
                 pip_target,
+                detached_pip,
                 hide,
                 self.win.is_private,
             );
@@ -5457,9 +5487,28 @@ fn update_pip_aspect(
     true
 }
 
-fn pip_target(browser: &BrowserState, ui: &UiState, content: Rect) -> Option<(TabId, Rect)> {
+fn pip_action_command(
+    pip_tab: Option<TabId>,
+    tab: TabId,
+    action: PipAction,
+) -> Option<WindowCommand> {
+    match action {
+        PipAction::ToggleDetach if pip_tab == Some(tab) => {
+            Some(WindowCommand::TogglePipDetach(tab))
+        }
+        _ => None,
+    }
+}
+
+fn pip_target(
+    browser: &BrowserState,
+    ui: &UiState,
+    content: Rect,
+    detached_pip: Option<TabId>,
+) -> Option<(TabId, Rect)> {
     let tab = ui.pip_tab?;
-    if browser.visible_tabs().contains(&tab)
+    if detached_pip == Some(tab)
+        || browser.visible_tabs().contains(&tab)
         || !browser
             .tab(tab)
             .is_some_and(|t| t.engine == EngineKind::WebView)
@@ -6145,7 +6194,10 @@ mod tests {
         let rect = ui.pip_custom_rect.unwrap();
         assert_eq!((rect.x, rect.y), (custom.x, custom.y));
         assert!((rect.width / rect.height - ui.pip_aspect).abs() < 0.001);
-        assert_eq!(pip_target(&browser, &ui, content), Some((source, rect)));
+        assert_eq!(
+            pip_target(&browser, &ui, content, None),
+            Some((source, rect))
+        );
         assert!(!update_pip_aspect(
             &mut ui,
             source,
@@ -6156,7 +6208,7 @@ mod tests {
 
         ui.pip_custom_rect = None;
         assert!(update_pip_aspect(&mut ui, source, 1080, 1920, None));
-        let (_, rect) = pip_target(&browser, &ui, content).unwrap();
+        let (_, rect) = pip_target(&browser, &ui, content, None).unwrap();
         assert!((rect.width / rect.height - 9.0 / 16.0).abs() < 0.001);
     }
 
@@ -6203,21 +6255,21 @@ mod tests {
             width: 1000.0,
             height: 650.0,
         };
-        assert!(pip_target(&browser, &ui, content).is_none());
+        assert!(pip_target(&browser, &ui, content, None).is_none());
 
         browser.open_new_tab(2);
         assert_eq!(
             browser.active_tab_meta().unwrap().engine,
             EngineKind::Native
         );
-        let target = pip_target(&browser, &ui, content);
+        let target = pip_target(&browser, &ui, content, None);
         assert_eq!(target.map(|(tab, _)| tab), Some(source));
         assert!(use_overlay_window(true, false, target.is_some(), false));
         assert!(!use_overlay_window(true, false, target.is_some(), true));
         assert!(!use_overlay_window(false, false, target.is_some(), false));
         let active = browser.active_tab.unwrap();
         browser.split_tabs_together(&[active, source], None, 2);
-        assert!(pip_target(&browser, &ui, content).is_none());
+        assert!(pip_target(&browser, &ui, content, None).is_none());
         browser.set_active_split_layout(SplitLayout::Single, 2);
         let moved = Rect {
             x: 8.0,
@@ -6226,13 +6278,68 @@ mod tests {
             height: 90.0,
         };
         ui.pip_custom_rect = Some(moved);
-        assert_eq!(pip_target(&browser, &ui, content), Some((source, moved)));
+        assert_eq!(
+            pip_target(&browser, &ui, content, None),
+            Some((source, moved))
+        );
         ui.content_fullscreen = true;
-        assert!(pip_target(&browser, &ui, content).is_none());
+        assert!(pip_target(&browser, &ui, content, None).is_none());
 
         ui.content_fullscreen = false;
         browser.close_tab(source, 3);
-        assert!(pip_target(&browser, &ui, content).is_none());
+        assert!(pip_target(&browser, &ui, content, None).is_none());
+    }
+
+    #[test]
+    fn detached_pip_suppresses_inline_target_while_preserving_state_and_routes_toggle_detach() {
+        let mut browser = BrowserState::new_with_defaults(0);
+        let source = browser.open_url_in_new_tab("https://example.com/video", 1);
+        let other = browser.open_url_in_new_tab("https://example.com/docs", 2);
+        let mut ui = UiState {
+            pip_tab: Some(source),
+            ..UiState::default()
+        };
+        browser
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == source)
+            .unwrap()
+            .protection
+            .pip = true;
+        let content = Rect {
+            x: 0.0,
+            y: 100.0,
+            width: 1280.0,
+            height: 720.0,
+        };
+
+        // En mode intégré, pip_target est actif.
+        assert!(pip_target(&browser, &ui, content, None).is_some());
+        // Quand un autre onglet serait détaché, le PiP intégré de `source` reste actif.
+        assert!(pip_target(&browser, &ui, content, Some(other)).is_some());
+        // Quand `source` est détaché, pip_target retourne None tout en préservant l'état PiP.
+        assert!(pip_target(&browser, &ui, content, Some(source)).is_none());
+        assert_eq!(ui.pip_tab, Some(source));
+        assert!(browser.tab(source).unwrap().protection.pip);
+
+        // Routage de PipAction::ToggleDetach vers WindowCommand::TogglePipDetach.
+        assert_eq!(
+            pip_action_command(ui.pip_tab, source, PipAction::ToggleDetach),
+            Some(WindowCommand::TogglePipDetach(source))
+        );
+        assert_eq!(
+            pip_action_command(ui.pip_tab, other, PipAction::ToggleDetach),
+            None
+        );
+        assert_eq!(
+            pip_action_command(ui.pip_tab, source, PipAction::Close),
+            None
+        );
+        ui.pip_tab = None;
+        assert_eq!(
+            pip_action_command(ui.pip_tab, source, PipAction::ToggleDetach),
+            None
+        );
     }
 
     #[test]

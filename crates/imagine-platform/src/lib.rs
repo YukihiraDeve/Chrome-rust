@@ -30,9 +30,9 @@ pub use os_vault::{
 };
 pub use spellcheck::spellcheck_word;
 pub use window::{
-    attach_overlay_window, configure_main_window, detach_overlay_window, focus_chrome,
-    global_cursor_position, resize_direction, set_overlay_clip_regions, set_window_translucent,
-    win_nchittest_resize, WINDOWS_RESIZE_BORDER,
+    attach_overlay_window, configure_main_window, configure_pip_window, detach_overlay_window,
+    focus_chrome, global_cursor_position, resize_direction, set_overlay_clip_regions,
+    set_window_frame, set_window_translucent, win_nchittest_resize, WINDOWS_RESIZE_BORDER,
 };
 
 /// Thème système courant.

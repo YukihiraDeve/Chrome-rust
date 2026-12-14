@@ -43,6 +43,7 @@ pub enum PipAction {
     FocusTab,
     Close,
     NextCorner,
+    ToggleDetach,
     DragStart(PipDragMode),
     DragMove {
         dx: f32,
@@ -62,6 +63,7 @@ impl PartialEq for PipAction {
             | (FocusTab, FocusTab)
             | (Close, Close)
             | (NextCorner, NextCorner)
+            | (ToggleDetach, ToggleDetach)
             | (DragEnd, DragEnd)
             | (Unavailable, Unavailable) => true,
             (
@@ -381,5 +383,7 @@ mod tests {
             ReaderBlock::Paragraph("a".into())
         );
         assert_eq!(Rect::default().width, 0.0);
+        assert_eq!(PipAction::ToggleDetach, PipAction::ToggleDetach);
+        assert_ne!(PipAction::ToggleDetach, PipAction::Close);
     }
 }

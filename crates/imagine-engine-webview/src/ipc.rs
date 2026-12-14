@@ -84,6 +84,7 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
             "focus-tab" => PipAction::FocusTab,
             "close" => PipAction::Close,
             "corner" => PipAction::NextCorner,
+            "toggle-detach" => PipAction::ToggleDetach,
             "drag-start" => PipAction::DragStart(match v.get("mode")?.as_str()? {
                 "move" => PipDragMode::Move,
                 "n" => PipDragMode::North,
@@ -733,6 +734,7 @@ mod tests {
             ("focus-tab", PipAction::FocusTab),
             ("close", PipAction::Close),
             ("corner", PipAction::NextCorner),
+            ("toggle-detach", PipAction::ToggleDetach),
             ("drag-end", PipAction::DragEnd),
             ("unavailable", PipAction::Unavailable),
         ] {
@@ -750,6 +752,14 @@ mod tests {
         ] {
             assert_eq!(parse_ipc_message(invalid), None);
         }
+    }
+
+    #[test]
+    fn parses_pip_toggle_detach_action() {
+        assert_eq!(
+            parse_ipc_message(r#"{"type":"pip","action":"toggle-detach"}"#),
+            Some(IpcMessage::Pip(PipAction::ToggleDetach))
+        );
     }
 
     #[test]

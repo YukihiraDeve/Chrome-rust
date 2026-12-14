@@ -303,18 +303,7 @@ pub fn apply_pip_drag(
         return clamp_pip_position(moved, area);
     }
 
-    use PipDragMode::*;
-    let (horizontal, vertical, width_delta) = match mode {
-        Move => unreachable!(),
-        North => (0, -1, -dy * aspect),
-        South => (0, 1, dy * aspect),
-        East => (1, 0, dx),
-        West => (-1, 0, -dx),
-        NorthWest => (-1, -1, (-dx - dy * aspect) * 0.5),
-        NorthEast => (1, -1, (dx - dy * aspect) * 0.5),
-        SouthWest => (-1, 1, (-dx + dy * aspect) * 0.5),
-        SouthEast => (1, 1, (dx + dy * aspect) * 0.5),
-    };
+    let (horizontal, vertical, width_delta) = pip_resize_delta(mode, dx, dy, aspect);
     let start = clamp_pip_position(start, area);
     let (anchor_x, width_limit) =
         pip_resize_anchor(start.x, start.width, area.x, area.width, horizontal);
@@ -329,6 +318,110 @@ pub fn apply_pip_drag(
     let x = anchor_x - width * f32::from(1 - horizontal) * 0.5;
     let y = anchor_y - height * f32::from(1 - vertical) * 0.5;
     clamp_pip_position(r(x, y, width, height), area)
+}
+
+fn pip_resize_delta(mode: PipDragMode, dx: f32, dy: f32, aspect: f32) -> (i8, i8, f32) {
+    use PipDragMode::*;
+    match mode {
+        Move => unreachable!(),
+        North => (0, -1, -dy * aspect),
+        South => (0, 1, dy * aspect),
+        East => (1, 0, dx),
+        West => (-1, 0, -dx),
+        NorthWest => (-1, -1, (-dx - dy * aspect) * 0.5),
+        NorthEast => (1, -1, (dx - dy * aspect) * 0.5),
+        SouthWest => (-1, 1, (-dx + dy * aspect) * 0.5),
+        SouthEast => (1, 1, (dx + dy * aspect) * 0.5),
+    }
+}
+
+fn detached_pip_max_width(aspect: f32) -> f32 {
+    1600.0_f32.min(1200.0 * aspect)
+}
+
+/// Dimensions minimales `(min_width, min_height)` en points logiques d'une fenêtre PiP détachée.
+pub fn detached_pip_min_size(aspect: f32) -> (f32, f32) {
+    let aspect = normalize_pip_aspect(aspect);
+    let min_width = 200.0_f32.max(PIP_MIN_SIDE * aspect);
+    (min_width, min_width / aspect)
+}
+
+/// Convertit le rectangle du PiP intégré en rectangle écran logique initial pour la fenêtre dédiée.
+pub fn detached_pip_initial_rect(
+    window_inner_pos: (f32, f32),
+    inline_rect: Rect,
+    aspect: f32,
+) -> Rect {
+    const TARGET_AREA: f32 = 384.0 * 216.0;
+    let aspect = normalize_pip_aspect(aspect);
+    let min_w = detached_pip_min_size(aspect).0;
+    let max_w = detached_pip_max_width(aspect);
+    if inline_rect.width.is_finite()
+        && inline_rect.height.is_finite()
+        && inline_rect.width > 0.0
+        && inline_rect.height > 0.0
+    {
+        let width = inline_rect.width.clamp(min_w, max_w);
+        r(
+            window_inner_pos.0 + inline_rect.x,
+            window_inner_pos.1 + inline_rect.y,
+            width,
+            width / aspect,
+        )
+    } else {
+        let width = (TARGET_AREA * aspect).sqrt().clamp(min_w, max_w);
+        r(
+            window_inner_pos.0 + 48.0,
+            window_inner_pos.1 + 48.0,
+            width,
+            width / aspect,
+        )
+    }
+}
+
+/// Applique un déplacement libre ou un redimensionnement par poignée à une fenêtre PiP détachée.
+pub fn apply_detached_pip_drag(
+    start: Rect,
+    mode: PipDragMode,
+    dx: f32,
+    dy: f32,
+    aspect: f32,
+) -> Rect {
+    let aspect = normalize_pip_aspect(aspect);
+    if mode == PipDragMode::Move {
+        return r(start.x + dx, start.y + dy, start.width, start.height);
+    }
+
+    let (horizontal, vertical, width_delta) = pip_resize_delta(mode, dx, dy, aspect);
+    let anchor_x = start.x + start.width * f32::from(1 - horizontal) * 0.5;
+    let anchor_y = start.y + start.height * f32::from(1 - vertical) * 0.5;
+    let min_width = detached_pip_min_size(aspect).0;
+    let max_width = detached_pip_max_width(aspect);
+    let width = clamp_safe(start.width + width_delta, min_width, max_width);
+    let height = width / aspect;
+    let x = anchor_x - width * f32::from(1 - horizontal) * 0.5;
+    let y = anchor_y - height * f32::from(1 - vertical) * 0.5;
+    r(x, y, width, height)
+}
+
+/// Adapte une fenêtre PiP détachée existante à un nouveau format vidéo en conservant son centre.
+pub fn detached_pip_rect_for_aspect(current: Rect, aspect: f32) -> Rect {
+    let aspect = normalize_pip_aspect(aspect);
+    let cx = current.x + current.width * 0.5;
+    let cy = current.y + current.height * 0.5;
+    let ideal_w = if current.width > 0.0
+        && current.height > 0.0
+        && (current.width / current.height - aspect).abs() <= 0.01
+    {
+        current.width
+    } else {
+        (current.width.max(0.0) * current.height.max(0.0) * aspect).sqrt()
+    };
+    let min_width = detached_pip_min_size(aspect).0;
+    let max_width = detached_pip_max_width(aspect);
+    let width = clamp_safe(ideal_w, min_width, max_width);
+    let height = width / aspect;
+    r(cx - width * 0.5, cy - height * 0.5, width, height)
 }
 
 /// Position fixe et espace disponible dans l'axe du geste.

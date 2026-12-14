@@ -19,9 +19,10 @@ pub mod theme;
 pub use bookmarks_page::BOOKMARK_MANAGER_ROW_H;
 pub use customize::{opacity_from_slider_x, slider_fraction_from_opacity};
 pub use layout::{
-    apply_pip_drag, build_frame, normalize_pip_aspect, pip_rect, pip_rect_for_aspect,
-    resolve_pip_rect, FrameOutput, PageData, RenderInput, COMPACT_TOP_EDGE_TRIGGER_H,
-    COMPACT_TOP_SAFE_H, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD,
+    apply_detached_pip_drag, apply_pip_drag, build_frame, detached_pip_initial_rect,
+    detached_pip_min_size, detached_pip_rect_for_aspect, normalize_pip_aspect, pip_rect,
+    pip_rect_for_aspect, resolve_pip_rect, FrameOutput, PageData, RenderInput,
+    COMPACT_TOP_EDGE_TRIGGER_H, COMPACT_TOP_SAFE_H, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD,
 };
 pub use onboarding::{OnboardingImportSource, OnboardingState, OnboardingStep};
 pub use state::{

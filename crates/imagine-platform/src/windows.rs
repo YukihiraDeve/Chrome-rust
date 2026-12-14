@@ -13,7 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
     DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWM_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWM_SYSTEMBACKDROP_TYPE,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient,
@@ -394,6 +395,41 @@ pub fn configure_main_window(window: &Window) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+pub fn configure_pip_window(window: &Window) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    let preference = DWMWCP_ROUND;
+    // SAFETY: HWND winit valide sur le thread UI ; attribut ignoré sur Windows 10.
+    // Ne définit jamais GWLP_HWNDPARENT afin que la réduction du navigateur ne masque pas la vidéo.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&preference).cast(),
+            std::mem::size_of_val(&preference) as u32,
+        );
+    }
+}
+
+pub fn set_window_frame(window: &Window, x: f64, y: f64, width: f64, height: f64) {
+    let Some(hwnd) = window_hwnd(window) else {
+        return;
+    };
+    // SAFETY: HWND winit valide sur le thread UI ; position et taille appliquées atomiquement.
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            x.round() as i32,
+            y.round() as i32,
+            width.max(1.0).round() as i32,
+            height.max(1.0).round() as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
