@@ -1737,10 +1737,10 @@ mod tests {
 
     #[test]
     fn interrupted_removal_after_detach_leaves_package_reinstallable() {
-        let (storage, profile) = storage("remove-interrupted");
+        let (storage, _profile) = storage("remove-interrupted");
         let pending = inspect_webextension(Path::new(EXAMPLE)).unwrap();
         let dir = storage.stage_webextension(&pending).unwrap();
-        let packages = profile.join("webextensions/packages");
+        let packages = dir.parent().unwrap().to_path_buf();
         // Simule une coupure juste après le détachement : rien n'est effacé ensuite.
         let (removed, warning) = storage
             .remove_package_with(&pending.info, &|_| Err("interruption simulée".to_string()))
