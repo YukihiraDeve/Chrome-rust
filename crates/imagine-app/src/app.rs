@@ -55,7 +55,7 @@ mod onboarding;
 mod page_tools;
 
 pub use application::{App, UserEvent};
-use drag::{contains, split_partner, DragKind, PointerDrag};
+use drag::{contains, split_partner, DragKind, PointerDrag, ScreenPoint, WindowBounds};
 
 const MEMORY_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_INTERVAL: Duration = Duration::from_secs(30);
@@ -523,6 +523,8 @@ struct WinState {
     modifiers: ModifiersState,
     select_all_field: bool,
     cursor: (f32, f32),
+    /// Windows : le curseur est sur le bord haut de redimensionnement, sans `CursorMoved` client.
+    resize_edge_hover: bool,
     title_bar_click: Option<TitleBarClick>,
     overlay_cursor: (f32, f32),
     last_overlay_pos: Option<PhysicalPosition<f64>>,
@@ -1570,6 +1572,42 @@ impl<'a> WindowContext<'a> {
         self.win.dirty |= changed;
     }
 
+    /// Position logique réelle du curseur s'il survole encore le bord haut de redimensionnement
+    /// Windows en Classique masqué (`CursorLeft` natif sans `CursorMoved`). Sinon `None`.
+    fn resize_edge_cursor(&self) -> Option<(f32, f32)> {
+        // `is_classic_autohide_mode` exclut déjà Compact ; il précède tout appel système.
+        if !self.win.is_classic_autohide_mode() {
+            return None;
+        }
+        let inset = self.win.resize_inset();
+        if inset <= 0.0 || !self.win.window.has_focus() || self.shared.pointer_drag.is_some() {
+            return None;
+        }
+        let bounds = WindowBounds::of(&self.win.window)?;
+        let screen = ScreenPoint::from_global(imagine_platform::global_cursor_position()?);
+        let local = bounds.local(screen);
+        (bounds.hit(screen) && on_top_resize_edge(local, inset)).then_some(local)
+    }
+
+    /// Fin du suivi dès que le curseur a réellement quitté le bord ; jamais de réarmement.
+    fn revalidate_resize_edge(&mut self) {
+        if !self.win.resize_edge_hover {
+            return;
+        }
+        // Plus de révélation à suivre (Échap, délai écoulé…) : aucun appel système inutile.
+        if !self.win.compact.needs_cursor_tracking(&self.win.ui, false)
+            || self.resize_edge_cursor().is_none()
+        {
+            self.end_resize_edge_hover();
+        }
+    }
+
+    /// Coupe le suivi du bord et signale une vraie sortie au contrôleur (annule le délai).
+    fn end_resize_edge_hover(&mut self) {
+        self.win.resize_edge_hover = false;
+        self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
+    }
+
     fn update_compact_pointer(&mut self, x: f32, y: f32, in_bounds: bool) {
         if !self.win.tabs_reveal_mode() {
             return;
@@ -1617,6 +1655,7 @@ impl<'a> WindowContext<'a> {
     // ---------- Boucle ----------
 
     fn tick(&mut self) -> Duration {
+        self.revalidate_resize_edge();
         let now = Instant::now();
         let animating = self.win.tick_bookmark_animation();
         let (split_dirty, split_animating) =
@@ -1826,6 +1865,9 @@ impl<'a> WindowContext<'a> {
             }
             WindowEvent::Focused(true) => self.win.dirty = true,
             WindowEvent::Focused(false) => {
+                if self.win.resize_edge_hover {
+                    self.end_resize_edge_hover();
+                }
                 self.finish_split_divider_drag();
                 self.win.last_divider_click = None;
                 self.win.title_bar_click = None;
@@ -1864,13 +1906,21 @@ impl<'a> WindowContext<'a> {
                 {
                     return;
                 }
+                self.win.resize_edge_hover = false;
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, true);
                 if self.win.ui.bookmark_drag.is_none() {
                     self.set_hover(self.hit_main(), false);
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
+                // Windows : le bord HTTOP natif émet `CursorLeft` alors que le curseur reste dans la fenêtre.
+                if let Some((x, y)) = self.resize_edge_cursor() {
+                    self.win.resize_edge_hover = true;
+                    self.update_compact_pointer(x, y, true);
+                } else {
+                    self.win.resize_edge_hover = false;
+                    self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
+                }
                 self.set_hover(None, false);
             }
             WindowEvent::MouseInput {
@@ -5802,6 +5852,7 @@ impl WinState {
         }
         let compact_active = self.is_compact_mode();
         let reveal_mode = self.tabs_reveal_mode();
+        self.resize_edge_hover &= reveal_mode && !compact_active;
         let pinned = self.tabs_reveal_pinned();
         let overlay_open = self.tabs_reveal_overlay_open();
         let reduce_motion = prefers_reduced_motion();
@@ -6075,6 +6126,11 @@ fn toggle_eco_policy(policy: &mut imagine_core::MemoryPolicy) -> bool {
     enable
 }
 
+/// Bande haute de redimensionnement (`0 <= y < inset`) en pixels logiques ; fenêtre déjà filtrée.
+fn on_top_resize_edge((x, y): (f32, f32), inset: f32) -> bool {
+    inset > 0.0 && x >= 0.0 && (0.0..inset).contains(&y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6138,6 +6194,16 @@ mod tests {
         prune_favicon_textures(&mut uploaded, &owners, |id| removed.push(id));
         assert_eq!(removed, [copy]);
         assert!(uploaded.is_empty());
+    }
+
+    #[test]
+    fn classic_top_resize_edge_filter_rejects_outside_and_client() {
+        assert!(on_top_resize_edge((100.0, 2.0), 6.0));
+        assert!(on_top_resize_edge((0.0, 0.0), 6.0));
+        assert!(!on_top_resize_edge((100.0, 8.0), 6.0));
+        assert!(!on_top_resize_edge((100.0, -0.5), 6.0));
+        assert!(!on_top_resize_edge((-1.0, 2.0), 6.0));
+        assert!(!on_top_resize_edge((100.0, 2.0), 0.0));
     }
 
     #[test]
@@ -6242,22 +6308,55 @@ mod tests {
         assert!(!ui.compact_tabs_revealed);
         ui.close_omnibox();
 
-        // Un survol immobile révèle les onglets et décale la page à 120 ms.
-        controller.on_pointer(
-            &mut ui,
-            point(
-                &hidden,
-                (640.0, imagine_ui::COMPACT_TOP_EDGE_TRIGGER_H),
-                entered,
-            ),
+        // Contrat Classique : entrée jusqu'à y=10, maintien du délai jusqu'à y=14, délai de 70 ms.
+        let ms = Duration::from_millis;
+        // Un y=13 seul (hors zone d'entrée) n'arme rien, même longtemps après.
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 13.0), entered));
+        let lone = tick(&mut controller, &mut ui, &[], entered + ms(200));
+        assert_eq!(lone.next_deadline, None, "y=13 seul ne doit rien armer");
+        assert!(!ui.compact_tabs_revealed);
+
+        // Arrivée à y=10 puis tremblement à y=13/y=14 : l'échéance initiale (70 ms) est conservée.
+        let t0 = entered + ms(210);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 10.0), t0));
+        let armed = tick(&mut controller, &mut ui, &[], t0 + ms(1));
+        assert_eq!(
+            armed.next_deadline,
+            Some(t0 + ms(70)),
+            "y=10 doit armer le délai de 70 ms"
         );
-        let before = tick(
-            &mut controller,
-            &mut ui,
-            &[],
-            entered + Duration::from_millis(119),
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 13.0), t0 + ms(40)));
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 14.0), t0 + ms(55)));
+        let jitter = tick(&mut controller, &mut ui, &[], t0 + ms(69));
+        assert_eq!(
+            jitter.next_deadline,
+            Some(t0 + ms(70)),
+            "le tremblement ne réarme pas le délai"
         );
-        let now = entered + Duration::from_millis(120);
+        assert!(!ui.compact_tabs_revealed, "encore masqué à +69 ms");
+        tick(&mut controller, &mut ui, &[], t0 + ms(70));
+        assert!(ui.compact_tabs_revealed, "révélé à 70 ms depuis y=10");
+        // Retour à la page : masquage après 350 ms comme avant.
+        let t1 = t0 + ms(70);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 500.0), t1));
+        tick(&mut controller, &mut ui, &[], t1 + ms(349));
+        assert!(ui.compact_tabs_revealed);
+        tick(&mut controller, &mut ui, &[], t1 + ms(350));
+        assert!(!ui.compact_tabs_revealed);
+
+        // Hors zone (y=20) après armement : annulation, aucune révélation à l'échéance.
+        let t2 = t1 + ms(400);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 10.0), t2));
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 20.0), t2 + ms(30)));
+        let off = tick(&mut controller, &mut ui, &[], t2 + ms(70));
+        assert_eq!(off.next_deadline, None);
+        assert!(!ui.compact_tabs_revealed);
+
+        // Un survol immobile au bord (y=10) révèle les onglets et décale la page à 70 ms.
+        let entered = t2 + ms(200);
+        controller.on_pointer(&mut ui, point(&hidden, (640.0, 10.0), entered));
+        let before = tick(&mut controller, &mut ui, &[], entered + ms(69));
+        let now = entered + ms(70);
         assert_eq!(before.next_deadline, Some(now));
         assert!(!ui.compact_tabs_revealed);
         let due = tick(&mut controller, &mut ui, &[], now);

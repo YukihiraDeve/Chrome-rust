@@ -10,7 +10,11 @@ use imagine_ui::{UiState, COMPACT_TOP_EDGE_TRIGGER_H};
 /// Délai avant masquage automatique de la barre d'onglets compacte après sortie du survol.
 pub const TABS_HIDE_DELAY: Duration = Duration::from_millis(350);
 /// Durée de survol du bord haut avant de révéler la rangée Classique masquée.
-const CLASSIC_TABS_REVEAL_DELAY: Duration = Duration::from_millis(120);
+const CLASSIC_TABS_REVEAL_DELAY: Duration = Duration::from_millis(70);
+/// Hauteur logique (incluse) de la zone d'entrée du survol en Classique masqué.
+const CLASSIC_TABS_ENTRY_H: f32 = 10.0;
+/// Hauteur logique (incluse) jusqu'où un survol déjà armé garde son délai sans le relancer.
+const CLASSIC_TABS_HOLD_H: f32 = 14.0;
 /// Durée des transitions ease-out de la barre d'onglets et de la pastille URL.
 pub const ANIM_DURATION: Duration = Duration::from_millis(280);
 /// Marge confortable autour de la pastille réduite pour déclencher sa ré-expansion.
@@ -177,6 +181,8 @@ pub struct CompactController {
     reading_by_tab: HashMap<TabId, bool>,
     last_window_buttons_visible: Option<bool>,
     last_cursor: Option<(f32, f32, bool)>,
+    /// Dernier mode Classique masqué vu par `on_pointer` (bande de maintien élargie).
+    last_classic_autohide: bool,
     idle: IdleState,
     idle_tab: Option<TabId>,
     idle_engine: Option<EngineKind>,
@@ -196,6 +202,7 @@ impl CompactController {
             reading_by_tab: HashMap::new(),
             last_window_buttons_visible: None,
             last_cursor: None,
+            last_classic_autohide: false,
             idle: IdleState::Disarmed,
             idle_tab: None,
             idle_engine: None,
@@ -412,15 +419,22 @@ impl CompactController {
     /// Traite un mouvement ou une sortie du curseur pour la révélation d'onglets et la pastille.
     pub fn on_pointer(&mut self, ui: &mut UiState, input: CompactPointerInput<'_>) -> bool {
         self.last_cursor = Some((input.x, input.y, input.in_bounds));
+        self.last_classic_autohide = input.classic_tabs_autohide;
         if !input.compact_active {
             self.tabs_reveal_deadline = None;
             return false;
         }
         let mut changed = false;
-        let over_top_edge =
-            input.in_bounds && input.y >= 0.0 && input.y <= COMPACT_TOP_EDGE_TRIGGER_H;
+        let classic = input.classic_tabs_autohide;
+        let entry_h = if classic {
+            CLASSIC_TABS_ENTRY_H
+        } else {
+            COMPACT_TOP_EDGE_TRIGGER_H
+        };
+        let over_top_edge = input.in_bounds && input.y >= 0.0 && input.y <= entry_h;
+        let in_top_band = Self::in_top_band(classic, input.y, input.in_bounds);
         let in_keep = input.in_bounds
-            && (over_top_edge
+            && (in_top_band
                 || input
                     .hover_keep_rects
                     .iter()
@@ -434,13 +448,17 @@ impl CompactController {
         }
         changed |= self.sync_idle(ui, input.pinned, input.overlay_open, input.now);
 
-        let reveal = over_top_edge && !input.pinned && !ui.compact_tabs_revealed;
-        if reveal && input.classic_tabs_autohide && ui.dragging_tab.is_none() {
-            self.tabs_reveal_deadline
-                .get_or_insert(input.now + CLASSIC_TABS_REVEAL_DELAY);
+        if classic && !input.pinned && !ui.compact_tabs_revealed && ui.dragging_tab.is_none() {
+            if over_top_edge {
+                self.tabs_reveal_deadline
+                    .get_or_insert(input.now + CLASSIC_TABS_REVEAL_DELAY);
+            } else if !in_top_band {
+                self.tabs_reveal_deadline = None;
+            }
+            // Marge de maintien (10 < y <= 14) : l'échéance existante est conservée, jamais armée.
         } else {
             self.tabs_reveal_deadline = None;
-            if reveal {
+            if over_top_edge && !input.pinned && !ui.compact_tabs_revealed {
                 ui.compact_tabs_revealed = true;
                 changed = true;
             }
@@ -582,9 +600,10 @@ impl CompactController {
         }
 
         let mut dirty = false;
+        let classic = self.last_classic_autohide;
         let cursor_in_keep = self.last_cursor.is_some_and(|(x, y, in_bounds)| {
             in_bounds
-                && ((0.0..=COMPACT_TOP_EDGE_TRIGGER_H).contains(&y)
+                && (Self::in_top_band(classic, y, in_bounds)
                     || hover_keep_rects.iter().any(|&rc| rect_contains(rc, x, y)))
         });
 
@@ -650,6 +669,16 @@ impl CompactController {
                 self.idle_deadline_value(),
             ),
         }
+    }
+
+    /// Bande haute qui maintient la rangée : 6 px en Compact, 14 px (marge incluse) en Classique.
+    fn in_top_band(classic: bool, y: f32, in_bounds: bool) -> bool {
+        let h = if classic {
+            CLASSIC_TABS_HOLD_H
+        } else {
+            COMPACT_TOP_EDGE_TRIGGER_H
+        };
+        in_bounds && (0.0..=h).contains(&y)
     }
 
     fn idle_deadline_value(&self) -> Option<Instant> {
@@ -1877,5 +1906,77 @@ mod tests {
                 "{ctx} replié"
             );
         }
+    }
+
+    #[test]
+    fn classic_edge_limits_and_compact_stays_immediate() {
+        let ms = Duration::from_millis;
+        let pill = sample_pill();
+        let at = |classic: bool, y: f32, now: Instant| CompactPointerInput {
+            x: 400.0,
+            y,
+            in_bounds: true,
+            compact_active: true,
+            classic_tabs_autohide: classic,
+            pinned: false,
+            overlay_open: false,
+            hover_keep_rects: &[],
+            pill_rect: pill,
+            now,
+            reduce_motion: true,
+        };
+        let t0 = Instant::now();
+
+        // Classique : y=10 arme 70 ms, la marge (14) conserve l'échéance, y=15 l'annule.
+        let mut ctrl = CompactController::new(t0);
+        let mut ui = UiState::default();
+        ctrl.on_pointer(&mut ui, at(true, 13.0, t0));
+        assert_eq!(
+            ctrl.tick(&mut ui, true, false, false, &[], t0, true)
+                .next_deadline,
+            None
+        );
+        ctrl.on_pointer(&mut ui, at(true, 10.0, t0 + ms(10)));
+        ctrl.on_pointer(&mut ui, at(true, 14.0, t0 + ms(50)));
+        let held = ctrl.tick(&mut ui, true, false, false, &[], t0 + ms(60), true);
+        assert_eq!(held.next_deadline, Some(t0 + ms(80)));
+        ctrl.on_pointer(&mut ui, at(true, 15.0, t0 + ms(65)));
+        let off = ctrl.tick(&mut ui, true, false, false, &[], t0 + ms(80), true);
+        assert_eq!(off.next_deadline, None);
+        assert!(!ui.compact_tabs_revealed);
+
+        // Mouvement réel (reduce_motion=false) : y=10 puis y=14 sans rectangles. La révélation
+        // à 170 ms lance l'animation sans minuterie de masquage, jusqu'à ANIM_DURATION.
+        let animated = |y: f32, now: Instant| CompactPointerInput {
+            reduce_motion: false,
+            ..at(true, y, now)
+        };
+        let tick = |ctrl: &mut CompactController, ui: &mut UiState, now: Instant| {
+            ctrl.tick(ui, true, false, false, &[], now, false)
+        };
+        ctrl.on_pointer(&mut ui, animated(10.0, t0 + ms(100)));
+        ctrl.on_pointer(&mut ui, animated(14.0, t0 + ms(120)));
+        let shown = tick(&mut ctrl, &mut ui, t0 + ms(170));
+        assert!(ui.compact_tabs_revealed);
+        assert!(shown.animating && ui.compact_tabs_anim < 1.0);
+        assert_eq!(
+            (shown.next_deadline, ctrl.tabs_hide_deadline()),
+            (None, None)
+        );
+        let mid = tick(&mut ctrl, &mut ui, t0 + ms(170) + ANIM_DURATION / 2);
+        assert!(mid.animating && ui.compact_tabs_anim > 0.0 && ui.compact_tabs_anim < 1.0);
+        assert_eq!((mid.next_deadline, ctrl.tabs_hide_deadline()), (None, None));
+        let end = tick(&mut ctrl, &mut ui, t0 + ms(170) + ANIM_DURATION);
+        assert!(!end.animating && (ui.compact_tabs_anim - 1.0).abs() < 1e-4);
+        assert!(ui.compact_tabs_revealed);
+        assert_eq!((end.next_deadline, ctrl.tabs_hide_deadline()), (None, None));
+
+        // Compact : 6 px, révélation immédiate, y=7 hors zone.
+        let mut ctrl = CompactController::new(t0);
+        let mut ui = UiState::default();
+        ctrl.on_pointer(&mut ui, at(false, 7.0, t0));
+        assert!(!ui.compact_tabs_revealed);
+        ctrl.on_pointer(&mut ui, at(false, 6.0, t0));
+        assert!(ui.compact_tabs_revealed);
     }
 }

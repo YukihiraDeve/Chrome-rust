@@ -2328,6 +2328,7 @@ impl WinState {
             modifiers: Default::default(),
             select_all_field: false,
             cursor: (0.0, 0.0),
+            resize_edge_hover: false,
             title_bar_click: None,
             overlay_cursor: (0.0, 0.0),
             last_overlay_pos: None,
