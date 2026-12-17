@@ -99,6 +99,13 @@ pub enum EngineEvent {
         tab: TabId,
         title: String,
     },
+    /// Pictogramme du document principal HTTP(S) courant : pixels RGBA8 droits 32×32
+    /// (exactement 4096 octets), ou `None` lorsqu'aucun pictogramme n'est disponible.
+    FaviconChanged {
+        tab: TabId,
+        url: String,
+        rgba: Option<Vec<u8>>,
+    },
     LoadStateChanged {
         tab: TabId,
         loading: bool,

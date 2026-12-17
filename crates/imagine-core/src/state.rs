@@ -258,6 +258,7 @@ impl BrowserState {
             created_at_ms: now_ms,
             approx_ram_bytes: 0,
             monogram,
+            favicon: None,
             snapshot_path: None,
             zoom_factor: 1.0,
         });
@@ -887,6 +888,11 @@ impl BrowserState {
         };
         let monogram = extract_monogram(&url, &title);
         let t = self.tab_mut(id)?;
+        if t.favicon.is_some()
+            && favicon_origin(&url).is_none_or(|origin| favicon_origin(&t.url) != Some(origin))
+        {
+            t.favicon = None;
+        }
         // On garde Reader si l'onglet l'utilisait déjà et que la cible est externe.
         t.engine = if engine == EngineKind::WebView && t.engine == EngineKind::Reader {
             EngineKind::Reader
@@ -1061,6 +1067,11 @@ fn is_reopenable(url: &str) -> bool {
             InternalPage::from_url(url),
             Some(InternalPage::NewTab | InternalPage::SplitPicker)
         )
+}
+
+fn favicon_origin(url: &str) -> Option<url::Origin> {
+    let url = url::Url::parse(url).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.origin())
 }
 
 #[cfg(test)]
@@ -1456,6 +1467,61 @@ mod tests {
         assert!(t.is_loading);
         s.navigate_active("imagine://settings", 8);
         assert_eq!(s.active_tab_meta().unwrap().engine, EngineKind::Native);
+    }
+
+    #[test]
+    fn favicon_is_shared_when_duplicated_and_kept_when_hibernated() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let original = s.open_url_in_new_tab("https://example.org", 1);
+        let tab = s.tab_mut(original).unwrap();
+        assert!(tab.favicon.is_none());
+        let pixels = std::sync::Arc::<[u8]>::from(vec![255; 4096]);
+        tab.favicon = Some(pixels.clone());
+
+        let duplicate = s.duplicate_tab(original, 2).unwrap();
+        assert_ne!(original, duplicate);
+        assert!(s.mark_tab_hibernated(original));
+        for id in [original, duplicate] {
+            let favicon = s.tab(id).unwrap().favicon.as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(favicon, &pixels));
+        }
+    }
+
+    #[test]
+    fn favicon_is_cleared_when_leaving_the_web_origin() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("https://example.org/start", 1);
+        let pixels = std::sync::Arc::<[u8]>::from(vec![255; 4096]);
+        s.tab_mut(id).unwrap().favicon = Some(pixels.clone());
+
+        s.navigate_active("https://EXAMPLE.org:443/next#section", 2);
+        assert!(std::sync::Arc::ptr_eq(
+            s.tab(id).unwrap().favicon.as_ref().unwrap(),
+            &pixels
+        ));
+        s.navigate_active("https://example.net", 3);
+        assert!(s.tab(id).unwrap().favicon.is_none());
+
+        s.tab_mut(id).unwrap().favicon = Some(pixels);
+        s.navigate_active(InternalPage::Settings.url(), 4);
+        let tab = s.tab(id).unwrap();
+        assert_eq!(tab.engine, EngineKind::Native);
+        assert!(tab.favicon.is_none());
+    }
+
+    #[test]
+    fn favicon_is_omitted_from_serialized_tabs_and_defaults_to_none() {
+        let mut s = BrowserState::new_with_defaults(0);
+        let id = s.open_url_in_new_tab("https://example.org", 1);
+        let tab = s.tab_mut(id).unwrap();
+        let old_format = serde_json::to_value(&*tab).unwrap();
+        tab.favicon = Some(vec![255; 4096].into());
+
+        assert!(old_format.get("favicon").is_none());
+        assert_eq!(serde_json::to_value(&*tab).unwrap(), old_format);
+        let restored: TabMeta = serde_json::from_value(old_format).unwrap();
+        assert!(restored.favicon.is_none());
+        assert_eq!(restored.url, tab.url);
     }
 
     #[test]

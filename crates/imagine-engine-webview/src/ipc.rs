@@ -3,6 +3,15 @@
 use imagine_core::{PipDragMode, TabId};
 use imagine_engine::{EngineEvent, PipAction};
 
+/// Dimensions d'un pictogramme d'onglet transmis en RGBA8 droit (non prémultiplié).
+pub const FAVICON_SIZE: usize = 32;
+/// Taille exacte en octets d'un pictogramme RGBA8 32×32 (4096 octets).
+pub const FAVICON_RGBA_BYTES: usize = FAVICON_SIZE * FAVICON_SIZE * 4;
+/// Longueur exacte en Base64 standard de `FAVICON_RGBA_BYTES` octets (`ceil(4096 / 3) * 4`).
+pub(crate) const FAVICON_BASE64_LEN: usize = FAVICON_RGBA_BYTES.div_ceil(3) * 4;
+/// Borne stricte sur la taille d'un message IPC `favicon` (`{"type":"favicon","rgba":"..."}`).
+pub(crate) const MAX_FAVICON_IPC_BYTES: usize = 6 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum IpcMessage {
     PaneFocus,
@@ -54,9 +63,75 @@ pub enum IpcMessage {
         is_editable: bool,
         spell_word: Option<String>,
     },
+    Favicon {
+        url: String,
+        rgba: Option<Vec<u8>>,
+    },
+}
+
+fn has_favicon_type_prefix(body: &str) -> bool {
+    let s = body.trim_start();
+    let Some(s) = s.strip_prefix('{') else {
+        return false;
+    };
+    let Some(s) = s.trim_start().strip_prefix("\"type\"") else {
+        return false;
+    };
+    let Some(s) = s.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    s.trim_start().starts_with("\"favicon\"")
+}
+
+fn b64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Décode strictement 4096 octets RGBA8 depuis leur encodage Base64 standard canonique
+/// (exactement 5464 caractères ASCII sans espace, terminés par `==` et bits bas nuls).
+pub(crate) fn decode_favicon_rgba_base64(encoded: &str) -> Option<Vec<u8>> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() != FAVICON_BASE64_LEN {
+        return None;
+    }
+    let (full_chunks, tail) = bytes.split_at(FAVICON_BASE64_LEN - 4);
+    if tail[2] != b'=' || tail[3] != b'=' {
+        return None;
+    }
+    let mut out = Vec::with_capacity(FAVICON_RGBA_BYTES);
+    let (chunks, rem) = full_chunks.as_chunks::<4>();
+    debug_assert!(rem.is_empty());
+    for &[c0, c1, c2, c3] in chunks {
+        let a = b64_val(c0)?;
+        let b = b64_val(c1)?;
+        let c = b64_val(c2)?;
+        let d = b64_val(c3)?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+    let a = b64_val(tail[0])?;
+    let b = b64_val(tail[1])?;
+    if (b & 0x0f) != 0 {
+        return None;
+    }
+    out.push((a << 2) | (b >> 4));
+    debug_assert_eq!(out.len(), FAVICON_RGBA_BYTES);
+    Some(out)
 }
 
 pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
+    // Rejet O(1) avant analyse JSON si un message favicon dépasse sa borne stricte.
+    if body.len() > MAX_FAVICON_IPC_BYTES && has_favicon_type_prefix(body) {
+        return None;
+    }
     let v: serde_json::Value = serde_json::from_str(body).ok()?;
     let flag = |k: &str| v.get(k).and_then(serde_json::Value::as_bool);
     match v.get("type")?.as_str()? {
@@ -192,6 +267,26 @@ pub fn parse_ipc_message(body: &str) -> Option<IpcMessage> {
                     .filter(|word| is_editable && word.chars().count() <= 64),
             })
         }
+        "favicon" => {
+            if body.len() > MAX_FAVICON_IPC_BYTES {
+                return None;
+            }
+            let obj = v.as_object()?;
+            if obj.len() != 2 {
+                return None;
+            }
+            let rgba = match obj.get("rgba")? {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(encoded) => Some(decode_favicon_rgba_base64(encoded)?),
+                _ => return None,
+            };
+            // L'URL du document principal est toujours fournie par le moteur natif dans
+            // `authorize_ipc_message`, jamais acceptée depuis le corps du message JS.
+            Some(IpcMessage::Favicon {
+                url: String::new(),
+                rgba,
+            })
+        }
         _ => None,
     }
 }
@@ -206,6 +301,20 @@ pub(crate) fn native_http_origin(raw: &str) -> Option<String> {
     }
     let origin = url.origin();
     origin.is_tuple().then(|| origin.ascii_serialization())
+}
+
+/// URL canonique d'un document principal `http(s):` fournie par le moteur natif
+/// (sans identifiants intégrés). Tout autre schéma, origine opaque ou URL invalide donne `None`.
+pub(crate) fn native_http_document_url(raw: &str) -> Option<String> {
+    let mut url = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.origin().is_tuple() {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    Some(url.into())
 }
 
 /// URL d'un document `file:` sans fragment (le fragment ne change pas de document).
@@ -270,6 +379,7 @@ fn requires_main_origin(message: &IpcMessage) -> bool {
             | IpcMessage::Shortcut { .. }
             | IpcMessage::ContextMenu { .. }
             | IpcMessage::Pip(_)
+            | IpcMessage::Favicon { .. }
     )
 }
 
@@ -309,21 +419,35 @@ pub(crate) fn authorize_ipc_message(
     if !source_matches_main_document(source, main) {
         return None;
     }
-    let MainDocument::Http(source) = main else {
-        // Documents locaux et about:blank : commandes de l'interface, jamais d'identifiants.
-        return (!matches!(message, IpcMessage::Credentials { .. })).then_some(message);
+    let MainDocument::Http(origin) = main else {
+        // Documents locaux et about:blank : commandes de l'interface, jamais d'identifiants
+        // ni de pictogramme HTTP(S).
+        return (!matches!(
+            message,
+            IpcMessage::Credentials { .. } | IpcMessage::Favicon { .. }
+        ))
+        .then_some(message);
     };
-    let source = source.clone();
+    let origin = origin.clone();
     match message {
         IpcMessage::Credentials {
+            origin: declared,
+            username,
+            password,
+        } => (declared == origin).then_some(IpcMessage::Credentials {
             origin,
             username,
             password,
-        } => (origin == source).then_some(IpcMessage::Credentials {
-            origin: source,
-            username,
-            password,
         }),
+        IpcMessage::Favicon { rgba, .. } => {
+            // Exige la preuve native du cadre principal (WKWebView `imagineMain` / WebView2
+            // `CoreWebView2`) pour empêcher toute sous-trame de même origine de remplacer l'icône.
+            if !source.main_frame {
+                return None;
+            }
+            let url = native_http_document_url(source.url)?;
+            Some(IpcMessage::Favicon { url, rgba })
+        }
         other => Some(other),
     }
 }
@@ -394,6 +518,7 @@ impl IpcMessage {
                 is_editable,
                 spell_word,
             },
+            IpcMessage::Favicon { url, rgba } => EngineEvent::FaviconChanged { tab, url, rgba },
         }
     }
 }
@@ -1099,5 +1224,222 @@ mod tests {
                 scroll_y: 5.0
             }
         );
+    }
+
+    pub(crate) fn encode_test_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let (chunks, remainder) = bytes.as_chunks::<3>();
+        for &[c0, c1, c2] in chunks {
+            out.push(TABLE[(c0 >> 2) as usize] as char);
+            out.push(TABLE[(((c0 & 0x03) << 4) | (c1 >> 4)) as usize] as char);
+            out.push(TABLE[(((c1 & 0x0f) << 2) | (c2 >> 6)) as usize] as char);
+            out.push(TABLE[(c2 & 0x3f) as usize] as char);
+        }
+        match remainder {
+            [a] => {
+                out.push(TABLE[(a >> 2) as usize] as char);
+                out.push(TABLE[((a & 0x03) << 4) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [a, b] => {
+                out.push(TABLE[(a >> 2) as usize] as char);
+                out.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
+                out.push(TABLE[((b & 0x0f) << 2) as usize] as char);
+                out.push('=');
+            }
+            _ => {}
+        }
+        out
+    }
+
+    #[test]
+    fn parses_favicon_rgba_and_null_strictly() {
+        let pixels: Vec<u8> = (0..FAVICON_RGBA_BYTES).map(|i| (i * 31) as u8).collect();
+        let encoded = encode_test_base64(&pixels);
+        assert_eq!(encoded.len(), FAVICON_BASE64_LEN);
+        let body = format!(r#"{{"type":"favicon","rgba":"{encoded}"}}"#);
+        assert_eq!(
+            parse_ipc_message(&body),
+            Some(IpcMessage::Favicon {
+                url: String::new(),
+                rgba: Some(pixels.clone()),
+            })
+        );
+        assert_eq!(
+            parse_ipc_message(r#"{"type":"favicon","rgba":null}"#),
+            Some(IpcMessage::Favicon {
+                url: String::new(),
+                rgba: None,
+            })
+        );
+
+        // Vérifie aussi les valeurs extrêmes du dernier octet (0x00 et 0xff).
+        for last in [0x00u8, 0x01, 0x7f, 0xff] {
+            let mut buf = vec![0x5au8; FAVICON_RGBA_BYTES];
+            buf[FAVICON_RGBA_BYTES - 1] = last;
+            let b64 = encode_test_base64(&buf);
+            assert_eq!(decode_favicon_rgba_base64(&b64), Some(buf), "last={last}");
+        }
+
+        // Rejets : champ manquant, champs supplémentaires (ex. URL injectée), mauvais types.
+        for bad in [
+            r#"{"type":"favicon"}"#,
+            r#"{"type":"favicon","rgba":null,"url":"https://evil.example/a.ico"}"#,
+            r#"{"type":"favicon","rgba":[]}"#,
+            r#"{"type":"favicon","rgba":42}"#,
+            r#"{"type":"favicon","rgba":""}"#,
+            r#"{"type":"favicon","rgba":"AAAA"}"#,
+        ] {
+            assert_eq!(parse_ipc_message(bad), None, "{bad}");
+        }
+
+        // Longueur invalide, padding absent, bits bas non nuls, caractères interdits, taille excessive.
+        let mut non_canonical = encoded.clone().into_bytes();
+        // Force le bit bas du caractère avant `==` à 1 (encodage non canonique).
+        non_canonical[FAVICON_BASE64_LEN - 3] = b'B';
+        let non_canonical = String::from_utf8(non_canonical).unwrap();
+        assert_eq!(decode_favicon_rgba_base64(&non_canonical), None);
+
+        let mut no_padding = encoded.clone();
+        no_padding.truncate(FAVICON_BASE64_LEN - 2);
+        no_padding.push_str("AA");
+        assert_eq!(decode_favicon_rgba_base64(&no_padding), None);
+
+        let mut bad_char = encoded.clone().into_bytes();
+        bad_char[12] = b'_';
+        assert_eq!(
+            decode_favicon_rgba_base64(&String::from_utf8(bad_char).unwrap()),
+            None
+        );
+
+        let too_short = &encoded[..FAVICON_BASE64_LEN - 4];
+        let too_long = format!("{encoded}AAAA");
+        for bad_b64 in [too_short, too_long.as_str()] {
+            let body = format!(r#"{{"type":"favicon","rgba":"{bad_b64}"}}"#);
+            assert_eq!(parse_ipc_message(&body), None);
+        }
+
+        // Message surdimensionné (dans les deux ordres de clés) : refus strict.
+        let pad = " ".repeat(MAX_FAVICON_IPC_BYTES);
+        assert_eq!(
+            parse_ipc_message(&format!(r#"{{"type":"favicon","rgba":null{pad}}}"#)),
+            None
+        );
+        assert_eq!(
+            parse_ipc_message(&format!(r#"{{"rgba":null,{pad}"type":"favicon"}}"#)),
+            None
+        );
+
+        // Les autres messages IPC ne sont pas altérés même s'ils dépassent MAX_FAVICON_IPC_BYTES.
+        let large_image = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_FAVICON_IPC_BYTES)
+        );
+        let menu = format!(
+            r#"{{"type":"contextmenu","x":1,"y":2,"selection":"favicon","image":"{large_image}"}}"#
+        );
+        assert!(matches!(
+            parse_ipc_message(&menu),
+            Some(IpcMessage::ContextMenu {
+                selection_text: Some(ref s),
+                ..
+            }) if s == "favicon"
+        ));
+    }
+
+    #[test]
+    fn favicon_requires_native_http_main_frame_and_uses_native_document_url() {
+        let pixels = vec![0x80u8; FAVICON_RGBA_BYTES];
+        let body = format!(
+            r#"{{"type":"favicon","rgba":"{}"}}"#,
+            encode_test_base64(&pixels)
+        );
+        let null_body = r#"{"type":"favicon","rgba":null}"#;
+
+        // Cadre principal HTTP(S) validé : accepté avec l'URL native du document (identifiants retirés).
+        let ok = auth_frame(
+            "https://u:p@Bank.example/app/page?k=1#sec",
+            true,
+            "https://bank.example/home",
+            &body,
+        );
+        assert_eq!(
+            ok,
+            Some(IpcMessage::Favicon {
+                url: "https://bank.example/app/page?k=1#sec".into(),
+                rgba: Some(pixels.clone()),
+            })
+        );
+        assert_eq!(
+            ok.unwrap().into_event(TabId(11)),
+            EngineEvent::FaviconChanged {
+                tab: TabId(11),
+                url: "https://bank.example/app/page?k=1#sec".into(),
+                rgba: Some(pixels),
+            }
+        );
+
+        // Absence d'icône (`rgba: null`) acceptée sur le cadre principal HTTP(S).
+        let cleared = auth_frame(
+            "http://localhost:8080/a",
+            true,
+            "http://localhost:8080/",
+            null_body,
+        );
+        assert_eq!(
+            cleared.unwrap().into_event(TabId(5)),
+            EngineEvent::FaviconChanged {
+                tab: TabId(5),
+                url: "http://localhost:8080/a".into(),
+                rgba: None,
+            }
+        );
+
+        // Sans preuve native du cadre principal (ex. sous-trame de même origine / canal wry macOS) : refus.
+        assert_eq!(
+            auth_frame("https://bank.example/iframe", false, BANK, &body),
+            None
+        );
+        assert_eq!(auth(Some("https://bank.example/"), Some(BANK), &body), None);
+
+        // Origine différente, schéma différent, port différent, même avec main_frame = true : refus.
+        for source in [
+            "https://ads.example/",
+            "http://bank.example/",
+            "https://bank.example:8443/",
+            "about:blank",
+            LOCAL,
+            "data:text/html,x",
+            "garbage",
+        ] {
+            assert_eq!(auth_frame(source, true, BANK, &body), None, "{source}");
+        }
+
+        // Documents non HTTP(S) (`file:`, `about:blank`, opaques) ou document principal absent : refus.
+        for (source, main) in [
+            (LOCAL, LOCAL),
+            ("about:blank", "about:blank"),
+            ("data:text/html,x", "data:text/html,x"),
+            ("blob:https://bank.example/1", "blob:https://bank.example/1"),
+            ("about:srcdoc", "about:srcdoc"),
+        ] {
+            assert_eq!(auth_frame(source, true, main, &body), None, "{main}");
+            assert_eq!(auth_frame(source, true, main, null_body), None, "{main}");
+        }
+        assert_eq!(
+            authorize_ipc_message(
+                Some(IpcSource {
+                    url: "https://bank.example/",
+                    main_frame: true,
+                }),
+                None,
+                &body
+            ),
+            None
+        );
+        assert_eq!(auth(None, Some(BANK), &body), None);
     }
 }

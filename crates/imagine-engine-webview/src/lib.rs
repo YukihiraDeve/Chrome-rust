@@ -2,6 +2,7 @@
 
 pub mod adblock;
 pub mod extensions;
+pub mod favicon;
 pub mod find;
 pub mod ipc;
 pub mod macos_ram;
@@ -40,6 +41,7 @@ use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 pub use adblock::{build_init_script, is_blocked_tracker_url, is_subframe_or_noise_url};
+pub use favicon::build_favicon_script;
 pub use find::{build_clear_find_script, build_find_script};
 pub use ipc::{parse_ipc_message, IpcMessage};
 pub use macos_ram::build_content_rule_list_json;
@@ -553,6 +555,7 @@ impl WebViewHub {
                 document_preferences(settings.font_size, settings.do_not_track),
                 true,
             )
+            .with_initialization_script_for_main_only(favicon::build_favicon_script(), true)
             .with_ipc_handler(move |req| {
                 let msg = authorize_ipc_request(&req, ipc_main_document.borrow().as_ref());
                 if let Some(msg) = msg {
@@ -1085,9 +1088,18 @@ mod macos_ipc {
                         (Some(owner), Some(view)) if Retained::as_ptr(&owner) == Retained::as_ptr(&view)
                     );
                     let main_frame = frame.isMainFrame() && is_owner;
-                    let url = frame
-                        .request()
-                        .URL()
+                    // Après `history.pushState`/`replaceState`, `WKFrameInfo.request.URL` reste
+                    // figé sur la requête initiale alors que `WKWebView.URL` suit le document.
+                    let raw_url = if main_frame {
+                        ivars
+                            .webview
+                            .load()
+                            .and_then(|owner| owner.URL())
+                            .or_else(|| frame.request().URL())
+                    } else {
+                        frame.request().URL()
+                    };
+                    let url = raw_url
                         .and_then(|url| url.absoluteString())
                         .map(|url| url.to_string());
                     (ivars.handler)(url.as_deref(), main_frame, &body.to_string());
@@ -2016,6 +2028,50 @@ mod tests {
         assert_eq!(
             authorize_webview2_native_ipc(doc, None, audio),
             Some(IpcMessage::Audio { playing: true })
+        );
+    }
+
+    #[test]
+    fn favicon_ipc_channels_enforce_main_frame_and_avoid_double_delivery() {
+        let null_favicon = r#"{"type":"favicon","rgba":null}"#;
+        let bank = ipc::MainDocument::from_native_url("https://bank.example/home");
+        let req = ipc_request("https://bank.example/app?tab=1", null_favicon);
+
+        // WebView2 (wry = CoreWebView2, document principal uniquement) : accepté avec URL native.
+        assert_eq!(
+            authorize_wry_ipc(&req, bank.as_ref(), true),
+            Some(IpcMessage::Favicon {
+                url: "https://bank.example/app?tab=1".into(),
+                rgba: None,
+            })
+        );
+        // WKWebView via wry (cadre inconnu) : refusé, obligeant le passage par `imagineMain`.
+        assert_eq!(authorize_wry_ipc(&req, bank.as_ref(), false), None);
+
+        // Canal natif WebView2 (`file:` uniquement) : refuse HTTP(S) et `file:`, aucune double livraison.
+        assert_eq!(
+            authorize_webview2_native_ipc("https://bank.example/app", bank.as_ref(), null_favicon),
+            None
+        );
+        let local = "file:///C:/docs/a.html";
+        let local_main = ipc::MainDocument::from_native_url(local);
+        assert_eq!(
+            authorize_webview2_native_ipc(local, local_main.as_ref(), null_favicon),
+            None
+        );
+
+        // Cross-origin ou sans document principal validé : refus même sous WebView2.
+        let cross = ipc_request("https://evil.example/", null_favicon);
+        assert_eq!(authorize_wry_ipc(&cross, bank.as_ref(), true), None);
+        assert_eq!(authorize_wry_ipc(&req, None, true), None);
+        let blank = ipc::MainDocument::from_native_url("about:blank");
+        assert_eq!(
+            authorize_wry_ipc(
+                &ipc_request("about:blank", null_favicon),
+                blank.as_ref(),
+                true
+            ),
+            None
         );
     }
 

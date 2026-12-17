@@ -112,6 +112,276 @@ fn native_tab_icons_are_mascots_in_both_layouts() {
     }
 }
 
+#[test]
+fn favicon_replaces_the_monogram_in_each_tab_layout() {
+    for layout in LayoutMode::ALL {
+        let mut b = browser(layout);
+        let web = b.open_url_in_new_tab("https://example.org", 1);
+        let internal = b.open_url_in_new_tab(InternalPage::Settings.url(), 2);
+        let web_meta = b.tabs.iter_mut().find(|tab| tab.id == web).unwrap();
+        web_meta.monogram = "Fx".into();
+        web_meta.protection.pinned = true;
+        web_meta.is_loading = true;
+        let ui = UiState {
+            compact_tabs_revealed: true,
+            compact_tabs_anim: 1.0,
+            ..UiState::default()
+        };
+        let before = build_frame(&test_input(&b, &ui));
+        assert!(before
+            .main_list
+            .texts
+            .iter()
+            .chain(&before.main_list.overlay_texts)
+            .any(|text| text.text == "Fx"));
+        assert!(before
+            .main_list
+            .images
+            .iter()
+            .chain(&before.main_list.overlay_images)
+            .all(|image| image.id != ImageId::Favicon(web.0)));
+
+        for id in [web, internal] {
+            b.tabs.iter_mut().find(|tab| tab.id == id).unwrap().favicon =
+                Some(vec![255; 4096].into());
+        }
+        let after = build_frame(&test_input(&b, &ui));
+        assert_eq!(before.tab_rects, after.tab_rects, "{layout:?}");
+        for (id, rect) in &after.tab_rects {
+            let image = after
+                .main_list
+                .images
+                .iter()
+                .chain(&after.main_list.overlay_images)
+                .find(|image| {
+                    image.w == 16.0
+                        && image.h == 16.0
+                        && contains(rect, image.x + 8.0, image.y + 8.0)
+                        && image.y + 8.0 == rect.y + rect.height / 2.0
+                })
+                .unwrap_or_else(|| panic!("image absente pour {layout:?}, {id:?}"));
+            if *id == web {
+                assert_eq!(image.id, ImageId::Favicon(web.0));
+                let indicator_sizes: Vec<_> = after
+                    .main_list
+                    .quads
+                    .iter()
+                    .chain(&after.main_list.overlay_quads)
+                    .filter(|quad| quad.after_images && contains(rect, quad.x, quad.y))
+                    .map(|quad| quad.width)
+                    .collect();
+                assert_eq!(indicator_sizes, [21.0, 8.0, 6.0]);
+                let action = UiAction::ActivateTab(web);
+                assert_eq!(find(&before, &action), find(&after, &action));
+                assert_main_click(&after, find(&after, &action), action);
+            } else {
+                assert_eq!(image.id, ImageId::Mascot);
+            }
+        }
+        assert_eq!(after.tab_rects.len(), 3);
+        assert!(after
+            .main_list
+            .texts
+            .iter()
+            .chain(&after.main_list.overlay_texts)
+            .all(|text| text.text != "Fx"));
+    }
+}
+
+#[test]
+fn favicon_uses_the_split_group_and_picker_icon_slots() {
+    let mut b = browser(LayoutMode::Horizontal);
+    let primary = b.open_url_in_new_tab("https://example.org", 1);
+    let candidate = b.open_url_in_new_tab("https://example.net", 2);
+    for id in [primary, candidate] {
+        b.tabs.iter_mut().find(|tab| tab.id == id).unwrap().favicon = Some(vec![255; 4096].into());
+    }
+    b.activate_tab(primary, 3);
+    b.set_active_split_layout(SplitLayout::TwoColumns, 4);
+    let picker = b.active_tab.unwrap();
+    let ui = UiState::default();
+    let frame = build_frame(&test_input(&b, &ui));
+    let (_, segment) = *frame
+        .tab_rects
+        .iter()
+        .find(|(id, _)| *id == primary)
+        .unwrap();
+    let choice = find(
+        &frame,
+        &UiAction::SplitPickerChooseTab {
+            picker,
+            chosen: candidate,
+        },
+    );
+    for (id, rect, size) in [(primary, segment, 14.0), (candidate, choice, 18.0)] {
+        assert!(
+            frame.main_list.images.iter().any(|image| {
+                image.id == ImageId::Favicon(id.0)
+                    && image.w == size
+                    && image.h == size
+                    && contains(&rect, image.x + size / 2.0, image.y + size / 2.0)
+            }),
+            "{id:?}, {size}px"
+        );
+    }
+}
+
+#[test]
+fn compact_tab_icon_propagates_animation_alpha_in_floating_list() {
+    let mut b = browser(LayoutMode::Compact);
+    b.settings.compact_tabs_pinned = false;
+    let web = b.open_url_in_new_tab("https://example.org", 1);
+    let mono = b.open_url_in_new_tab("https://example.net", 2);
+    {
+        let web_meta = b.tabs.iter_mut().find(|tab| tab.id == web).unwrap();
+        web_meta.favicon = Some(vec![255; 4096].into());
+        web_meta.protection.pinned = true;
+        web_meta.is_loading = true;
+    }
+    {
+        let mono_meta = b.tabs.iter_mut().find(|tab| tab.id == mono).unwrap();
+        mono_meta.monogram = "Mn".into();
+    }
+
+    let ui = UiState {
+        compact_tabs_revealed: true,
+        compact_tabs_anim: 0.4,
+        ..UiState::default()
+    };
+    let f = build_frame(&RenderInput {
+        floating_separate_layer: true,
+        ..test_input(&b, &ui)
+    });
+    let fl = f.floating_list.as_ref().expect("floating_list attendue");
+
+    let fav_img = fl
+        .images
+        .iter()
+        .find(|img| img.id == ImageId::Favicon(web.0))
+        .expect("ImageId::Favicon attendu dans floating_list");
+    assert!(
+        (fav_img.opacity - 0.4).abs() < 1e-3,
+        "opacity attendue ~0.4, observée {}",
+        fav_img.opacity
+    );
+
+    let mascot_img = fl
+        .images
+        .iter()
+        .find(|img| img.id == ImageId::Mascot && img.w == 16.0)
+        .expect("ImageId::Mascot de l'onglet natif attendu dans floating_list");
+    assert!(
+        (mascot_img.opacity - 0.4).abs() < 1e-3,
+        "opacity mascotte attendue ~0.4, observée {}",
+        mascot_img.opacity
+    );
+
+    let mono_text = fl
+        .texts
+        .iter()
+        .find(|t| t.text == "Mn")
+        .expect("monogramme attendu dans floating_list");
+    assert!(
+        (mono_text.color.a - 0.4).abs() < 1e-3,
+        "alpha monogramme attendu ~0.4, observé {}",
+        mono_text.color.a
+    );
+
+    let pal = ThemePalette::for_theme(ResolvedTheme::Light).with_chrome_translucency(
+        b.settings.chrome_translucent,
+        b.settings.chrome_opacity,
+        PlatformChrome::MacOs,
+    );
+    let (_, web_rect) = *f.tab_rects.iter().find(|(id, _)| *id == web).unwrap();
+    let indicators: Vec<_> = fl
+        .quads
+        .iter()
+        .filter(|q| q.after_images && contains(&web_rect, q.x + 3.0, q.y + 3.0))
+        .collect();
+    assert_eq!(indicators.len(), 3);
+    assert!((indicators[0].border_color.a - pal.accent_bright.a * 0.4).abs() < 1e-3);
+    assert!((indicators[1].fill.a - pal.chrome_bg.a * 0.4).abs() < 1e-3);
+    assert!((indicators[2].fill.a - pal.accent_bright.a * 0.4).abs() < 1e-3);
+
+    // Couvre également `split_ui::draw_group_tab` en mode Compact animé.
+    b.activate_tab(web, 3);
+    b.set_active_split_layout(SplitLayout::TwoColumns, 4);
+    let split_frame = build_frame(&RenderInput {
+        floating_separate_layer: true,
+        ..test_input(&b, &ui)
+    });
+    let split_fl = split_frame
+        .floating_list
+        .as_ref()
+        .expect("floating_list attendue en Split View");
+    let split_fav = split_fl
+        .images
+        .iter()
+        .find(|img| img.id == ImageId::Favicon(web.0))
+        .expect("ImageId::Favicon attendu dans draw_group_tab");
+    assert!(
+        (split_fav.opacity - 0.4).abs() < 1e-3,
+        "opacity segment groupé attendue ~0.4, observée {}",
+        split_fav.opacity
+    );
+}
+
+#[test]
+fn native_pinned_newtab_draws_badge_after_mascot_image() {
+    for layout in LayoutMode::ALL {
+        let mut b = browser(layout);
+        assert_eq!(b.tabs[0].url, InternalPage::NewTab.url());
+        assert_eq!(b.tabs[0].engine, EngineKind::Native);
+        let newtab_id = b.tabs[0].id;
+        b.tabs[0].protection.pinned = true;
+
+        let ui = UiState {
+            compact_tabs_revealed: true,
+            compact_tabs_anim: 1.0,
+            ..UiState::default()
+        };
+        let f = build_frame(&test_input(&b, &ui));
+        let (_, tab_rect) = *f
+            .tab_rects
+            .iter()
+            .find(|(id, _)| *id == newtab_id)
+            .expect("onglet newtab attendu");
+
+        let mascot = f
+            .main_list
+            .images
+            .iter()
+            .chain(&f.main_list.overlay_images)
+            .find(|img| {
+                img.id == ImageId::Mascot
+                    && img.w == 16.0
+                    && img.h == 16.0
+                    && contains(&tab_rect, img.x + 8.0, img.y + 8.0)
+            })
+            .unwrap_or_else(|| panic!("ImageId::Mascot absent pour {layout:?}"));
+
+        let badge_quads: Vec<_> = f
+            .main_list
+            .quads
+            .iter()
+            .chain(&f.main_list.overlay_quads)
+            .filter(|q| {
+                (q.width == 8.0 || q.width == 6.0)
+                    && q.width == q.height
+                    && (q.x - (mascot.x + mascot.w - q.width + 2.0 - (8.0 - q.width) * 0.5)).abs()
+                        < 1e-3
+                    && (q.y - (mascot.y + mascot.h - q.height + 2.0 - (8.0 - q.height) * 0.5)).abs()
+                        < 1e-3
+            })
+            .collect();
+        assert_eq!(badge_quads.len(), 2, "pastille attendue en {layout:?}");
+        assert!(
+            badge_quads.iter().all(|q| q.after_images),
+            "pastille épinglée doit avoir after_images == true en {layout:?}"
+        );
+    }
+}
+
 fn find(f: &FrameOutput, a: &UiAction) -> imagine_engine::Rect {
     f.hit_boxes
         .iter()

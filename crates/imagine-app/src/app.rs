@@ -373,6 +373,7 @@ struct Shared {
     tabs: TabManager,
     owner: HashMap<TabId, u32>,
     gpu: GpuContext,
+    favicon_textures: HashMap<TabId, Arc<[u8]>>,
     storage: Storage,
     settings: AppSettings,
     shortcuts: Vec<Shortcut>,
@@ -419,6 +420,66 @@ impl Shared {
         }
         Ok(())
     }
+
+    fn sync_window_favicons(&mut self, browser: &BrowserState) -> bool {
+        let mut changed = false;
+        for tab in &browser.tabs {
+            let image = ImageId::Favicon(tab.id.0);
+            changed |= sync_favicon_texture(
+                &mut self.favicon_textures,
+                tab.id,
+                tab.favicon.as_ref(),
+                |pixels| match pixels {
+                    Some(rgba) => self.gpu.upload_favicon(tab.id.0, rgba),
+                    None => {
+                        self.gpu.unload_image(image);
+                        true
+                    }
+                },
+            );
+        }
+        changed
+    }
+}
+
+fn sync_favicon_texture(
+    uploaded: &mut HashMap<TabId, Arc<[u8]>>,
+    tab: TabId,
+    pixels: Option<&Arc<[u8]>>,
+    mut write: impl FnMut(Option<&[u8]>) -> bool,
+) -> bool {
+    if let Some(pixels) = pixels {
+        if uploaded
+            .get(&tab)
+            .is_some_and(|old| Arc::ptr_eq(old, pixels))
+        {
+            return false;
+        }
+        if write(Some(pixels)) {
+            uploaded.insert(tab, Arc::clone(pixels));
+            return true;
+        }
+    }
+    if uploaded.remove(&tab).is_some() {
+        write(None);
+        return true;
+    }
+    false
+}
+
+fn prune_favicon_textures(
+    uploaded: &mut HashMap<TabId, Arc<[u8]>>,
+    owners: &HashMap<TabId, u32>,
+    mut unload: impl FnMut(TabId),
+) {
+    // Un transfert conserve son TabId et une fenêtre propriétaire.
+    uploaded.retain(|&tab, _| {
+        if owners.contains_key(&tab) {
+            return true;
+        }
+        unload(tab);
+        false
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -5033,6 +5094,7 @@ impl<'a> WindowContext<'a> {
         {
             self.shared.ensure_mascot_texture()?;
         }
+        self.shared.sync_window_favicons(&self.win.browser);
         let main_res = self
             .shared
             .gpu
@@ -6019,6 +6081,64 @@ mod tests {
     use imagine_core::{
         AccentColor, FontSizeSetting, LayoutMode, SafeBrowsingMode, SearchEngineId, ThemeMode,
     };
+
+    #[test]
+    fn favicon_textures_follow_tab_identity_across_sleep_copy_transfer_and_close() {
+        let mut source = BrowserState::new_empty_with_id_base(1);
+        let mut target = BrowserState::new_empty_with_id_base(100);
+        let tab = source.open_url_in_new_tab("https://site.test/", 0);
+        source.tabs[0].favicon = Some(Arc::from(vec![1; 4096]));
+        let copy = source.duplicate_tab(tab, 1).unwrap();
+        let mut owners = HashMap::from([(tab, 1), (copy, 1)]);
+        let mut uploaded = HashMap::new();
+        let mut writes = Vec::new();
+
+        let mut sync = |b: &BrowserState, id, uploaded: &mut HashMap<TabId, Arc<[u8]>>| {
+            sync_favicon_texture(
+                uploaded,
+                id,
+                b.tab(id).unwrap().favicon.as_ref(),
+                |pixels| {
+                    writes.push((id, pixels.map(|bytes| bytes[0])));
+                    true
+                },
+            )
+        };
+        assert!(sync(&source, tab, &mut uploaded));
+        assert!(source.mark_tab_hibernated(tab));
+        assert!(!sync(&source, tab, &mut uploaded));
+        assert!(sync(&source, copy, &mut uploaded));
+        assert!(Arc::ptr_eq(&uploaded[&tab], &uploaded[&copy]));
+
+        target.adopt_tab(source.detach_tab(tab, 2).unwrap(), None, true, 2);
+        owners.insert(tab, 2);
+        let mut removed = Vec::new();
+        prune_favicon_textures(&mut uploaded, &owners, |id| removed.push(id));
+        assert!(removed.is_empty());
+        assert!(!sync(&target, tab, &mut uploaded));
+
+        source.tabs[0].favicon = Some(Arc::from(vec![2; 4096]));
+        assert!(sync(&source, copy, &mut uploaded));
+        assert!(!sync(&source, copy, &mut uploaded));
+        target.navigate_active("https://other.test/", 3).unwrap();
+        assert!(sync(&target, tab, &mut uploaded));
+        assert!(!sync(&target, tab, &mut uploaded));
+        assert_eq!(
+            writes,
+            [
+                (tab, Some(1)),
+                (copy, Some(1)),
+                (copy, Some(2)),
+                (tab, None)
+            ]
+        );
+
+        // La fermeture de la fenêtre source retire les propriétaires de tous ses onglets.
+        owners.retain(|_, key| *key != 1);
+        prune_favicon_textures(&mut uploaded, &owners, |id| removed.push(id));
+        assert_eq!(removed, [copy]);
+        assert!(uploaded.is_empty());
+    }
 
     #[test]
     fn classic_autohide_reveals_at_top_edge_holds_while_used_and_hides_after_leaving() {

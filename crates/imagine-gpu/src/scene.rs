@@ -101,6 +101,8 @@ pub struct Quad {
     pub shadow_color: Color,
     pub dashed_border: bool,
     pub glass_rim: bool,
+    /// Peint ce quad au-dessus des images de sa couche, sous le texte.
+    pub after_images: bool,
     pub icon: QuadIcon,
 }
 
@@ -120,6 +122,7 @@ impl Quad {
             shadow_color: Color::TRANSPARENT,
             dashed_border: false,
             glass_rim: false,
+            after_images: false,
             icon: QuadIcon::None,
         }
     }
@@ -177,6 +180,11 @@ impl Quad {
 
     pub fn with_glass_rim(mut self) -> Self {
         self.glass_rim = true;
+        self
+    }
+
+    pub fn after_images(mut self, after_images: bool) -> Self {
+        self.after_images = after_images;
         self
     }
 }
@@ -274,6 +282,7 @@ impl TextSpan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImageId {
     Mascot,
+    Favicon(u64),
 }
 
 /// Image en pixels logiques, dessinée entre les quads et les textes.

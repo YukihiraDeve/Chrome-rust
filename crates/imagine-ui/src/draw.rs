@@ -143,21 +143,39 @@ impl Painter {
 
     /// Dessine une image dans un slot, avec des coordonnées logiques.
     pub fn image(&mut self, rc: Rect, id: ImageId) {
+        self.image_alpha(rc, id, 1.0);
+    }
+
+    /// Dessine une image dans un slot avec une opacité bornée à `[0.0, 1.0]`.
+    pub fn image_alpha(&mut self, rc: Rect, id: ImageId, opacity: f32) {
         self.list.images.push(ImageQuad {
             id,
             x: rc.x,
             y: rc.y,
             w: rc.width,
             h: rc.height,
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
         });
     }
 
     /// Monogramme dans un cercle.
     pub fn monogram(&mut self, rc: Rect, s: &str, size: f32) {
-        let (bg, fg) = (self.pal.surface_hover, self.pal.text_secondary);
+        self.monogram_alpha(rc, s, size, 1.0);
+    }
+
+    /// Monogramme dans un cercle avec une opacité bornée à `[0.0, 1.0]`.
+    pub fn monogram_alpha(&mut self, rc: Rect, label: &str, size: f32, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        let bg = self
+            .pal
+            .surface_hover
+            .with_alpha(self.pal.surface_hover.a * a);
+        let fg = self
+            .pal
+            .text_secondary
+            .with_alpha(self.pal.text_secondary.a * a);
         self.quad(rc, bg, rc.width / 2.0);
-        self.centered(rc, s, size, fg, FontWeight::SemiBold);
+        self.centered(rc, label, size, fg, FontWeight::SemiBold);
     }
 
     /// Petite loupe dessinée en quads.

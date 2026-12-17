@@ -210,6 +210,7 @@ mod tests {
             created_at_ms: 0,
             approx_ram_bytes: 0,
             monogram: "E".into(),
+            favicon: None,
             snapshot_path: None,
             zoom_factor: 1.0,
         }

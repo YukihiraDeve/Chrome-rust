@@ -2,7 +2,7 @@
 
 use crate::image_pipeline::ImagePipeline;
 use crate::pipeline::{QuadInstance, QuadPipeline};
-use crate::scene::{DrawList, FontWeight, ImageId, TextAlign, TextSpan};
+use crate::scene::{DrawList, FontWeight, ImageId, Quad, TextAlign, TextSpan};
 use glyphon::cosmic_text::Hinting;
 use glyphon::{
     Attrs, Buffer, Cache, ColorMode, Family, FontSystem, Metrics, Resolution, Shaping, SwashCache,
@@ -289,6 +289,27 @@ fn to_wgpu_color(c: [f32; 4], premultiply: bool) -> wgpu::Color {
     }
 }
 
+fn favicon_image(rgba: &[u8]) -> Option<image::RgbaImage> {
+    const SIZE: u32 = 32;
+    if rgba.len() != (SIZE * SIZE * 4) as usize {
+        return None;
+    }
+    image::RgbaImage::from_raw(SIZE, SIZE, rgba.to_vec())
+}
+
+fn append_quad_instances(
+    instances: &mut Vec<QuadInstance>,
+    quads: &[Quad],
+    scale: f32,
+    srgb_target: bool,
+) -> u32 {
+    let make_instance = |q| QuadInstance::from_quad(q, scale, srgb_target);
+    instances.extend(quads.iter().filter(|q| !q.after_images).map(make_instance));
+    let split = instances.len() as u32;
+    instances.extend(quads.iter().filter(|q| q.after_images).map(make_instance));
+    split
+}
+
 impl GpuContext {
     pub fn new_with_window(window: Arc<winit::window::Window>) -> GpuResult<(Self, GpuSurface)> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -545,10 +566,23 @@ impl GpuContext {
         limits.max_image_height = Some(max_size);
         reader.limits(limits);
         let rgba = reader.decode()?.into_rgba8();
+        self.upload_image(id, rgba);
+        Ok(())
+    }
+
+    /// Charge ou remplace le favicon d'un onglet (RGBA8 droit, 32 × 32).
+    pub fn upload_favicon(&mut self, tab_id: u64, rgba: &[u8]) -> bool {
+        let Some(image) = favicon_image(rgba) else {
+            return false;
+        };
+        self.upload_image(ImageId::Favicon(tab_id), image);
+        true
+    }
+
+    fn upload_image(&mut self, id: ImageId, rgba: image::RgbaImage) {
         self.image_pipeline
             .get_or_insert_with(|| Box::new(ImagePipeline::new(&self.device, self.pipeline.format)))
             .upload(&self.device, &self.queue, id, rgba);
-        Ok(())
     }
 
     pub fn unload_image(&mut self, id: ImageId) {
@@ -645,16 +679,17 @@ impl GpuContext {
 
         // Instances de quads.
         self.scratch_instances.clear();
-        self.scratch_instances.extend(
-            list.quads
-                .iter()
-                .chain(list.overlay_quads.iter())
-                .map(|q| QuadInstance::from_quad(q, scale, srgb_target)),
+        let base_split =
+            append_quad_instances(&mut self.scratch_instances, &list.quads, scale, srgb_target);
+        let overlay_start = self.scratch_instances.len() as u32;
+        let overlay_split = append_quad_instances(
+            &mut self.scratch_instances,
+            &list.overlay_quads,
+            scale,
+            srgb_target,
         );
-        let base_count = list.quads.len() as u32;
-        let overlay_count = list.overlay_quads.len() as u32;
-        let count = u64::from(base_count) + u64::from(overlay_count);
-        self.ensure_instance_buffer(count);
+        let count = self.scratch_instances.len() as u32;
+        self.ensure_instance_buffer(u64::from(count));
         if let Some(buf) = &self.instance_buffer {
             if count > 0 {
                 self.queue
@@ -757,10 +792,8 @@ impl GpuContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if base_count > 0 {
-                if let Some(buf) = &self.instance_buffer {
-                    self.pipeline.draw_range(&mut pass, buf, 0..base_count);
-                }
+            if let Some(buf) = &self.instance_buffer {
+                self.pipeline.draw_range(&mut pass, buf, 0..base_split);
             }
             if let Some(pipeline) = self
                 .image_pipeline
@@ -768,6 +801,10 @@ impl GpuContext {
                 .filter(|_| !list.images.is_empty())
             {
                 pipeline.draw(&mut pass, &list.images);
+            }
+            if let Some(buf) = &self.instance_buffer {
+                self.pipeline
+                    .draw_range(&mut pass, buf, base_split..overlay_start);
             }
             if base_text_count > 0 {
                 if let Err(e) =
@@ -800,7 +837,7 @@ impl GpuContext {
                 );
             }
         }
-        if overlay_count > 0 || overlay_images || overlay_texts {
+        if overlay_start < count || overlay_images || overlay_texts {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("imagine overlay pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -817,17 +854,16 @@ impl GpuContext {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if overlay_count > 0 {
-                if let Some(buf) = &self.instance_buffer {
-                    self.pipeline.draw_range(
-                        &mut pass,
-                        buf,
-                        base_count..base_count + overlay_count,
-                    );
-                }
+            if let Some(buf) = &self.instance_buffer {
+                self.pipeline
+                    .draw_range(&mut pass, buf, overlay_start..overlay_split);
             }
             if let Some(pipeline) = self.image_pipeline.as_deref().filter(|_| overlay_images) {
                 pipeline.draw(&mut pass, &list.overlay_images);
+            }
+            if let Some(buf) = &self.instance_buffer {
+                self.pipeline
+                    .draw_range(&mut pass, buf, overlay_split..count);
             }
             if overlay_texts {
                 if let Err(e) = surface.overlay_text_renderer.render(
@@ -891,6 +927,35 @@ mod tests {
     use wgpu::TextureFormat::{
         Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float, Rgba8Unorm, Rgba8UnormSrgb,
     };
+
+    #[test]
+    fn favicon_upload_input_requires_exactly_32_by_32_rgba_pixels() {
+        for len in [0, 4095, 4097, 8192] {
+            assert!(favicon_image(&vec![0; len]).is_none());
+        }
+        let mut rgba = vec![0; 4096];
+        rgba[..4].copy_from_slice(&[200, 150, 100, 128]);
+        let image = favicon_image(&rgba).unwrap();
+        assert_eq!(image.dimensions(), (32, 32));
+        assert_eq!(image.as_raw(), &rgba);
+        assert_ne!(ImageId::Favicon(1), ImageId::Favicon(2));
+        assert_ne!(ImageId::Favicon(1), ImageId::Mascot);
+    }
+
+    #[test]
+    fn favicon_indicators_are_drawn_after_images_in_their_layer() {
+        let quad = |x| Quad::solid(x, 0.0, 1.0, 1.0, Color::TRANSPARENT);
+        let base = [quad(1.0), quad(2.0).after_images(true), quad(3.0)];
+        let overlay = [quad(4.0).after_images(true), quad(5.0)];
+        let mut instances = Vec::new();
+        assert_eq!(append_quad_instances(&mut instances, &base, 1.0, false), 2);
+        assert_eq!(
+            append_quad_instances(&mut instances, &overlay, 1.0, false),
+            4
+        );
+        let positions: Vec<_> = instances.iter().map(|instance| instance.rect[0]).collect();
+        assert_eq!(positions, [1.0, 3.0, 2.0, 5.0, 4.0]);
+    }
 
     #[test]
     fn surface_format_prefers_srgb_values_without_conversion() {

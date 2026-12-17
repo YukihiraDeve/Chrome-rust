@@ -1,6 +1,7 @@
 //! Onglets vivants (WebView / Reader), synchronisation, événements, gouverneur mémoire, session.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crossbeam_channel::{Receiver, Sender};
 use imagine_core::extensions::InstalledExtension;
@@ -17,6 +18,7 @@ use imagine_engine_reader::ReaderTabRenderer;
 use imagine_engine_webview::{WebViewHub, WebViewOptions, WebViewTabRenderer};
 use imagine_storage::{SavedSession, SavedSplitGroup, SavedTab, Storage};
 use imagine_ui::{UiState, DEFAULT_PIP_ASPECT};
+use url::Url;
 use winit::window::{Window, WindowId};
 
 use crate::shortcuts::WEBVIEW_PIP_SHORTCUT;
@@ -166,6 +168,7 @@ fn clear_persistent_profiles<S>(
 fn event_tab_id(event: &EngineEvent) -> Option<TabId> {
     match event {
         EngineEvent::UrlChanged { tab, .. }
+        | EngineEvent::FaviconChanged { tab, .. }
         | EngineEvent::PaneActivated { tab }
         | EngineEvent::TitleChanged { tab, .. }
         | EngineEvent::LoadStateChanged { tab, .. }
@@ -835,13 +838,31 @@ impl TabManager {
                 if is_active {
                     self.pending_effects.push(TabSideEffect::ActiveUrlChanged);
                 }
-                t.monogram = extract_monogram(&url, &t.title);
-                t.url = url;
+                set_document_url(t, url);
                 if record_history {
                     if let Err(e) = storage.record_visit(&t.url, &t.title, now) {
                         tracing::warn!("historique : {e}");
                     }
                 }
+            }
+            EngineEvent::FaviconChanged { tab, url, rgba } => {
+                if tab != tab_id {
+                    return false;
+                }
+                let native = self.live_document_url(tab_id);
+                let same_http_origin = t.engine == EngineKind::WebView
+                    && t.lifecycle != Lifecycle::Hibernated
+                    && native
+                        .as_deref()
+                        .and_then(favicon_document_url)
+                        .zip(favicon_document_url(&t.url))
+                        .is_some_and(|(next, current)| next.origin() == current.origin());
+                let route_changed = same_http_origin && adopt_document_url(t, native.clone());
+                if route_changed && is_active {
+                    self.pending_effects.push(TabSideEffect::ActiveRouteChanged);
+                }
+                let favicon_changed = update_favicon(t, native.as_deref(), &url, rgba);
+                return route_changed || favicon_changed;
             }
             EngineEvent::TitleChanged { title, .. } => {
                 t.title = title;
@@ -1128,14 +1149,60 @@ pub(crate) fn tab_should_hide_in_sync_visible(
         && detached_pip != Some(tab)
 }
 
+fn favicon_document_url(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    url.set_fragment(None);
+    Some(url)
+}
+
+fn update_favicon(
+    tab: &mut TabMeta,
+    native_url: Option<&str>,
+    event_url: &str,
+    rgba: Option<Vec<u8>>,
+) -> bool {
+    const RGBA_LEN: usize = 32 * 32 * 4;
+    if tab.engine != EngineKind::WebView || tab.lifecycle == Lifecycle::Hibernated {
+        return false;
+    }
+    let Some(document) = favicon_document_url(event_url) else {
+        return false;
+    };
+    // L'onglet peut déjà viser la prochaine page, ou la vue avoir changé de document
+    // avant que l'application ait traité son événement de navigation.
+    if favicon_document_url(&tab.url).as_ref() != Some(&document)
+        || native_url.and_then(favicon_document_url).as_ref() != Some(&document)
+        || rgba.as_ref().is_some_and(|pixels| pixels.len() != RGBA_LEN)
+        || tab.favicon.as_deref() == rgba.as_deref()
+    {
+        return false;
+    }
+    tab.favicon = rgba.map(Arc::from);
+    true
+}
+
+fn set_document_url(t: &mut TabMeta, url: String) {
+    if t.favicon.is_some()
+        && !favicon_document_url(&url).is_some_and(|next| {
+            favicon_document_url(&t.url).is_some_and(|old| old.origin() == next.origin())
+        })
+    {
+        t.favicon = None;
+    }
+    t.monogram = extract_monogram(&url, &t.title);
+    t.url = url;
+}
+
 /// Adopte l'URL du document lue nativement : même document (route SPA ou fragment), donc ni
 /// remise à zéro des protections et médias, ni entrée d'historique. Une lecture absente ou
 /// inutilisable (`None`) laisse l'URL connue intacte. `true` si l'URL a changé.
 fn adopt_document_url(t: &mut TabMeta, native: Option<String>) -> bool {
     match native {
         Some(url) if !url.is_empty() && url != t.url => {
-            t.monogram = extract_monogram(&url, &t.title);
-            t.url = url;
+            set_document_url(t, url);
             true
         }
         _ => false,
@@ -1264,6 +1331,7 @@ pub fn restore_browser_with_id_base(
             approx_ram_bytes: 0,
             snapshot_path: None,
             zoom_factor,
+            favicon: None,
         });
         if is_active {
             b.active_tab = Some(id);
@@ -1329,6 +1397,177 @@ mod tests {
         m.live
             .insert(tab, LiveTab::Reader(ReaderTabRenderer::new(tab, tx)));
         m
+    }
+
+    #[test]
+    fn favicon_checks_document_url_and_pixel_length_before_updating() {
+        const PAGE: &str = "https://site.test/path?q=1";
+        const NEXT: &str = "https://site.test/path?q=2";
+        let mut b = BrowserState::new_empty_with_id_base(1);
+        let id = b.open_url_in_new_tab(PAGE, 0);
+        b.open_url_in_new_tab("https://other.test/", 0);
+        let t = b.tabs.iter_mut().find(|t| t.id == id).unwrap();
+
+        assert!(update_favicon(
+            t,
+            Some(PAGE),
+            "HTTPS://SITE.TEST:443/path?q=1#section",
+            Some(vec![1; 4096]),
+        ));
+        let saved = Arc::clone(t.favicon.as_ref().unwrap());
+        assert!(!update_favicon(t, Some(PAGE), PAGE, Some(vec![1; 4096])));
+        assert!(!update_favicon(t, Some(PAGE), PAGE, Some(vec![2; 4095])));
+        assert!(!update_favicon(t, Some(PAGE), NEXT, None));
+        assert!(!update_favicon(t, Some(NEXT), PAGE, None));
+        assert!(!update_favicon(t, None, PAGE, None));
+        assert!(!update_favicon(t, Some(PAGE), "file:///page", None));
+        assert!(Arc::ptr_eq(t.favicon.as_ref().unwrap(), &saved));
+        assert!(update_favicon(t, Some(PAGE), PAGE, Some(vec![2; 4096])));
+        assert!(update_favicon(t, Some(PAGE), PAGE, None));
+        assert!(!update_favicon(t, Some(PAGE), PAGE, None));
+        assert!(t.favicon.is_none());
+    }
+
+    #[test]
+    fn favicon_event_updates_a_background_tab_with_a_live_native_document() {
+        const PAGE: &str = "https://site.test/";
+        let mut b = BrowserState::new_empty_with_id_base(1);
+        let id = b.open_url_in_new_tab(PAGE, 0);
+        let active = b.open_url_in_new_tab(PAGE, 0);
+        let mut m = manager_with_reader(id);
+        let storage = Storage::open_in_memory().unwrap();
+        let event = |tab| EngineEvent::FaviconChanged {
+            tab,
+            url: PAGE.into(),
+            rgba: Some(vec![1; 4096]),
+        };
+
+        assert_eq!(event_tab_id(&event(id)), Some(id));
+        assert!(!m.handle_event(&mut b, &storage, (id, event(id)), 1, false));
+        m.test_document_urls.insert(id, PAGE.into());
+        assert!(!m.handle_event(&mut b, &storage, (id, event(active)), 2, false));
+        assert!(m.handle_event(&mut b, &storage, (id, event(id)), 3, false));
+        assert!(b.tab(id).unwrap().favicon.is_some());
+        assert!(b.tab(active).unwrap().favicon.is_none());
+        assert!(!m.handle_event(&mut b, &storage, (id, event(id)), 4, false));
+
+        m.drop_tab(id);
+        let late = EngineEvent::FaviconChanged {
+            tab: id,
+            url: PAGE.into(),
+            rgba: None,
+        };
+        assert!(!m.handle_event(&mut b, &storage, (id, late), 5, false));
+        assert!(b.tab(id).unwrap().favicon.is_some());
+    }
+
+    #[test]
+    fn favicon_follows_site_navigation_and_native_url_adoption() {
+        const PAGE: &str = "https://site.test/";
+        const OTHER: &str = "https://other.test/";
+        let (mut b, mut m, id) = background_tab_with_native_url(PAGE, Some(PAGE));
+        let storage = Storage::open_in_memory().unwrap();
+        let pixels: Arc<[u8]> = Arc::from(vec![1; 4096]);
+        b.tabs.iter_mut().find(|t| t.id == id).unwrap().favicon = Some(Arc::clone(&pixels));
+
+        let navigation = |url: &str| {
+            (
+                id,
+                EngineEvent::UrlChanged {
+                    tab: id,
+                    url: url.into(),
+                },
+            )
+        };
+        assert!(m.handle_event(
+            &mut b,
+            &storage,
+            navigation("https://site.test/path#top"),
+            1,
+            false
+        ));
+        assert!(Arc::ptr_eq(
+            b.tab(id).unwrap().favicon.as_ref().unwrap(),
+            &pixels
+        ));
+        assert!(m.handle_event(&mut b, &storage, navigation(OTHER), 2, false));
+        assert!(b.tab(id).unwrap().favicon.is_none());
+
+        b.tabs.iter_mut().find(|t| t.id == id).unwrap().favicon = Some(pixels);
+        assert!(m.capture_document_url(&mut b, id));
+        let t = b.tab(id).unwrap();
+        assert_eq!(t.url, PAGE);
+        assert!(t.favicon.is_none());
+    }
+
+    #[test]
+    fn favicon_adopts_same_origin_spa_route_before_navigation_state_and_rejects_cross_origin() {
+        let mut b = BrowserState::new_empty_with_id_base(1);
+        let bg = b.open_url_in_new_tab("https://app.example/", 0);
+        let active = b.open_url_in_new_tab("https://app.example/", 0);
+        assert_eq!(b.active_tab, Some(active));
+
+        let mut m = manager_with_reader(active);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        m.live
+            .insert(bg, LiveTab::Reader(ReaderTabRenderer::new(bg, tx)));
+        let storage = Storage::open_in_memory().unwrap();
+
+        // a) SPA pushState avant NavigationState sur l'onglet actif :
+        //    URL adoptée, ActiveRouteChanged émis, favicon enregistré.
+        b.tabs
+            .iter_mut()
+            .find(|t| t.id == active)
+            .unwrap()
+            .protection
+            .form_dirty = true;
+        m.test_document_urls
+            .insert(active, "https://app.example/dashboard".into());
+        let spa_ev = EngineEvent::FaviconChanged {
+            tab: active,
+            url: "https://app.example/dashboard".into(),
+            rgba: Some(vec![7; 4096]),
+        };
+        assert!(m.handle_event(&mut b, &storage, (active, spa_ev), 1, true));
+        let active_tab = b.tab(active).unwrap();
+        assert_eq!(active_tab.url, "https://app.example/dashboard");
+        assert_eq!(active_tab.favicon.as_deref(), Some(&[7; 4096][..]));
+        assert!(active_tab.protection.form_dirty);
+        assert_eq!(m.pending_effects, vec![TabSideEffect::ActiveRouteChanged]);
+        assert!(storage.recent_history(10).unwrap().is_empty());
+
+        // Même cas SPA sur un onglet en arrière-plan : URL adoptée + favicon enregistré, sans ActiveRouteChanged.
+        m.pending_effects.clear();
+        m.test_document_urls
+            .insert(bg, "https://app.example/settings".into());
+        let bg_spa_ev = EngineEvent::FaviconChanged {
+            tab: bg,
+            url: "https://app.example/settings".into(),
+            rgba: Some(vec![5; 4096]),
+        };
+        assert!(m.handle_event(&mut b, &storage, (bg, bg_spa_ev), 2, true));
+        let bg_tab = b.tab(bg).unwrap();
+        assert_eq!(bg_tab.url, "https://app.example/settings");
+        assert_eq!(bg_tab.favicon.as_deref(), Some(&[5; 4096][..]));
+        assert!(m.pending_effects.is_empty());
+
+        // b) Navigation inter-origines non encore reflétée dans tab.url :
+        //    URL NON adoptée et favicon rejeté.
+        let mut b2 = BrowserState::new_empty_with_id_base(10);
+        let id = b2.open_url_in_new_tab("https://app.example/", 0);
+        let mut m2 = manager_with_reader(id);
+        m2.test_document_urls
+            .insert(id, "https://other.example/".into());
+        let cross_ev = EngineEvent::FaviconChanged {
+            tab: id,
+            url: "https://other.example/".into(),
+            rgba: Some(vec![9; 4096]),
+        };
+        assert!(!m2.handle_event(&mut b2, &storage, (id, cross_ev), 3, true));
+        let tab = b2.tab(id).unwrap();
+        assert_eq!(tab.url, "https://app.example/");
+        assert!(tab.favicon.is_none());
+        assert!(m2.pending_effects.is_empty());
     }
 
     #[test]

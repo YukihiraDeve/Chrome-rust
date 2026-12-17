@@ -2436,10 +2436,11 @@ fn draw_compact_tab(
         } else {
             (rc.width - 16.0) / 2.0
         };
-        tab_icon(
+        tab_icon_alpha(
             p,
             tab,
             r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
+            alpha,
         );
     }
     if !compact {
@@ -2904,19 +2905,28 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
 // ───────────────────────────── Onglets ─────────────────────────────
 
 pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
+    tab_icon_alpha(p, tab, rc, 1.0);
+}
+
+pub(crate) fn tab_icon_alpha(p: &mut Painter, tab: &TabMeta, rc: Rect, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let has_favicon = tab.engine != EngineKind::Native && tab.favicon.is_some();
+    let has_image = tab.engine == EngineKind::Native || has_favicon;
     if tab.engine == EngineKind::Native {
-        p.image(rc, imagine_gpu::ImageId::Mascot);
+        p.image_alpha(rc, imagine_gpu::ImageId::Mascot, a);
+    } else if has_favicon {
+        p.image_alpha(rc, imagine_gpu::ImageId::Favicon(tab.id.0), a);
     } else {
         let m = if tab.monogram.is_empty() {
             "?"
         } else {
             tab.monogram.as_str()
         };
-        p.monogram(rc, m, 9.5);
+        p.monogram_alpha(rc, m, 9.5, a);
     }
     if tab.is_loading {
         let ring = r(rc.x - 2.5, rc.y - 2.5, rc.width + 5.0, rc.height + 5.0);
-        let c = p.pal.accent_bright;
+        let c = p.pal.accent_bright.with_alpha(p.pal.accent_bright.a * a);
         p.push_quad(
             Quad::rounded(
                 ring.x,
@@ -2926,7 +2936,8 @@ pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
                 Color::TRANSPARENT,
                 ring.width / 2.0,
             )
-            .with_border(c, 1.5),
+            .with_border(c, 1.5)
+            .after_images(has_image),
         );
     }
     // Pastille discrète : épinglé / hiberné.
@@ -2938,16 +2949,15 @@ pub(crate) fn tab_icon(p: &mut Painter, tab: &TabMeta, rc: Rect) {
         None
     };
     if let Some(c) = dot {
-        let bg = p.pal.chrome_bg;
-        p.quad(
-            r(rc.x + rc.width - 6.0, rc.y + rc.height - 6.0, 8.0, 8.0),
-            bg,
-            4.0,
+        let bg = p.pal.chrome_bg.with_alpha(p.pal.chrome_bg.a * a);
+        let fg = c.with_alpha(c.a * a);
+        let right = rc.x + rc.width;
+        let bottom = rc.y + rc.height;
+        p.push_quad(
+            Quad::rounded(right - 6.0, bottom - 6.0, 8.0, 8.0, bg, 4.0).after_images(has_image),
         );
-        p.quad(
-            r(rc.x + rc.width - 5.0, rc.y + rc.height - 5.0, 6.0, 6.0),
-            c,
-            3.0,
+        p.push_quad(
+            Quad::rounded(right - 5.0, bottom - 5.0, 6.0, 6.0, fg, 3.0).after_images(has_image),
         );
     }
 }

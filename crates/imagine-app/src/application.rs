@@ -37,8 +37,8 @@ use super::drag::{
     LiveDetachedWindow, ScreenPoint, TabDrop, WindowBounds, HORIZONTAL_REORDER_TOP_SLACK,
 };
 use super::{
-    Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL, SESSION_INTERVAL, TICK_ACTIVE,
-    TICK_IDLE,
+    prune_favicon_textures, Shared, WinState, WindowCommand, WindowContext, MEMORY_INTERVAL,
+    SESSION_INTERVAL, TICK_ACTIVE, TICK_IDLE,
 };
 use crate::compact::IdleMotionGate;
 use crate::tabs::{restore_browser_with_id_base, session_from_browser, TabManager};
@@ -188,6 +188,7 @@ impl App {
             tabs,
             owner: HashMap::new(),
             gpu,
+            favicon_textures: HashMap::new(),
             storage,
             settings,
             shortcuts,
@@ -833,6 +834,7 @@ impl App {
         }
         self.detached_pip = None;
         self.windows.clear();
+        self.sync_favicon_textures();
         self.sync_mascot_texture();
         self.refresh_cursor_monitor_flags();
     }
@@ -911,6 +913,21 @@ impl App {
             }
         } else if shared.gpu.has_image(ImageId::Mascot) {
             shared.gpu.unload_image(ImageId::Mascot);
+        }
+    }
+
+    fn sync_favicon_textures(&mut self) {
+        let Some(shared) = self.shared.as_mut() else {
+            return;
+        };
+        prune_favicon_textures(&mut shared.favicon_textures, &shared.owner, |tab| {
+            shared.gpu.unload_image(ImageId::Favicon(tab.0));
+        });
+        for win in &mut self.windows {
+            if shared.sync_window_favicons(&win.browser) {
+                win.dirty = true;
+                win.window.request_redraw();
+            }
         }
     }
 
@@ -2107,6 +2124,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.tick(el);
         }
         self.poll_drag_cursor(el);
+        self.sync_favicon_textures();
         self.sync_mascot_texture();
         self.exit_if_requested(el);
     }

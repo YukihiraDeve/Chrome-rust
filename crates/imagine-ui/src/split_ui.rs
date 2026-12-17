@@ -10,7 +10,8 @@ use imagine_gpu::{Color, FontWeight, Quad, QuadIcon, TextAlign, TextSpan};
 use crate::draw::{approx_text_width, r, truncate, Painter};
 use crate::layout::{
     clamp_safe, compact_glass_border, compact_glass_fill, draw_padlock, glass_quad, tab_icon,
-    tab_title, FrameOutput, RenderInput, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD, TAB_BAR_H,
+    tab_icon_alpha, tab_title, FrameOutput, RenderInput, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD,
+    TAB_BAR_H,
 };
 use crate::pages;
 use crate::state::{PlatformChrome, SplitDividerDragVisual, UiAction};
@@ -169,7 +170,7 @@ pub(crate) fn draw_group_tab(
             } else {
                 segment.x + 5.0
             };
-            tab_icon(
+            tab_icon_alpha(
                 p,
                 tab,
                 r(
@@ -178,6 +179,7 @@ pub(crate) fn draw_group_tab(
                     14.0,
                     14.0,
                 ),
+                alpha,
             );
         }
         if segment.width >= 42.0 {

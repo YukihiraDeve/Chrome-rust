@@ -603,6 +603,9 @@ pub struct TabMeta {
     pub created_at_ms: u64,
     pub approx_ram_bytes: u64,
     pub monogram: String,
+    /// Pixels RGBA8 droits du favicon 32 × 32, conservés en mémoire seulement.
+    #[serde(skip)]
+    pub favicon: Option<std::sync::Arc<[u8]>>,
     pub snapshot_path: Option<String>,
     pub zoom_factor: f64,
 }
