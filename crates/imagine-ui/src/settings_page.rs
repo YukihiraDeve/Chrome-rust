@@ -18,7 +18,7 @@ use crate::layout::{FrameOutput, RenderInput};
 use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::pages::{
     append_page_view, bookmark_outline, fit_label, inset_x, page_painter, search_field, search_key,
-    small_button, split_page, PAGE_NAV_BREAKPOINT,
+    small_button, split_page, FieldFocus, PAGE_NAV_BREAKPOINT,
 };
 use crate::state::{SettingsSection, UiAction};
 use crate::theme::ThemePalette;
@@ -40,7 +40,7 @@ const SECTIONS: [(SettingsSection, &str, &str, &str); 8] = [
     ),
     (Downloads, "Téléchargements", "Téléchargements", "↓"),
     (Languages, "Langues", "Langues", "◎"),
-    (About, "À propos d'Imagine", "À propos", ""),
+    (About, "À propos d’Imagine", "À propos", ""),
 ];
 const ROW_H: f32 = 60.0;
 const STACKED_ROW_H: f32 = 84.0;
@@ -58,7 +58,7 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
         return;
     }
     let compact = rc.width < PAGE_NAV_BREAKPOINT;
-    let columns = if (210.0..380.0).contains(&rc.width) {
+    let columns = if (210.0..400.0).contains(&rc.width) {
         2
     } else {
         4
@@ -110,13 +110,24 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
             ));
         }
         if y == start {
-            content.label(
-                r(col.x, y, col.width, 32.0),
+            content.text_ex(
+                r(col.x, y, col.width, 26.0),
                 "Aucun paramètre trouvé",
-                14.0,
+                14.5,
+                p.pal.text_primary,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+            );
+            y += 28.0;
+            let hint =
+                "Essayez un autre mot-clé ou sélectionnez une rubrique pour réafficher les réglages.";
+            content.label(
+                r(col.x, y, col.width, 22.0),
+                &fit_label(hint, col.width, 12.5),
+                12.5,
                 p.pal.text_secondary,
             );
-            y += 32.0;
+            y += 24.0;
         }
     }
     let limit = (y + 6.0 - view.y - view.height).max(0.0);
@@ -183,7 +194,7 @@ fn draw_navigation(
         search,
         &input.ui.settings_search,
         "Rechercher un paramètre",
-        input.ui.settings_search_focused,
+        FieldFocus::new(input.ui.settings_search_focused, input.ui),
         "",
     );
     p.hit(search, UiAction::FocusSettingsSearch);
@@ -224,10 +235,16 @@ fn draw_navigation(
             );
             let label = if compact { short } else { name };
             let text = r(row.x + icon_w, row.y, row.width - icon_w - 3.0, row.height);
+            // Une rubrique longue réduit un peu avant d'être coupée.
+            let (fitted, size) = if !compact || fit_label(label, text.width, 12.0) == label {
+                (label.to_string(), 12.0)
+            } else {
+                (fit_label(label, text.width, 11.0), 11.0)
+            };
             p.text_ex(
                 text,
-                label,
-                12.0,
+                &fitted,
+                size,
                 pal.text_primary,
                 if selected {
                     FontWeight::SemiBold
@@ -282,12 +299,12 @@ fn section_icon(
 fn subtitle(section: SettingsSection) -> &'static str {
     match section {
         Appearance => {
-            "Personnalisez l'aspect d'Imagine. Les changements s'appliquent immédiatement."
+            "Personnalisez l’aspect d’Imagine. Les changements s’appliquent immédiatement."
         }
         SearchEngine => {
-            "Choisissez le moteur utilisé dans la barre d'adresse et sur la page Nouvel onglet."
+            "Choisissez le moteur utilisé dans la barre d’adresse et sur la page Nouvel onglet."
         }
-        Privacy => "Contrôlez les données qu'Imagine conserve et ce que les sites peuvent faire.",
+        Privacy => "Contrôlez les données qu’Imagine conserve et ce que les sites peuvent faire.",
         _ => "",
     }
 }
@@ -410,13 +427,13 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 Button("Définir par défaut", UiAction::RequestDefaultBrowser),
             ),
             row(
-                "Ouvrir au démarrage de l'ordinateur",
+                "Ouvrir au démarrage de l’ordinateur",
                 "Imagine se lance avec votre session",
                 Switch(s.launch_at_login, UiAction::ToggleLaunchAtLogin),
             ),
             row(
                 "Au démarrage",
-                "Choisissez ce qu'Imagine ouvre au lancement",
+                "Choisissez ce qu’Imagine ouvre au lancement",
                 Choice(
                     s.startup_behavior.label().into(),
                     UiAction::CycleStartupBehavior,
@@ -448,7 +465,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             row(
                 "Assistant de première utilisation",
                 "",
-                Button("Revoir l'assistant de bienvenue", UiAction::OpenOnboarding),
+                Button("Revoir l’assistant de bienvenue", UiAction::OpenOnboarding),
             ),
         ])],
         SearchEngine => {
@@ -462,7 +479,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 Group::Rows(vec![
                     row(
                         "Moteur par défaut",
-                        "Pour les recherches de la barre d'adresse",
+                        "Pour les recherches de la barre d’adresse",
                         Choice(
                             s.search_engine.label().into(),
                             UiAction::SetSearchEngine(next),
@@ -518,7 +535,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             rows.extend([
                 row(
                     "Taille de la police",
-                    "S'applique aux pages qui ne la fixent pas",
+                    "S’applique aux pages qui ne la fixent pas",
                     Choice(s.font_size.label().into(), UiAction::CycleFontSize),
                 ),
                 row(
@@ -530,7 +547,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                     ),
                 ),
                 Setting::new(
-                    "Couleur d'accent et barre d'outils",
+                    "Couleur d’accent et barre d’outils",
                     format!("Accent actuel : {}", s.accent.label()),
                     Button("Personnaliser", UiAction::OpenCustomize),
                 ),
@@ -560,7 +577,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 ),
                 row(
                     "Cookies tiers",
-                    "Empêche les sites de vous suivre d'un site à l'autre",
+                    "Empêche les sites de vous suivre d’un site à l’autre",
                     Choice(
                         if s.block_third_party_cookies {
                             "Bloqués"
@@ -573,7 +590,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                 ),
                 row(
                     "Navigation sécurisée",
-                    "Avertit avant d'ouvrir un site dangereux",
+                    "Avertit avant d’ouvrir un site dangereux",
                     Choice(s.safe_browsing.label().into(), UiAction::CycleSafeBrowsing),
                 ),
                 row(
@@ -599,13 +616,13 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
                     Value(""),
                 ),
                 row(
-                    "Mots de passe et clés d'accès",
+                    "Mots de passe et clés d’accès",
                     "Gérés par le coffre et le trousseau du système",
                     Button("›", OpenInternalPage(InternalPage::Passwords)),
                 ),
                 row(
                     "Google Password Manager",
-                    "Exportez vos mots de passe Google en CSV puis importez-les",
+                    "Exportez-y un CSV, puis importez-le ici",
                     Buttons([
                         ("Ouvrir Google", UiAction::OpenGooglePasswordManager),
                         ("Importer CSV…", UiAction::ImportPasswordsCsv),
@@ -615,7 +632,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
         ],
         Downloads => vec![Group::Rows(vec![
             row(
-                "Bouton Téléchargements dans la barre d'outils",
+                "Bouton Téléchargements dans la barre d’outils",
                 "",
                 Switch(s.show_downloads_button, UiAction::ToggleDownloadsButton),
             ),
@@ -626,7 +643,7 @@ fn groups<'a>(input: &RenderInput<'a>, section: SettingsSection) -> Vec<Group<'a
             ),
         ])],
         Languages => vec![Group::Rows(vec![row(
-            "Langue d'interface",
+            "Langue d’interface",
             "",
             Value(&s.language),
         )])],
@@ -1342,4 +1359,80 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
         }
     }
     *y += card_h;
+}
+
+#[cfg(test)]
+mod mission_c_tests {
+    use imagine_core::{BrowserState, InternalPage, LayoutMode, MemoryPressure, ResolvedTheme};
+    use imagine_platform::MemorySnapshot;
+
+    use crate::layout::{build_frame, PageData, RenderInput};
+    use crate::state::{PlatformChrome, SettingsSection, UiAction, UiState};
+
+    #[test]
+    fn failed_settings_search_shows_guidance_and_keeps_sections_accessible_at_480x400() {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.settings.layout = LayoutMode::Horizontal;
+        b.settings.classic_tabs_autohide = false;
+        b.navigate_active(InternalPage::Settings.url(), 1);
+        let ui = UiState {
+            settings_search: "introuvable".into(),
+            settings_search_focused: true,
+            ..UiState::default()
+        };
+        for (w, h) in [(480.0, 400.0), (1280.0, 800.0)] {
+            let f = build_frame(&RenderInput {
+                browser: &b,
+                ui: &ui,
+                theme: ResolvedTheme::Light,
+                chrome_translucent_effective: false,
+                platform: PlatformChrome::MacOs,
+                memory: MemorySnapshot {
+                    app_bytes: 0,
+                    web_subprocesses_bytes: 0,
+                    total_bytes: 0,
+                    subprocess_count: 0,
+                    pressure: MemoryPressure::Normal,
+                    metric_name: "test",
+                },
+                reader_doc: None,
+                pane_reader_docs: &[],
+                pane_reader_scrolls: &[],
+                width: w,
+                height: h,
+                resize_inset: 0.0,
+                inline_overlay: true,
+                overlay_opaque: false,
+                floating_separate_layer: false,
+                native_glass_active: false,
+                data: PageData::default(),
+            });
+            assert!(f
+                .main_list
+                .texts
+                .iter()
+                .any(|t| t.text == "Aucun paramètre trouvé"));
+            assert!(
+                f.main_list
+                    .texts
+                    .iter()
+                    .any(|t| t.text.contains("mot-clé") || t.text.contains("rubrique")),
+                "indication absente à {w}x{h}"
+            );
+            for action in [
+                UiAction::FocusSettingsSearch,
+                UiAction::OpenSettingsSection(SettingsSection::General),
+                UiAction::OpenSettingsSection(SettingsSection::Privacy),
+            ] {
+                let hit = f
+                    .hit_boxes
+                    .iter()
+                    .find(|hb| hb.action == action)
+                    .unwrap_or_else(|| panic!("{action:?} absent à {w}x{h}"));
+                let cx = hit.rect.x + hit.rect.width * 0.5;
+                let cy = hit.rect.y + hit.rect.height * 0.5;
+                assert_eq!(f.hit_test_main(cx, cy), Some(action));
+            }
+        }
+    }
 }

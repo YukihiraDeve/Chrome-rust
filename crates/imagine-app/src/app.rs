@@ -23,7 +23,9 @@ use imagine_platform::{
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
 use imagine_ui::{
-    build_frame, BookmarkDragSurface, ContextMenuState, FrameOutput, PlatformChrome, RenderInput,
+    build_frame, counted, handle_context_menu_key, handle_main_menu_key, main_menu_keyboard_active,
+    BookmarkDragSurface, ContextMenuState, FrameOutput, MainMenuContext, MainMenuFocus,
+    MainMenuScrollPanel, MenuKeyOutcome, MenuNavKey, PlatformChrome, RenderInput,
     SplitDividerDragVisual, UiAction, UiState, SPLIT_PANE_PAD,
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
@@ -36,8 +38,8 @@ use crate::compact::{CompactController, CompactPointerInput, CompactTickOutput};
 use crate::ctxmenu;
 use crate::extensions::{ExtensionAction, ExtensionRegistry};
 use crate::shortcuts::{
-    map_edit_event, map_shortcut_event, map_webview_shortcut, primary_modifier, EditCmd,
-    ShortcutCmd,
+    map_edit_event, map_menu_nav_event, map_shortcut_event, map_webview_shortcut, primary_modifier,
+    EditCmd, ShortcutCmd,
 };
 use crate::split_anim::SplitAnimator;
 use crate::tabs::{default_zoom, open_tab, TabManager, TabSideEffect};
@@ -47,6 +49,8 @@ use crate::updater::{StagedUpdate, UpdateWorker};
 mod application;
 #[path = "bookmarks.rs"]
 mod bookmarks;
+#[path = "confirm.rs"]
+mod confirm;
 #[path = "drag.rs"]
 mod drag;
 #[path = "onboarding.rs"]
@@ -83,7 +87,7 @@ impl TitleBarClick {
 
 fn allow_native_shortcut(cmd: &ShortcutCmd, editing: bool, repeat: bool) -> bool {
     match cmd {
-        ShortcutCmd::TogglePip => !(editing || repeat),
+        ShortcutCmd::TogglePip | ShortcutCmd::ToggleMenu => !(editing || repeat),
         ShortcutCmd::ToggleSplitPopover => !repeat,
         _ => true,
     }
@@ -145,10 +149,13 @@ fn update_hover(
     over_main_menu: bool,
 ) -> bool {
     let previous = (ui.active_submenu, ui.open_bookmark_subfolder);
+    let previous_focus = ui.main_menu_focus;
+    let previous_sub_scroll = ui.main_submenu_scroll_y;
     let hover_changed = ui.hovered_action != hover;
     ui.set_hovered_action(hover);
     if !over_main_menu {
         ui.active_submenu = previous.0;
+        ui.main_submenu_scroll_y = previous_sub_scroll;
     }
     if over_parent_folder
         && matches!(
@@ -163,7 +170,46 @@ fn update_hover(
     {
         ui.open_bookmark_subfolder = None;
     }
-    hover_changed || previous != (ui.active_submenu, ui.open_bookmark_subfolder)
+    hover_changed
+        || previous != (ui.active_submenu, ui.open_bookmark_subfolder)
+        || previous_focus != ui.main_menu_focus
+}
+
+fn apply_main_menu_wheel(
+    ui: &mut UiState,
+    panels: &[MainMenuScrollPanel],
+    point: (f32, f32),
+    dy: f32,
+) -> Option<bool> {
+    if !ui.menu_open {
+        return None;
+    }
+    let panel = panels.iter().rfind(|panel| contains(panel.rect, point))?;
+    if panel.submenu.is_none() {
+        let next = (ui.main_menu_scroll_y.clamp(0.0, panel.scroll_limit) - dy)
+            .clamp(0.0, panel.scroll_limit);
+        let changed = next != ui.main_menu_scroll_y;
+        if changed {
+            ui.main_menu_scroll_y = next;
+            ui.active_submenu = None;
+            ui.main_submenu_scroll_y = 0.0;
+            ui.main_menu_focus = None;
+            ui.hovered_action = None;
+        }
+        Some(changed)
+    } else {
+        let next = (ui.main_submenu_scroll_y.clamp(0.0, panel.scroll_limit) - dy)
+            .clamp(0.0, panel.scroll_limit);
+        let changed = next != ui.main_submenu_scroll_y;
+        if changed {
+            ui.main_submenu_scroll_y = next;
+            if matches!(ui.main_menu_focus, Some(MainMenuFocus::Submenu { .. })) {
+                ui.main_menu_focus = None;
+            }
+            ui.hovered_action = None;
+        }
+        Some(changed)
+    }
 }
 
 fn update_tab_zoom(browser: &mut BrowserState, action: &UiAction) -> Option<f64> {
@@ -276,7 +322,8 @@ fn clear_imported_cookies(storage: &Storage) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
+/// Modifie un champ simple. Renvoie `false` si le presse-papiers a refusé la copie.
+fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) -> bool {
     match edit {
         EditCmd::SelectAll => *selected = true,
         EditCmd::Insert(text) => insert_text(field, selected, &text),
@@ -294,14 +341,13 @@ fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
             field.pop();
         }
         EditCmd::Cut => {
-            if imagine_platform::write_clipboard_text(field) {
-                field.clear();
-                *selected = false;
+            if !imagine_platform::write_clipboard_text(field) {
+                return false;
             }
+            field.clear();
+            *selected = false;
         }
-        EditCmd::Copy => {
-            imagine_platform::write_clipboard_text(field);
-        }
+        EditCmd::Copy => return imagine_platform::write_clipboard_text(field),
         EditCmd::DeleteWordBackward => {
             let trimmed = field.trim_end();
             let end = trimmed
@@ -312,6 +358,7 @@ fn edit_text(field: &mut String, selected: &mut bool, edit: EditCmd) {
         EditCmd::Left | EditCmd::Right | EditCmd::Home | EditCmd::End => *selected = false,
         _ => {}
     }
+    true
 }
 
 fn insert_text(field: &mut String, selected: &mut bool, text: &str) {
@@ -521,7 +568,6 @@ struct WinState {
     tab_drop_content: Rect,
     video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
-    select_all_field: bool,
     cursor: (f32, f32),
     /// Windows : le curseur est sur le bord haut de redimensionnement, sans `CursorMoved` client.
     resize_edge_hover: bool,
@@ -549,6 +595,8 @@ struct WinState {
     detected_browsers: Vec<DetectedBrowser>,
     detected_scanned: bool,
     toast_until: Option<Instant>,
+    /// Ouverture de la confirmation d'effacement en attente, pour la garde anti-double-clic.
+    confirmation_opened_at: Option<Instant>,
     bookmark_anim_targets: HashMap<i64, (f32, f32)>,
     bookmark_anim_tick: Option<Instant>,
 }
@@ -725,7 +773,6 @@ impl<'a> WindowContext<'a> {
 
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.win.ui.toast = Some(msg.into());
-        self.win.ui.dock_toast = false;
         self.win.toast_until = Some(Instant::now() + TOAST_DURATION);
         self.win.dirty = true;
     }
@@ -801,6 +848,7 @@ impl<'a> WindowContext<'a> {
                         if matches!(
                             cmd,
                             ShortcutCmd::OpenOmnibox
+                                | ShortcutCmd::ToggleMenu
                                 | ShortcutCmd::FindInPage
                                 | ShortcutCmd::NewTab
                                 | ShortcutCmd::OpenHistory
@@ -932,7 +980,7 @@ impl<'a> WindowContext<'a> {
                     self.show_toast(if success {
                         format!("Téléchargé : {name}")
                     } else {
-                        "Téléchargement échoué".to_string()
+                        format!("Échec du téléchargement : {name}")
                     });
                 }
             }
@@ -1007,7 +1055,6 @@ impl<'a> WindowContext<'a> {
 
     fn show_pip_toast(&mut self, message: &'static str) {
         self.show_toast(message);
-        self.win.ui.dock_toast = true;
     }
 
     fn detached_pip_tab(&self) -> Option<TabId> {
@@ -1035,7 +1082,7 @@ impl<'a> WindowContext<'a> {
                     self.win.pip_drag = None;
                     if self.win.browser.active_tab == Some(tab) {
                         self.show_pip_toast(
-                            "Incrustation vidéo active — changez d'onglet pour la garder affichée",
+                            "Incrustation vidéo active — changez d’onglet pour la garder affichée",
                         );
                     }
                 }
@@ -1667,7 +1714,6 @@ impl<'a> WindowContext<'a> {
         if self.win.toast_until.is_some_and(|t| now >= t) {
             self.win.toast_until = None;
             self.win.ui.toast = None;
-            self.win.ui.dock_toast = false;
             self.win.dirty = true;
         }
 
@@ -1964,6 +2010,7 @@ impl<'a> WindowContext<'a> {
                     });
                 if self.scroll_password_picker(point, dy)
                     || self.scroll_bookmark_dropdown(point, dy)
+                    || self.scroll_main_menu(point, dy)
                 {
                     self.win.window.request_redraw();
                     return;
@@ -2122,6 +2169,13 @@ impl<'a> WindowContext<'a> {
 
     fn on_left_press(&mut self) {
         let previous_title_click = self.win.title_bar_click.take();
+        if confirm::absorbs_click(
+            &self.win.ui,
+            self.win.confirmation_opened_at,
+            Instant::now(),
+        ) {
+            return;
+        }
         if self.shared.native_url_drag.is_some() {
             return;
         }
@@ -2221,6 +2275,7 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.move_bookmarks_menu_open = false;
                 self.win.ui.bookmarks_search_focused = false;
                 self.win.ui.settings_search_focused = false;
+                self.win.ui.history_search_focused = false;
                 self.win.dirty = true;
                 return;
             }
@@ -2299,7 +2354,10 @@ impl<'a> WindowContext<'a> {
 
     /// Clic droit sur la fenêtre principale : menu contextuel selon la zone survolée.
     fn on_right_click(&mut self, other_windows: &[(u32, String)]) {
-        if self.win.ui.content_fullscreen || self.win.ui.onboarding.is_some() {
+        if self.win.ui.content_fullscreen
+            || self.win.ui.onboarding.is_some()
+            || self.modal_under_cursor()
+        {
             return;
         }
         imagine_platform::focus_chrome(&self.win.window);
@@ -2513,6 +2571,9 @@ impl<'a> WindowContext<'a> {
                     .as_ref()
                     .and_then(|f| f.hit_test_overlay(x, y));
                 if button == MouseButton::Right {
+                    if self.win.ui.pending_confirmation.is_some() {
+                        return;
+                    }
                     if let Some(rect) = self
                         .win
                         .last_frame
@@ -2523,6 +2584,13 @@ impl<'a> WindowContext<'a> {
                         let items = self.context_items(hit, point, &[]);
                         self.open_context_menu(point, items);
                     }
+                } else if confirm::absorbs_click(
+                    &self.win.ui,
+                    self.win.confirmation_opened_at,
+                    Instant::now(),
+                ) {
+                    // Second clic d'un double-clic : ni « Effacer » ni le voile ne le reçoivent.
+                    return;
                 } else if let Some(action) = hit {
                     self.dispatch(action);
                 } else {
@@ -2549,8 +2617,10 @@ impl<'a> WindowContext<'a> {
                     let (x, y) = self.win.overlay_cursor;
                     let point = (rect.x + x, rect.y + y);
                     let dy = scroll_delta(delta, o.scale);
-                    if !self.scroll_password_picker(point, dy) {
-                        self.scroll_bookmark_dropdown(point, dy);
+                    if !self.scroll_password_picker(point, dy)
+                        && !self.scroll_bookmark_dropdown(point, dy)
+                    {
+                        self.scroll_main_menu(point, dy);
                     }
                 }
             }
@@ -2654,6 +2724,22 @@ impl<'a> WindowContext<'a> {
         true
     }
 
+    fn scroll_main_menu(&mut self, point: (f32, f32), dy: f32) -> bool {
+        let Some(panels) = self
+            .win
+            .last_frame
+            .as_ref()
+            .map(|frame| frame.main_menu_panels.as_slice())
+        else {
+            return false;
+        };
+        let Some(changed) = apply_main_menu_wheel(&mut self.win.ui, panels, point, dy) else {
+            return false;
+        };
+        self.win.dirty |= changed;
+        true
+    }
+
     fn dismiss_popups(&mut self) {
         if self.save_bookmark_popover() {
             self.win.close_popups();
@@ -2671,6 +2757,9 @@ impl<'a> WindowContext<'a> {
         ui.add_bookmark_modal_open = false;
         ui.new_folder_modal_open = false;
         ui.move_bookmarks_menu_open = false;
+        ui.close_add_shortcut();
+        ui.close_add_password();
+        ui.close_confirmation();
     }
 
     // ---------- Clavier ----------
@@ -2691,16 +2780,10 @@ impl<'a> WindowContext<'a> {
             }
             return;
         }
-        let editing = self.win.ui.omnibox_open
-            || self.win.ui.add_shortcut_open
-            || self.win.ui.add_password_open
-            || self.win.ui.find_open
-            || self.win.ui.history_search_focused
-            || self.win.ui.bookmark_popover.is_some()
-            || self.win.ui.settings_search_focused
-            || self.win.ui.bookmarks_search_focused
-            || self.win.ui.add_bookmark_modal_open
-            || self.win.ui.new_folder_modal_open;
+        if self.handle_confirmation_key(event) || self.handle_context_menu_nav(event) {
+            return;
+        }
+        let editing = self.win.ui.omnibox_open || self.win.ui.active_text_field().is_some();
         let edit_cmd = map_edit_event(event, self.win.modifiers);
         if editing {
             // Copier / coller / couper / tout sélectionner passent AVANT les raccourcis globaux.
@@ -2710,7 +2793,8 @@ impl<'a> WindowContext<'a> {
                 self.apply_edit(e);
                 return;
             }
-        } else if self.active_page() == Some(InternalPage::Bookmarks)
+        } else if !main_menu_keyboard_active(&self.win.ui)
+            && self.active_page() == Some(InternalPage::Bookmarks)
             && !self.win.ui.bookmarks_selected_ids.is_empty()
         {
             match edit_cmd {
@@ -2735,7 +2819,7 @@ impl<'a> WindowContext<'a> {
             if let Some(url) = url {
                 let ok = imagine_platform::write_clipboard_text(&url);
                 self.show_toast(if ok {
-                    "URL copiée"
+                    "Adresse copiée"
                 } else {
                     "Copie indisponible"
                 });
@@ -2763,38 +2847,138 @@ impl<'a> WindowContext<'a> {
                 return;
             }
         }
+        if main_menu_keyboard_active(&self.win.ui) {
+            if let Some(nav) = map_menu_nav_event(event, self.win.modifiers) {
+                self.handle_menu_nav(nav);
+            }
+            return;
+        }
         let Some(edit) = translated.or(edit_cmd) else {
             return;
         };
         self.apply_edit(edit);
     }
 
+    /// Un menu contextuel ouvert reçoit les flèches, Entrée et Échap avant les champs de saisie.
+    fn handle_context_menu_nav(&mut self, event: &KeyEvent) -> bool {
+        if self.win.ui.context_menu.is_none() {
+            return false;
+        }
+        let Some(key) = map_menu_nav_event(event, self.win.modifiers) else {
+            return false;
+        };
+        match handle_context_menu_key(&mut self.win.ui, key) {
+            MenuKeyOutcome::Ignored => {}
+            MenuKeyOutcome::Updated => self.win.dirty = true,
+            outcome => {
+                // Le surlignage ne doit pas survivre au menu sur un bouton de même action.
+                self.win.ui.hovered_action = None;
+                self.dispatch(match outcome {
+                    MenuKeyOutcome::Trigger(action) => action,
+                    _ => UiAction::CloseContextMenu,
+                });
+            }
+        }
+        true
+    }
+
+    fn handle_menu_nav(&mut self, key: MenuNavKey) {
+        let size = self.win.window.inner_size();
+        let scale = self.win.window.scale_factor();
+        let (width, height) = if size.width > 0 && size.height > 0 {
+            (
+                (f64::from(size.width) / scale) as f32,
+                (f64::from(size.height) / scale) as f32,
+            )
+        } else {
+            (1280.0, 800.0)
+        };
+        let ctx = MainMenuContext {
+            browser: &self.win.browser,
+            bookmark_folders: &self.shared.bookmark_folders,
+            platform: PlatformChrome::current(),
+            width,
+            height,
+            overlay_opaque: self.win.overlay_opaque,
+            main_panel: self.win.last_frame.as_ref().and_then(|f| f.main_menu_rect),
+        };
+        match handle_main_menu_key(&ctx, &mut self.win.ui, key) {
+            MenuKeyOutcome::Ignored => {}
+            MenuKeyOutcome::Updated => self.win.dirty = true,
+            MenuKeyOutcome::CloseMenu => self.win.close_popups(),
+            MenuKeyOutcome::Trigger(action) => self.dispatch(action),
+        }
+    }
+
     fn apply_edit(&mut self, edit: EditCmd) {
-        if self.win.ui.bookmark_popover.is_some()
-            || self.win.ui.add_bookmark_modal_open
-            || self.win.ui.new_folder_modal_open
-        {
-            self.on_bookmark_edit(edit);
-        } else if self.win.ui.add_password_open {
-            self.on_add_password_edit(edit);
-        } else if self.win.ui.add_shortcut_open {
-            self.on_add_shortcut_edit(edit);
-        } else if self.win.ui.omnibox_open {
+        if self.win.ui.omnibox_open && !self.win.ui.form_open() {
             self.on_omnibox_edit(edit);
-        } else if self.win.ui.find_open {
-            self.on_find_edit(edit);
-        } else if self.win.ui.history_search_focused {
-            self.on_history_search_edit(edit);
-        } else if self.win.ui.settings_search_focused || self.win.ui.bookmarks_search_focused {
-            let ui = &mut self.win.ui;
-            let search = if ui.settings_search_focused {
-                &mut ui.settings_search
-            } else {
-                &mut ui.bookmarks_search
-            };
-            edit_text(search, &mut self.win.select_all_field, edit);
-            ui.page_scroll_y = 0.0;
-            self.win.dirty = true;
+            return;
+        }
+        match edit {
+            EditCmd::Submit | EditCmd::ShiftSubmit => self.submit_field(edit),
+            EditCmd::Complete => self.win.ui.move_form_focus(self.win.modifiers.shift_key()),
+            edit => self.edit_active_field(edit),
+        }
+        self.win.dirty = true;
+    }
+
+    /// Entrée valide un formulaire ou passe au résultat suivant ; les recherches des pages
+    /// filtrent pendant la frappe et n'ont rien à valider.
+    fn submit_field(&mut self, edit: EditCmd) {
+        let ui = &self.win.ui;
+        let action = if ui.bookmark_popover.is_some() {
+            UiAction::CloseBookmarkPopover
+        } else if ui.add_bookmark_modal_open {
+            UiAction::SubmitAddBookmarkModal
+        } else if ui.new_folder_modal_open {
+            UiAction::SubmitNewFolderModal
+        } else if ui.add_password_open {
+            UiAction::SubmitAddPassword
+        } else if ui.add_shortcut_open {
+            UiAction::SubmitAddShortcut
+        } else if ui.find_open && edit == EditCmd::ShiftSubmit {
+            UiAction::FindPrev
+        } else if ui.find_open {
+            UiAction::FindNext
+        } else {
+            return;
+        };
+        self.dispatch(action);
+    }
+
+    /// Même édition pour tous les champs simples : saisie, collage, tout sélectionner, copier
+    /// et couper (annoncés), effacement d'un mot.
+    fn edit_active_field(&mut self, edit: EditCmd) {
+        let copied = match edit {
+            EditCmd::Copy => Some("Copié"),
+            EditCmd::Cut => Some("Coupé"),
+            _ => None,
+        };
+        let mut selected = self.win.ui.field_all_selected;
+        let Some(field) = self.win.ui.active_text_field() else {
+            return;
+        };
+        if copied.is_some() && field.is_empty() {
+            return;
+        }
+        let before = field.clone();
+        let ok = edit_text(field, &mut selected, edit);
+        let changed = *field != before;
+        self.win.ui.field_all_selected = selected;
+        if let Some(message) = copied {
+            self.show_toast(if ok { message } else { "Copie indisponible" });
+        }
+        if !changed || self.win.ui.form_open() {
+            return;
+        }
+        if self.win.ui.find_open {
+            self.find_query_changed();
+        } else {
+            self.win.ui.page_scroll_y = 0.0;
+            if self.win.ui.history_search_focused {
+                self.refresh_page_data();
+            }
         }
     }
 
@@ -2802,8 +2986,27 @@ impl<'a> WindowContext<'a> {
         if self.win.ui.onboarding.is_some() && cmd != ShortcutCmd::Quit {
             return;
         }
+        if self.win.ui.pending_confirmation.is_some() {
+            // Une page Web peut encore transmettre ses raccourcis pendant la confirmation.
+            match cmd {
+                ShortcutCmd::Quit => self.dispatch(UiAction::QuitApp),
+                ShortcutCmd::Escape | ShortcutCmd::DismissPopups => {
+                    self.dispatch(UiAction::CancelConfirmation)
+                }
+                _ => {}
+            }
+            return;
+        }
         let action = match cmd {
             ShortcutCmd::OpenOmnibox => UiAction::OpenOmnibox,
+            ShortcutCmd::ToggleMenu => {
+                let opening = !self.win.ui.menu_open;
+                self.dispatch(UiAction::ToggleMenu);
+                if opening && main_menu_keyboard_active(&self.win.ui) {
+                    self.handle_menu_nav(MenuNavKey::Home);
+                }
+                return;
+            }
             ShortcutCmd::NewTab => UiAction::NewTab,
             ShortcutCmd::NewWindow => UiAction::NewWindow,
             ShortcutCmd::CloseTab => match self.win.browser.active_tab {
@@ -2948,20 +3151,22 @@ impl<'a> WindowContext<'a> {
                     self.dispatch(UiAction::CloseFindInPage);
                 } else if self.win.ui.pending_password.is_some() {
                     self.win.ui.pending_password = None;
+                } else if main_menu_keyboard_active(&self.win.ui) {
+                    self.handle_menu_nav(MenuNavKey::Escape);
                 } else if self.win.wants_overlay() {
                     self.win.close_popups();
                 } else if self.win.ui.move_bookmarks_menu_open {
                     self.win.ui.move_bookmarks_menu_open = false;
-                } else if self.win.ui.settings_search_focused {
+                } else if let Some(search) = self.win.ui.active_text_field() {
+                    // Il ne reste ici que la recherche d'une page : Échap l'efface et la quitte.
+                    search.clear();
                     self.win.ui.settings_search_focused = false;
-                    self.win.ui.settings_search.clear();
-                    self.win.ui.page_scroll_y = 0.0;
-                } else if self.win.ui.bookmarks_search_focused {
                     self.win.ui.bookmarks_search_focused = false;
-                    self.win.ui.bookmarks_search.clear();
-                    self.win.ui.page_scroll_y = 0.0;
-                } else if self.win.ui.history_search_focused {
                     self.win.ui.history_search_focused = false;
+                    self.win.ui.page_scroll_y = 0.0;
+                    self.refresh_page_data();
+                } else if self.win.ui.customize_open {
+                    self.dispatch(UiAction::CloseCustomize);
                 } else if self.win.tabs_reveal_mode()
                     && self.win.ui.compact_tabs_revealed
                     && !self.win.tabs_reveal_pinned()
@@ -2990,47 +3195,9 @@ impl<'a> WindowContext<'a> {
                     .with_active(&self.win.browser, |r| r.set_zoom(zoom));
             }
             if !self.win.ui.menu_open {
-                self.show_toast(format!("Zoom {}%", (zoom * 100.0).round()));
+                self.show_toast(format!("Zoom {} %", (zoom * 100.0).round()));
             }
         }
-    }
-
-    fn on_bookmark_edit(&mut self, edit: EditCmd) {
-        let ui = &mut self.win.ui;
-        if let Some(popover) = ui.bookmark_popover.as_mut() {
-            if edit == EditCmd::Submit {
-                self.dispatch(UiAction::CloseBookmarkPopover);
-                return;
-            }
-            edit_text(&mut popover.title, &mut self.win.select_all_field, edit);
-        } else if ui.add_bookmark_modal_open {
-            match edit {
-                EditCmd::Complete => {
-                    ui.add_bookmark_field = 1 - ui.add_bookmark_field;
-                    self.win.select_all_field = false;
-                }
-                EditCmd::Submit => self.dispatch(UiAction::SubmitAddBookmarkModal),
-                edit if ui.add_bookmark_field == 0 => edit_text(
-                    &mut ui.add_bookmark_title,
-                    &mut self.win.select_all_field,
-                    edit,
-                ),
-                edit => edit_text(
-                    &mut ui.add_bookmark_url,
-                    &mut self.win.select_all_field,
-                    edit,
-                ),
-            }
-        } else if edit == EditCmd::Submit {
-            self.dispatch(UiAction::SubmitNewFolderModal);
-        } else {
-            edit_text(
-                &mut ui.new_folder_name,
-                &mut self.win.select_all_field,
-                edit,
-            );
-        }
-        self.win.dirty = true;
     }
 
     fn on_omnibox_edit(&mut self, edit: EditCmd) {
@@ -3086,68 +3253,6 @@ impl<'a> WindowContext<'a> {
         self.win.dirty = true;
     }
 
-    fn on_add_shortcut_edit(&mut self, edit: EditCmd) {
-        match edit {
-            EditCmd::Submit | EditCmd::ShiftSubmit => {
-                self.dispatch(UiAction::SubmitAddShortcut);
-                return;
-            }
-            EditCmd::Complete => {
-                self.win.ui.add_shortcut_focus_url = !self.win.ui.add_shortcut_focus_url
-            }
-            EditCmd::Copy => {
-                let t = if self.win.ui.add_shortcut_focus_url {
-                    self.win.ui.add_shortcut_url.clone()
-                } else {
-                    self.win.ui.add_shortcut_title.clone()
-                };
-                let ok = imagine_platform::write_clipboard_text(&t);
-                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
-            }
-            EditCmd::Backspace => self.win.ui.add_shortcut_backspace(),
-            EditCmd::Insert(s) => self.win.ui.add_shortcut_insert(&s),
-            EditCmd::Paste => {
-                if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win
-                        .ui
-                        .add_shortcut_insert(&t.replace(['\r', '\n'], " "));
-                }
-            }
-            _ => {}
-        }
-        self.win.dirty = true;
-    }
-
-    fn on_add_password_edit(&mut self, edit: EditCmd) {
-        match edit {
-            EditCmd::Submit | EditCmd::ShiftSubmit => {
-                self.dispatch(UiAction::SubmitAddPassword);
-                return;
-            }
-            EditCmd::Complete | EditCmd::Down => self.win.ui.add_password_next_field(),
-            EditCmd::Copy => {
-                let t = match self.win.ui.add_password_field {
-                    0 => self.win.ui.add_password_origin.clone(),
-                    1 => self.win.ui.add_password_user.clone(),
-                    _ => self.win.ui.add_password_secret.clone(),
-                };
-                let ok = imagine_platform::write_clipboard_text(&t);
-                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
-            }
-            EditCmd::Backspace => self.win.ui.add_password_backspace(),
-            EditCmd::Insert(s) => self.win.ui.add_password_insert(&s),
-            EditCmd::Paste => {
-                if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win
-                        .ui
-                        .add_password_insert(&t.replace(['\r', '\n'], " "));
-                }
-            }
-            _ => {}
-        }
-        self.win.dirty = true;
-    }
-
     fn find_query_changed(&mut self) {
         self.win.ui.find_results = None;
         if self.win.ui.find_query.is_empty() {
@@ -3163,65 +3268,6 @@ impl<'a> WindowContext<'a> {
         // `window.find()` peut rendre le focus natif à la WebView.
         imagine_platform::focus_chrome(&self.win.window);
         self.win.focus_chrome_pending = true;
-    }
-
-    fn on_find_edit(&mut self, edit: EditCmd) {
-        match edit {
-            EditCmd::Submit => self.dispatch(UiAction::FindNext),
-            EditCmd::ShiftSubmit => self.dispatch(UiAction::FindPrev),
-            EditCmd::Backspace => {
-                self.win.ui.find_backspace();
-                self.find_query_changed();
-            }
-            EditCmd::Insert(s) => {
-                self.win.ui.find_insert(&s);
-                self.find_query_changed();
-            }
-            EditCmd::Copy => {
-                let ok = imagine_platform::write_clipboard_text(&self.win.ui.find_query);
-                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
-            }
-            EditCmd::Cut => {
-                let ok = imagine_platform::write_clipboard_text(&self.win.ui.find_query);
-                self.win.ui.find_clear();
-                self.find_query_changed();
-                self.show_toast(if ok { "Coupé" } else { "Copie indisponible" });
-            }
-            EditCmd::DeleteWordBackward => {
-                self.win.ui.find_delete_word_backward();
-                self.find_query_changed();
-            }
-            EditCmd::Paste => {
-                if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win.ui.find_insert(&t.replace(['\r', '\n'], " "));
-                    self.find_query_changed();
-                }
-            }
-            _ => {}
-        }
-        self.win.dirty = true;
-    }
-
-    fn on_history_search_edit(&mut self, edit: EditCmd) {
-        match edit {
-            EditCmd::Submit | EditCmd::ShiftSubmit => self.win.ui.history_search_focused = false,
-            EditCmd::Backspace => self.win.ui.history_search_backspace(),
-            EditCmd::Copy => {
-                let ok = imagine_platform::write_clipboard_text(&self.win.ui.history_search);
-                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
-            }
-            EditCmd::Insert(s) => self.win.ui.history_search_insert(&s),
-            EditCmd::Paste => {
-                if let Some(t) = imagine_platform::read_clipboard_text() {
-                    self.win
-                        .ui
-                        .history_search_insert(&t.replace(['\r', '\n'], " "));
-                }
-            }
-            _ => {}
-        }
-        self.win.ui.page_scroll_y = 0.0;
-        self.refresh_page_data();
     }
 
     // ---------- Actions ----------
@@ -3383,7 +3429,8 @@ impl<'a> WindowContext<'a> {
 
     fn dispatch(&mut self, action: UiAction) {
         if action != UiAction::NoOp {
-            self.win.select_all_field = false;
+            self.win.ui.field_all_selected = false;
+            self.win.ui.dialog_confirm_focused = false;
         }
         if matches!(
             action,
@@ -3452,8 +3499,7 @@ impl<'a> WindowContext<'a> {
             }
         }
         if self.win.ui.menu_open && !keep_menu {
-            self.win.ui.menu_open = false;
-            self.win.ui.active_submenu = None;
+            self.win.ui.close_main_menu();
             self.win.ui.hovered_action = None;
         }
         if self.win.ui.open_bookmark_folder.is_some() && !keep_folder {
@@ -3748,6 +3794,14 @@ impl<'a> WindowContext<'a> {
                 if self.win.browser.add_shortcut(&t, &u).is_some() {
                     self.save_shortcuts();
                     self.win.ui.close_add_shortcut();
+                    self.show_toast("Raccourci ajouté");
+                } else {
+                    let valid = matches!(classify_input(&u), InputIntent::DirectUrl(_));
+                    self.show_toast(if valid {
+                        "Ce raccourci existe déjà"
+                    } else {
+                        "Saisissez une adresse Web valide"
+                    });
                 }
             }
             UiAction::CancelAddShortcut => self.win.ui.close_add_shortcut(),
@@ -3756,6 +3810,7 @@ impl<'a> WindowContext<'a> {
             UiAction::RemoveShortcut(id) => {
                 if self.win.browser.remove_shortcut(&id) {
                     self.save_shortcuts();
+                    self.show_toast("Raccourci supprimé");
                 }
             }
             UiAction::ToggleLayout => {
@@ -3766,6 +3821,10 @@ impl<'a> WindowContext<'a> {
                 let open = !self.win.ui.menu_open;
                 self.win.close_popups();
                 self.win.ui.menu_open = open;
+                if open {
+                    imagine_platform::focus_chrome(&self.win.window);
+                    self.win.focus_chrome_pending = true;
+                }
             }
             UiAction::CycleTheme => {
                 self.win.browser.cycle_theme();
@@ -3786,7 +3845,7 @@ impl<'a> WindowContext<'a> {
                 }
             }
             UiAction::ToggleReaderMode => {
-                self.win.ui.menu_open = false;
+                self.win.ui.close_main_menu();
                 let Some(meta) = self.win.browser.active_tab_meta() else {
                     return;
                 };
@@ -3899,7 +3958,9 @@ impl<'a> WindowContext<'a> {
                 if self.win.active_bookmarked {
                     if let Some(tab) = self.win.browser.active_tab_meta() {
                         let result = self.shared.storage.remove_bookmark_by_url(&tab.url);
-                        self.bookmark_result(result);
+                        if self.bookmark_result(result) {
+                            self.show_toast("Favori supprimé");
+                        }
                     }
                 } else {
                     self.open_bookmark_popover(now);
@@ -3917,20 +3978,28 @@ impl<'a> WindowContext<'a> {
             UiAction::DeleteBookmark(id) => {
                 self.win.ui.hovered_action = None;
                 let result = self.shared.storage.remove_bookmark(id);
-                self.bookmark_result(result);
+                if self.bookmark_result(result) {
+                    self.show_toast("Favori supprimé");
+                }
             }
             UiAction::DeleteHistoryEntry(id) => {
-                self.shared.history_changed |= self
-                    .shared
-                    .storage
-                    .delete_history_entry(id)
-                    .unwrap_or(false);
-            }
-            UiAction::ClearHistory => {
-                if self.shared.storage.clear_history().is_ok() {
-                    self.shared.history_changed = true;
-                    self.show_toast("Historique effacé");
+                match self.shared.storage.delete_history_entry(id) {
+                    Ok(deleted) => self.shared.history_changed |= deleted,
+                    Err(e) => {
+                        tracing::warn!("suppression d’une entrée d’historique : {e}");
+                        self.show_toast("Impossible de modifier l’historique");
+                    }
                 }
+            }
+            UiAction::ClearHistory
+            | UiAction::ClearBrowsingData
+            | UiAction::DeletePassword(_)
+            | UiAction::DeleteSelectedBookmarks
+            | UiAction::DeleteBookmarkFolder(_) => self.request_deletion(&action),
+            UiAction::ConfirmPendingAction => self.run_confirmed_deletion(),
+            UiAction::CancelConfirmation => {
+                self.win.confirmation_opened_at = None;
+                self.win.ui.close_confirmation();
             }
             UiAction::FocusHistorySearch => self.win.ui.history_search_focused = true,
             UiAction::SavePendingPassword => {
@@ -3953,7 +4022,7 @@ impl<'a> WindowContext<'a> {
                         }
                         Err(e) => {
                             tracing::warn!("enregistrement du mot de passe : {e}");
-                            self.show_toast("Échec de l'enregistrement");
+                            self.show_toast("Impossible d’enregistrer le mot de passe");
                         }
                     }
                 }
@@ -3998,19 +4067,6 @@ impl<'a> WindowContext<'a> {
                 } else {
                     "Copie indisponible"
                 });
-            }
-            UiAction::DeletePassword(id) => {
-                let _ = self.shared.storage.delete_password(id);
-                if self
-                    .win
-                    .ui
-                    .revealed_password
-                    .as_ref()
-                    .is_some_and(|(rid, _)| *rid == id)
-                {
-                    self.win.ui.revealed_password = None;
-                }
-                self.show_toast("Mot de passe supprimé");
             }
             UiAction::OpenAddPassword => {
                 let origin = self
@@ -4172,15 +4228,14 @@ impl<'a> WindowContext<'a> {
                 self.open_url_in_new_tab("https://passwords.google.com/options", now);
                 self.win.ui.page_scroll_y = 0.0;
                 self.show_toast("Exportez en CSV sur Google, puis cliquez sur Importer CSV");
-                self.win.ui.dock_toast = true;
             }
             UiAction::ImportPasswordsCsv => self.import_passwords_csv(now),
             UiAction::ImportCookiesFile => self.import_cookies_file(),
             UiAction::ImportBookmarksHtml => self.import_bookmarks_html(),
             UiAction::OpenOnboarding => {
                 if let Err(e) = self.open_onboarding() {
-                    tracing::warn!("chargement de l'assistant : {e}");
-                    self.show_toast("Impossible d’ouvrir l’assistant de bienvenue.");
+                    tracing::warn!("chargement de l’assistant : {e}");
+                    self.show_toast("Impossible d’ouvrir l’assistant de bienvenue");
                 }
             }
             UiAction::OnboardingNext | UiAction::OnboardingBack | UiAction::OnboardingSkip => {
@@ -4306,7 +4361,6 @@ impl<'a> WindowContext<'a> {
             | UiAction::ToggleRestoreTabs => self.update_preferences(action),
             UiAction::DragChromeOpacitySlider => {}
             UiAction::GoHome => self.navigate_active(InternalPage::NewTab.url()),
-            UiAction::ClearBrowsingData => self.clear_browsing_data(),
             UiAction::FocusSettingsSearch => self.win.ui.settings_search_focused = true,
             UiAction::CloseBookmarkPopover => {
                 self.save_bookmark_popover();
@@ -4366,15 +4420,6 @@ impl<'a> WindowContext<'a> {
                 let urls = self.selected_bookmark_urls().join("\n");
                 self.dispatch_inner(UiAction::CopyText(urls));
             }
-            UiAction::DeleteSelectedBookmarks => {
-                let result = self
-                    .shared
-                    .storage
-                    .delete_bookmarks(&self.win.ui.bookmarks_selected_ids);
-                if self.bookmark_result(result) {
-                    self.clear_bookmark_selection();
-                }
-            }
             UiAction::ToggleMoveBookmarksMenu => {
                 self.win.ui.move_bookmarks_menu_open = !self.win.ui.move_bookmarks_menu_open;
                 if self.win.ui.move_bookmarks_menu_open {
@@ -4397,10 +4442,6 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::CancelNewFolderModal => self.win.ui.new_folder_modal_open = false,
             UiAction::SubmitNewFolderModal => self.submit_new_folder(now),
-            UiAction::DeleteBookmarkFolder(id) => {
-                let result = self.shared.storage.delete_bookmark_folder(id);
-                self.bookmark_result(result);
-            }
             UiAction::OpenBookmarkFolderInManager(id) => {
                 self.dispatch_inner(UiAction::OpenInternalPage(InternalPage::Bookmarks));
                 self.select_bookmark_folder(id);
@@ -4444,33 +4485,33 @@ impl<'a> WindowContext<'a> {
                     "Barre de favoris : {}",
                     self.win.browser.settings.bookmarks_bar_mode.label()
                 ));
-                self.win.ui.dock_toast = true;
             }
         }
     }
 
-    fn clear_browsing_data(&mut self) {
-        let history = self.shared.storage.clear_history();
+    /// Efface tout ce qui peut l'être et journalise chaque échec ; `Err` porte le premier.
+    fn clear_browsing_data(&mut self) -> Result<(), String> {
+        let history = confirm::erase(
+            &self.shared.storage,
+            &imagine_ui::PendingConfirmation::ClearBrowsingData,
+        );
         let cookies = clear_imported_cookies(&self.shared.storage);
         let web_data = self.shared.tabs.clear_browsing_data(&self.win.window);
         self.shared.history_changed |= history.is_ok();
         self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
 
-        let errors = [
+        let errors: Vec<String> = [
             history.err().map(|e| e.to_string()),
             cookies.err().map(|e| e.to_string()),
             web_data.err().map(|e| e.to_string()),
-        ];
-        for error in errors.iter().flatten() {
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        for error in &errors {
             tracing::warn!("effacement des données de navigation : {error}");
         }
-        let message = if errors.iter().all(Option::is_none) {
-            "Données de navigation effacées"
-        } else {
-            "Certaines données de navigation n’ont pas pu être effacées"
-        };
-        self.show_toast(message);
-        self.win.ui.dock_toast = true;
+        errors.into_iter().next().map_or(Ok(()), Err)
     }
 
     fn autofill(&mut self, id: i64) {
@@ -4498,8 +4539,15 @@ impl<'a> WindowContext<'a> {
     fn finish_import(&mut self, rep: ImportReport) {
         self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
         self.show_toast(format!(
-            "Import {} : {} historiques, {} favoris, {} mots de passe",
-            rep.source_label, rep.history_imported, rep.bookmarks_imported, rep.passwords_imported
+            "Import {} : {}, {}, {}",
+            rep.source_label,
+            counted(
+                rep.history_imported,
+                "page d’historique",
+                "pages d’historique"
+            ),
+            counted(rep.bookmarks_imported, "favori", "favoris"),
+            counted(rep.passwords_imported, "mot de passe", "mots de passe"),
         ));
         self.shared.last_import_report = Some(rep);
     }
@@ -4508,7 +4556,7 @@ impl<'a> WindowContext<'a> {
         match pick_import_file(title, exts) {
             Ok(contents) => contents,
             Err(e) => {
-                tracing::warn!("lecture du fichier d'import : {e}");
+                tracing::warn!("lecture du fichier d’import : {e}");
                 self.show_toast("Lecture du fichier impossible");
                 None
             }
@@ -4529,7 +4577,7 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: 0,
                     warnings: Vec::new(),
                 });
-                self.show_toast(format!("{n} mot(s) de passe importé(s)"));
+                self.show_toast(counted(n, "mot de passe importé", "mots de passe importés"));
             }
             Err(e) => {
                 tracing::warn!("import CSV : {e}");
@@ -4553,7 +4601,7 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: n,
                     warnings: Vec::new(),
                 });
-                self.show_toast(format!("{n} cookie(s) importé(s)"));
+                self.show_toast(counted(n, "cookie importé", "cookies importés"));
             }
             Err(e) => {
                 tracing::warn!("import cookies : {e}");
@@ -4573,7 +4621,7 @@ impl<'a> WindowContext<'a> {
             .unwrap_or_default();
         let origin = origin_of(&url);
         if origin.is_empty() {
-            self.show_toast("Ouvrez d'abord un site web");
+            self.show_toast("Ouvrez d’abord un site Web");
             return;
         }
         match imagine_platform::os_vault_lookup(&url) {
@@ -4603,7 +4651,7 @@ impl<'a> WindowContext<'a> {
         let name = imagine_platform::os_vault_name();
         match imagine_platform::os_vault_list_all() {
             Ok(list) if list.is_empty() => {
-                self.show_toast("Utilisez « Clé » sur un site ou l'import CSV Apple Passwords");
+                self.show_toast("Utilisez « Clé » sur un site ou l’import CSV Apple Passwords");
             }
             Ok(list) => {
                 let n = list
@@ -4626,7 +4674,10 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: 0,
                     warnings: Vec::new(),
                 });
-                self.show_toast(format!("{n} mot(s) de passe importé(s) depuis {name}"));
+                self.show_toast(format!(
+                    "{} depuis {name}",
+                    counted(n, "mot de passe importé", "mots de passe importés")
+                ));
             }
             Err(e) => {
                 tracing::warn!("{name} : {e}");
@@ -5053,7 +5104,9 @@ impl<'a> WindowContext<'a> {
             self.win.focus_chrome_pending = false;
             if self.win.ui.find_open
                 || self.win.ui.omnibox_open
+                || self.win.ui.menu_open
                 || self.win.ui.bookmark_popover.is_some()
+                || self.win.ui.pending_confirmation.is_some()
                 || !active_is_webview
             {
                 imagine_platform::focus_chrome(&self.win.window);
@@ -6043,6 +6096,7 @@ impl WinState {
             || self.ui.password_picker_open
             || self.ui.split_popover_open
             || self.ui.split_pane_menu.is_some()
+            || self.ui.pending_confirmation.is_some()
     }
 
     fn split_transition(&self, spawn: Option<Rect>) -> SplitTransition {
@@ -7142,5 +7196,112 @@ mod tests {
             !policy.hibernate_on_os_pressure,
             "autres réglages conservés"
         );
+    }
+
+    #[test]
+    fn main_menu_wheel_hover_and_shortcuts_keep_state_coherent() {
+        use imagine_ui::MainSubmenu;
+
+        assert!(!allow_native_shortcut(
+            &ShortcutCmd::ToggleMenu,
+            true,
+            false
+        ));
+        assert!(!allow_native_shortcut(
+            &ShortcutCmd::ToggleMenu,
+            false,
+            true
+        ));
+        assert!(allow_native_shortcut(
+            &ShortcutCmd::ToggleMenu,
+            false,
+            false
+        ));
+
+        let mut ui = UiState {
+            menu_open: true,
+            active_submenu: Some(MainSubmenu::Bookmarks),
+            main_menu_focus: Some(MainMenuFocus::Submenu {
+                submenu: MainSubmenu::Bookmarks,
+                index: 1,
+            }),
+            main_submenu_scroll_y: 40.0,
+            ..UiState::default()
+        };
+        let panels = [
+            MainMenuScrollPanel {
+                submenu: None,
+                rect: Rect {
+                    x: 400.0,
+                    y: 40.0,
+                    width: 288.0,
+                    height: 180.0,
+                },
+                scroll_limit: 200.0,
+            },
+            MainMenuScrollPanel {
+                submenu: Some(MainSubmenu::Bookmarks),
+                rect: Rect {
+                    x: 40.0,
+                    y: 60.0,
+                    width: 354.0,
+                    height: 180.0,
+                },
+                scroll_limit: 300.0,
+            },
+        ];
+
+        // Molette sur le sous-menu : défile uniquement le sous-menu et le laisse ouvert.
+        assert_eq!(
+            apply_main_menu_wheel(&mut ui, &panels, (100.0, 100.0), -48.0),
+            Some(true)
+        );
+        assert_eq!(ui.main_submenu_scroll_y, 88.0);
+        assert_eq!(ui.active_submenu, Some(MainSubmenu::Bookmarks));
+        assert_eq!(ui.main_menu_focus, None);
+
+        // Survol hors panneau principal conserve le défilement du sous-menu ouvert.
+        update_hover(&mut ui, Some(UiAction::OpenBookmarkPopover), false, false);
+        assert_eq!(ui.active_submenu, Some(MainSubmenu::Bookmarks));
+        assert_eq!(ui.main_submenu_scroll_y, 88.0);
+
+        // Molette sur le panneau principal : défile et referme le sous-menu ouvert.
+        assert_eq!(
+            apply_main_menu_wheel(&mut ui, &panels, (450.0, 100.0), -60.0),
+            Some(true)
+        );
+        assert_eq!(ui.main_menu_scroll_y, 60.0);
+        assert_eq!(ui.active_submenu, None);
+        assert_eq!(ui.main_submenu_scroll_y, 0.0);
+
+        // Sortie du curseur (None) conserve le focus clavier ; survol d'une ligne le remplace.
+        ui.main_menu_focus = Some(MainMenuFocus::Main {
+            index: 2,
+            zoom_slot: 0,
+        });
+        update_hover(&mut ui, None, false, true);
+        assert!(ui.main_menu_focus.is_some());
+        assert!(update_hover(&mut ui, Some(UiAction::NewTab), false, true));
+        assert_eq!(ui.main_menu_focus, None);
+
+        // Survol de ToggleClassicTabsAutohide ou InstallUpdate referme aussi le sous-menu.
+        for action in [UiAction::ToggleClassicTabsAutohide, UiAction::InstallUpdate] {
+            ui.active_submenu = Some(MainSubmenu::Help);
+            update_hover(&mut ui, Some(action), false, true);
+            assert_eq!(ui.active_submenu, None);
+        }
+
+        // close_all_menus remet focus et défilements à zéro.
+        ui.main_menu_focus = Some(MainMenuFocus::Main {
+            index: 1,
+            zoom_slot: 2,
+        });
+        ui.main_menu_scroll_y = 42.0;
+        ui.main_submenu_scroll_y = 12.0;
+        ui.close_all_menus();
+        assert!(!ui.menu_open);
+        assert_eq!(ui.main_menu_focus, None);
+        assert_eq!(ui.main_menu_scroll_y, 0.0);
+        assert_eq!(ui.main_submenu_scroll_y, 0.0);
     }
 }

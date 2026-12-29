@@ -761,10 +761,11 @@ else if(k==='Escape'){h=true;q=false}
 else if(c&&k==='Tab')h=true;
 else if(a&&!x&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
 else if(a&&!s&&(m!==c)&&m===navigator.platform.startsWith('Mac')&&!e.getModifierState('AltGraph')&&e.code==='KeyD'){h=true;k='d';if(e.repeat){e.preventDefault();return}}
+else if(a&&!x&&!s&&!navigator.platform.startsWith('Mac')&&!e.getModifierState('AltGraph')&&l==='f'){h=true;if(e.repeat){e.preventDefault();return}}
 else if(c&&!m&&a&&!s&&(k==='ArrowLeft'||k==='ArrowRight')){h=true;q=false}
 else if(m&&a&&!s&&['KeyI','KeyJ','KeyC'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
 else if(((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true;
-else if(m&&a&&!s&&['KeyB','KeyU'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
+else if(m&&a&&!s&&['KeyB','KeyU','KeyL'].includes(e.code)){h=true;k=e.code.slice(-1).toLowerCase()}
 else if(a&&s&&!x&&e.code==='KeyI'){h=true;k='i'}
 else if(m&&a&&(k==='ArrowLeft'||k==='ArrowRight'))h=true;
 else if(x&&!a){if(k==='ArrowLeft'||k==='ArrowRight')h=true;
@@ -777,6 +778,12 @@ else if(l==='m'||l==='e')h=s}}
 if(!h)return;if(q){e.preventDefault();e.stopPropagation()}
 if(x&&(l==='l'||l==='k'||l==='t')){try{if(document.activeElement&&document.activeElement.blur)document.activeElement.blur()}catch(_){}}
 P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})}catch(x){}},true);
+// F10 ouvre le menu d'Imagine, sauf si la page l'utilise déjà. Maj+F10 (menu contextuel) reste au système.
+// Le relais est réinscrit à chaque F10 : il passe ainsi après tous les écouteurs de la page, `window` compris.
+const listen = window.addEventListener.bind(window), unlisten = window.removeEventListener.bind(window);
+const relayF10 = function(e){try{if(e.key!=='F10'||!e.isTrusted||!R||e.defaultPrevented||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;
+e.preventDefault();if(!e.repeat)P({type:'shortcut',key:'F10',meta:false,ctrl:false,shift:false,alt:false})}catch(x){}};
+listen('keydown',function(e){if(e.key==='F10'){unlisten('keydown',relayF10);listen('keydown',relayF10,{once:true})}},true);
 function spellWordAt(text, offset) {
     const left = text.slice(Math.max(0, offset - 130), offset).match(/[\p{L}\p{M}'’-]+$/u)?.[0] || '';
     const right = text.slice(offset, offset + 130).match(/^[\p{L}\p{M}'’-]+/u)?.[0] || '';
@@ -1282,13 +1289,49 @@ try {
     }
 
     #[test]
+    fn forwards_alt_f_menu_shortcut_outside_macos_only() {
+        // Sans Cmd, Ctrl ni Maj, hors macOS et hors AltGr ; la répétition est avalée sans relais.
+        assert!(BASE_SCRIPT.contains(
+            "else if(a&&!x&&!s&&!navigator.platform.startsWith('Mac')&&\
+             !e.getModifierState('AltGraph')&&l==='f'){h=true;\
+             if(e.repeat){e.preventDefault();return}}"
+        ));
+    }
+
+    #[test]
     fn forwards_devtools_shortcuts() {
         assert!(BASE_SCRIPT.contains("if(k==='F5'||k==='F6'||k==='F12')h=true;"));
         assert!(BASE_SCRIPT.contains("['KeyI','KeyJ','KeyC'].includes(e.code)"));
+        assert!(BASE_SCRIPT.contains("['KeyB','KeyU','KeyL'].includes(e.code)"));
         assert!(BASE_SCRIPT.contains("((m&&a)||(x&&s&&!a))&&(l==='i'||l==='j'||l==='c'))h=true"));
         assert!(
             BASE_SCRIPT.contains("P({type:'shortcut',key:k,meta:!!m,ctrl:!!c,shift:!!s,alt:!!a})")
         );
+    }
+
+    #[test]
+    fn forwards_f10_only_when_the_page_leaves_it_unused() {
+        let (_, relay) = BASE_SCRIPT
+            .split_once("const relayF10 = function(e){try{if(e.key!=='F10'")
+            .unwrap();
+        let (relay, registration) = relay.split_once("}catch(x){}};").unwrap();
+        let (guard, action) = relay.split_once("return;").unwrap();
+        for condition in [
+            "!e.isTrusted",
+            "!R",
+            "e.defaultPrevented",
+            "e.metaKey",
+            "e.ctrlKey",
+            "e.shiftKey",
+            "e.altKey",
+        ] {
+            assert!(guard.contains(condition), "{condition}");
+        }
+        assert!(action.contains("if(!e.repeat)P({type:'shortcut',key:'F10',"));
+        // Réinscrit en fin de liste pendant la capture : les écouteurs `window` de la page passent d'abord.
+        assert!(registration.trim_start().starts_with(
+            "listen('keydown',function(e){if(e.key==='F10'){unlisten('keydown',relayF10);listen('keydown',relayF10,{once:true})}},true);"
+        ));
     }
 
     #[test]

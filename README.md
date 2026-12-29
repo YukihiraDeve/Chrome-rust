@@ -2,14 +2,14 @@
 
 Imagine est un navigateur de bureau en Rust pour **macOS sur Apple Silicon** et **Windows x64**. Son interface et ses pages internes sont rendues nativement par le GPU. Les sites s’ouvrent dans le moteur Web du système, avec un budget de mémoire partagé entre les fenêtres.
 
-Version du workspace et des paquets documentés **0.5.11**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
+Version du workspace et des paquets documentés **0.5.12**. [Versions publiées](https://github.com/YukihiraDeve/Chrome-rust/releases)
 
 ## Installation
 
 Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez les empreintes avec `shasum -a 256 <fichier>` sur macOS ou `Get-FileHash <fichier> -Algorithm SHA256` dans PowerShell. La publication fournit aussi `SHA256SUMS.txt`.
 
-- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.5.11-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
-- **Windows x64.** Lancez `Imagine-0.5.11-windows-x64.exe` directement ou extrayez `Imagine-0.5.11-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
+- **macOS 13 ou ultérieur, Apple Silicon.** Ouvrez `Imagine-0.5.12-macos-arm64.dmg`, glissez `Imagine.app` dans `Applications`, puis ouvrez-le depuis ce dossier. Le bundle est signé ad hoc et non notarisé. Si Gatekeeper bloque l’ouverture après vérification de l’empreinte, la procédure du projet utilise `xattr -cr /Applications/Imagine.app` avant la relance.
+- **Windows x64.** Lancez `Imagine-0.5.12-windows-x64.exe` directement ou extrayez `Imagine-0.5.12-windows-x64.zip` et lancez `Imagine.exe`. Le moteur Web requiert le runtime Microsoft Edge WebView2.
 
 ## Fonctionnalités
 
@@ -18,8 +18,8 @@ Téléchargez le paquet de votre plateforme et son fichier `.sha256`. Comparez l
 - **Omnibox.** La barre d’adresse combine les URL, l’historique, les recherches récentes locales et les suggestions Google lorsqu’elles sont activées. Google est le moteur par défaut. Bing, DuckDuckGo, Qwant et Ecosia sont aussi disponibles. Les recherches récentes et les suggestions réseau sont désactivées en fenêtre privée.
 - **Navigation et vidéo.** WebView système pour les sites et les applications Web, recherche dans la page, zoom, impression, outils de développement et mode Lecture pour les articles. L’incrustation vidéo PiP reste visible en changeant d’onglet, se déplace en glissant la vidéo, se redimensionne par les bords ou les coins, et peut être détachée dans une fenêtre vidéo autonome indépendante du navigateur.
 - **Orthographe.** Le clic droit sur un mot mal orthographié dans un champ Web affiche les suggestions du correcteur du système quand la langue est disponible. Un clic sur une suggestion remplace le mot dans le champ.
-- **Vie privée.** Le bloqueur léger de traceurs et de publicités est activé par défaut. Les paramètres proposent aussi HTTPS, Do Not Track, le blocage des cookies tiers et l’effacement des données de navigation. Les fenêtres privées utilisent le mode privé de la WebView et leurs visites sont exclues de l’historique et de la sauvegarde de session.
-- **Gestionnaires intégrés.** Favoris avec dossiers, recherche et réorganisation, historique SQLite avec recherche plein texte, téléchargements et coffre local chiffré avec ChaCha20-Poly1305. L’import accepte des profils détectés, des favoris HTML, des mots de passe CSV et des fichiers de cookies. Les types de données importables varient selon la source.
+- **Vie privée.** Le bloqueur léger de traqueurs et de publicités est activé par défaut. Les paramètres proposent aussi HTTPS, Do Not Track, le blocage des cookies tiers et l’effacement des données de navigation. L’effacement de l’historique ou des données de navigation demande confirmation. Les fenêtres privées utilisent le mode privé de la WebView et leurs visites sont exclues de l’historique et de la sauvegarde de session.
+- **Gestionnaires intégrés.** Favoris avec dossiers, recherche et réorganisation, historique SQLite avec recherche plein texte qui tient compte de la ponctuation (`c++`, `a.com`), téléchargements et coffre local chiffré avec ChaCha20-Poly1305. L’import accepte des profils détectés, des favoris HTML, des mots de passe CSV et des fichiers de cookies. Les types de données importables varient selon la source. La suppression d’un mot de passe, de favoris sélectionnés ou d’un dossier non vide demande confirmation.
 - **Extensions et catalogue intégré.** Trois niveaux d’extensions gérés localement. Les extensions sont totalement désactivées et non modifiables en fenêtre privée, et un stockage illisible passe en lecture seule pour préserver le fichier existant.
   - [Créer et tester une extension, puis la proposer dans l’Imagine Store](docs/extensions.md) · [Exemple de thème](examples/extensions/mon-theme.imagine-ext) · [Exemple JavaScript et CSS](examples/extensions/mv3/)
   - **Niveau 1 — Extensions déclaratives (`.imagine-ext`)** : personnalisation sans code (thème, couleur d’accent, mots-clés de recherche HTTPS dans l’Omnibox, masquage d’éléments simples `#id`/`.classe` sur origines HTTPS exactes), validées strictement et persistées dans un stockage dédié du profil normal.
@@ -104,17 +104,20 @@ Le profil local se trouve dans `~/Library/Application Support/Imagine` sur macOS
 | `Mod+Maj+B` | Changer le mode d’affichage de la barre des favoris |
 | `Cmd+Option+B` sur macOS, `Ctrl+Maj+O` sur Windows | Ouvrir le gestionnaire de favoris |
 | `Mod+Y` ou `Ctrl+H` sur Windows | Ouvrir l’historique |
-| `Cmd+Maj+J` sur macOS, `Ctrl+J` sur Windows | Ouvrir les téléchargements |
+| `Cmd+Option+L` ou `Cmd+Maj+J` sur macOS, `Ctrl+J` sur Windows | Ouvrir les téléchargements |
 | `Mod+Maj+P` | Ouvrir le gestionnaire de mots de passe |
 | `Mod+,` | Ouvrir les paramètres |
 | `Mod+Maj+M` / `Mod+Maj+K` | Ouvrir le moniteur mémoire / hiberner les onglets d’arrière-plan éligibles |
-| `Mod+Maj+Retour arrière` ou `Mod+Maj+Suppr` | Ouvrir la commande d’effacement des données de navigation |
+| `Mod+Maj+Retour arrière` ou `Mod+Maj+Suppr` | Demander confirmation, puis effacer les données de navigation |
 | `Mod+P` / `Mod+S` | Imprimer / enregistrer la page |
 | `Cmd+Maj+S` sur macOS | Capturer la page |
 | `F12`, `Cmd+Option+I/J/C` sur macOS ou `Ctrl+Maj+I/J/C` sur Windows | Basculer les outils de développement |
 | `Cmd+Option+U` sur macOS, `Ctrl+U` sur Windows | Afficher le code source |
 | `Alt+Maj+I` | Signaler un problème |
 | `Cmd+Q` sur macOS | Quitter Imagine |
+| `F10` (ou `Alt+F` sur Windows) | Ouvrir ou fermer le menu ⋯ (sauf si la page Web utilise `F10`) |
+| `↑` / `↓`, `←` / `→`, `Tab`, `Début` / `Fin`, `Page↑` / `Page↓`, `Entrée` / `Espace`, `Échap` | Parcourir le menu ⋯ et les menus contextuels, activer une entrée ou fermer (`←` / `→` servent aux sous-menus du menu ⋯) |
+| `Échap`, `Tab` ou `←` / `→`, `Entrée` / `Espace` | Dans une confirmation : annuler, changer de bouton, activer le bouton sélectionné (**Annuler** par défaut) |
 | `↑` / `↓`, `Tab`, `Entrée`, `Échap` | Parcourir les suggestions, compléter, valider ou fermer selon le contexte |
 | `Mod+A` / `C` / `X` / `V` | Sélectionner tout, copier, couper ou coller dans les champs |
 | `←` / `→`, `Début` / `Fin`, `Retour arrière` / `Suppr` | Déplacer le curseur ou supprimer du texte dans les champs |

@@ -9,16 +9,15 @@ use imagine_core::catalog::{catalog_status, CatalogItem, CatalogItemStatus};
 use imagine_core::extensions::ExtensionManifest;
 use imagine_core::webextensions::WebExtension;
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+use imagine_gpu::{FontWeight, TextAlign};
 
 use crate::customize::draw_switch;
-use crate::draw::{r, truncate, Painter};
+use crate::dialog::{self, clamp_lines, clean, fit_text, wrap_text, LINE_H};
+use crate::draw::{r, safe_text_width, truncate, Painter};
 use crate::layout::RenderInput;
-use crate::pages::{accent_button, small_button};
+use crate::pages::{accent_button, button, small_button};
 use crate::state::{ExtensionsView, UiAction, UiState};
 
-/// Hauteur d'une ligne de droit.
-const LINE_H: f32 = 16.0;
 const RIGHT_SIZE: f32 = 11.5;
 /// Retrait du texte d'un droit après sa puce.
 const BULLET_W: f32 = 12.0;
@@ -28,10 +27,7 @@ const PAGER_H: f32 = 30.0;
 const SWITCH_W: f32 = 40.0;
 const SWITCH_H: f32 = 22.0;
 const BTN_H: f32 = 28.0;
-const MODAL_BTN_H: f32 = 34.0;
 const MODAL_MAX_H: f32 = 480.0;
-/// Largeur minimale du contenu pour une fenêtre modale complète.
-const MIN_MODAL_W: f32 = 160.0;
 const ADD_LABEL: &str = "+ Ajouter un fichier";
 const WEB_LABEL: &str = "WebExtension MV3 expérimentale";
 
@@ -67,73 +63,6 @@ impl<'a> ExtensionView<'a> {
             permissions: m.permissions(),
         }
     }
-}
-
-/// Largeur estimée d'un texte (volontairement prudente : on replie plutôt que de couper).
-fn text_w(s: &str, size: f32) -> f32 {
-    s.chars().count() as f32 * size * 0.58
-}
-
-fn fit_text(text: &str, w: f32, size: f32) -> String {
-    truncate(text, ((w / (size * 0.56)).floor() as usize).max(1))
-}
-
-/// Retire les caractères de contrôle d'un texte venant d'un fichier.
-fn clean(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
-}
-
-/// Replie `text` sur des lignes d'au plus `width` pixels, sans rien perdre : un mot trop
-/// long (un domaine, par exemple) est coupé au caractère plutôt que tronqué.
-fn wrap_text(text: &str, width: f32, size: f32) -> Vec<String> {
-    let max = ((width / (size * 0.58)).floor() as usize).max(1);
-    let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_len = 0usize;
-    for word in text.split_whitespace() {
-        let mut chars: Vec<char> = word.chars().collect();
-        loop {
-            let wl = chars.len();
-            let sep = usize::from(cur_len > 0);
-            if cur_len + sep + wl <= max {
-                if sep == 1 {
-                    cur.push(' ');
-                }
-                cur.extend(chars.iter());
-                cur_len += sep + wl;
-                break;
-            }
-            if cur_len > 0 {
-                lines.push(std::mem::take(&mut cur));
-                cur_len = 0;
-                continue;
-            }
-            // Mot plus large qu'une ligne : coupe au caractère.
-            let rest = chars.split_off(max);
-            lines.push(chars.into_iter().collect());
-            chars = rest;
-        }
-    }
-    if cur_len > 0 {
-        lines.push(cur);
-    }
-    lines
-}
-
-/// Limite à `max` lignes ; la dernière reçoit « … » si du texte est retiré (texte non critique).
-fn clamp_lines(mut lines: Vec<String>, max: usize) -> Vec<String> {
-    if max == 0 {
-        return Vec::new();
-    }
-    if lines.len() > max {
-        lines.truncate(max);
-        let last = lines.pop().unwrap_or_default();
-        let n = last.chars().count();
-        lines.push(truncate(&format!("{last} …"), n + 2));
-    }
-    lines
 }
 
 /// Droits d'un manifeste, repliés : `(première ligne du droit, texte)`.
@@ -228,18 +157,6 @@ fn danger_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
     p.hit(rc, action);
 }
 
-/// Bouton d'une pagination ; désactivé (sans zone de clic) quand `action` vaut `None`.
-fn pager_button(p: &mut Painter, rc: Rect, label: &str, action: Option<UiAction>) {
-    match action {
-        Some(action) => small_button(p, rc, label, action),
-        None => {
-            let pal = p.pal;
-            p.bordered(rc, pal.surface, 8.0, pal.border);
-            p.centered(rc, label, 12.0, pal.text_muted, FontWeight::Regular);
-        }
-    }
-}
-
 /// Barre « ‹ Précédent · Page n/N · Suivant › ».
 fn pager(
     p: &mut Painter,
@@ -259,8 +176,14 @@ fn pager(
     };
     let prev = r(rc.x, rc.y, bw, rc.height);
     let next = r(rc.x + rc.width - bw, rc.y, bw, rc.height);
-    pager_button(p, prev, prev_l, (page > 0).then(|| make(page - 1)));
-    pager_button(p, next, next_l, (page + 1 < pages).then(|| make(page + 1)));
+    button(p, prev, prev_l, 12.0, (page > 0).then(|| make(page - 1)));
+    button(
+        p,
+        next,
+        next_l,
+        12.0,
+        (page + 1 < pages).then(|| make(page + 1)),
+    );
     let mid = r(
         rc.x + bw + 6.0,
         rc.y,
@@ -446,7 +369,7 @@ fn draw_segment(
         let btn_w = 84.0_f32.min((inner_w - SWITCH_W - 8.0).max(28.0));
         let btn = r(card.x + card.width - 12.0 - btn_w, y, btn_w, BTN_H);
         let label_w = (btn.x - 8.0 - (sw.x + SWITCH_W + 8.0)).max(0.0);
-        if label_w >= text_w(state, 12.0) {
+        if label_w >= safe_text_width(state, 12.0) {
             p.label(
                 r(sw.x + SWITCH_W + 8.0, y, label_w, BTN_H),
                 state,
@@ -457,7 +380,7 @@ fn draw_segment(
         danger_button(
             p,
             btn,
-            if btn_w >= 80.0 { "Supprimer" } else { "✕" },
+            if btn_w >= 80.0 { "Supprimer…" } else { "×" },
             remove,
         );
     } else {
@@ -488,7 +411,7 @@ fn draw_segment(
         );
         draw_switch(p, sw, enabled, true);
         p.hit(sw, toggle);
-        danger_button(p, btn, "Supprimer", remove);
+        danger_button(p, btn, "Supprimer…", remove);
     }
     y += BTN_H;
     if seg.first && !m.description.trim().is_empty() {
@@ -503,7 +426,7 @@ fn draw_segment(
     if seg.first {
         if let Some(new_ver) = update_ver {
             y += 3.0;
-            let upd_w = (text_w("Mettre à jour", 12.5) + 20.0).min(inner_w);
+            let upd_w = (safe_text_width("Mettre à jour", 12.5) + 20.0).min(inner_w);
             let upd_btn = r(card.x + card.width - 12.0 - upd_w, y, upd_w, BTN_H);
             let note_w = (upd_btn.x - 8.0 - inner_x).max(0.0);
             if note_w >= 70.0 {
@@ -627,7 +550,8 @@ fn draw_catalog_segment(
         let action_rc = r(card.x + card.width - 12.0 - btn_w, y, btn_w, BTN_H);
         let mut right_edge = action_rc.x;
         if let Some(note) = &installed_note {
-            let note_w = (text_w(note, 11.5) + 8.0).min((right_edge - inner_x - 80.0).max(0.0));
+            let note_w =
+                (safe_text_width(note, 11.5) + 8.0).min((right_edge - inner_x - 80.0).max(0.0));
             if note_w >= 40.0 {
                 let note_rc = r(right_edge - 8.0 - note_w, y, note_w, BTN_H);
                 p.text_ex(
@@ -669,11 +593,11 @@ fn draw_catalog_segment(
         let full_meta = format!("{cat} · {publisher}{full_tail}");
         let compact_pub = format!("{cat} · {}{full_tail}", truncate(&publisher, 16));
         let short_meta = format!("{cat} · {publisher}{short_tail}");
-        let meta = if inner_w >= text_w(&full_meta, 11.5) {
+        let meta = if inner_w >= safe_text_width(&full_meta, 11.5) {
             full_meta
-        } else if inner_w >= text_w(&compact_pub, 11.5) {
+        } else if inner_w >= safe_text_width(&compact_pub, 11.5) {
             compact_pub
-        } else if inner_w >= text_w(&short_meta, 11.5) {
+        } else if inner_w >= safe_text_width(&short_meta, 11.5) {
             short_meta
         } else {
             fit_text(&short_meta, inner_w, 11.5)
@@ -748,9 +672,9 @@ fn draw_view_tabs(p: &mut Painter, ui: &UiState, rc: Rect) {
         .count();
 
     let inst_full = format!("Installées ({installed_n})");
-    let inst_label = if avail_w >= text_w(&inst_full, 12.0) {
+    let inst_label = if avail_w >= safe_text_width(&inst_full, 12.0) {
         inst_full
-    } else if avail_w >= text_w("Installées", 12.0) {
+    } else if avail_w >= safe_text_width("Installées", 12.0) {
         "Installées".to_string()
     } else {
         fit_text("Installées", avail_w, 12.0)
@@ -758,11 +682,11 @@ fn draw_view_tabs(p: &mut Painter, ui: &UiState, rc: Rect) {
 
     let cat_with_upd = format!("Catalogue ({catalog_n} · {updates_n} maj)");
     let cat_with_cnt = format!("Catalogue ({catalog_n})");
-    let cat_label = if updates_n > 0 && avail_w >= text_w(&cat_with_upd, 12.0) {
+    let cat_label = if updates_n > 0 && avail_w >= safe_text_width(&cat_with_upd, 12.0) {
         cat_with_upd
-    } else if avail_w >= text_w(&cat_with_cnt, 12.0) {
+    } else if avail_w >= safe_text_width(&cat_with_cnt, 12.0) {
         cat_with_cnt
-    } else if avail_w >= text_w("Catalogue", 12.0) {
+    } else if avail_w >= safe_text_width("Catalogue", 12.0) {
         "Catalogue".to_string()
     } else {
         fit_text("Catalogue", avail_w, 12.0)
@@ -803,9 +727,9 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         34.0
     };
     let title_size = if compact_title { 18.0 } else { 22.0 };
-    let add_w = (text_w(ADD_LABEL, 12.5) + 12.0).min(col.width);
+    let add_w = (safe_text_width(ADD_LABEL, 12.5) + 12.0).min(col.width);
     // Le bouton se place à droite du titre dès qu'il y a la place : gagne une ligne en petite fenêtre.
-    let inline_add = col.width - add_w - 8.0 >= text_w("Extensions", title_size);
+    let inline_add = col.width - add_w - 8.0 >= safe_text_width("Extensions", title_size);
     let title_w = if inline_add && !ui.extension_private {
         col.width - add_w - 8.0
     } else {
@@ -883,7 +807,7 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
 
     // ── Navigation privée ──
     if ui.extension_private {
-        let body = "Aucune extension n'est chargée dans une fenêtre privée, et rien ne peut y être installé, activé, désactivé ni supprimé. Ouvrez une fenêtre normale pour gérer vos extensions.";
+        let body = "Aucune extension n’est chargée dans une fenêtre privée, et rien ne peut y être installé, activé, désactivé ni supprimé. Ouvrez une fenêtre normale pour gérer vos extensions.";
         let lines = wrap_text(body, col.width - 24.0, 12.0);
         text_card(
             p,
@@ -916,7 +840,8 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                     );
                     let btn_y = y + h + 8.0;
                     if btn_y + BTN_H <= rc.y + rc.height {
-                        let bw = (text_w("Parcourir le catalogue", 12.5) + 24.0).min(col.width);
+                        let bw =
+                            (safe_text_width("Parcourir le catalogue", 12.5) + 24.0).min(col.width);
                         accent_button(
                             p,
                             r(col.x, btn_y, bw, BTN_H),
@@ -963,17 +888,13 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         .or_else(|| ui.extension_pending.as_ref().map(ExtensionView::imagine));
     let remove_id = ui.extension_pending_remove.as_deref();
     if pending.is_some() || remove_id.is_some() {
-        let mut modal = Painter::new(Color::TRANSPARENT, pal, ui.hovered_action.clone());
-        let scrim = Color::from_hex_alpha(
-            0x000000,
-            if input.theme == imagine_core::ResolvedTheme::Dark {
-                0.40
-            } else {
-                0.18
-            },
-        );
-        modal.quad(rc, scrim, 0.0);
-        modal.hit(rc, UiAction::NoOp);
+        let mut modal = p.layer();
+        let dismiss = if pending.is_some() {
+            UiAction::CancelExtensionInstall
+        } else {
+            UiAction::CancelRemoveExtension
+        };
+        dialog::scrim(&mut modal, rc, 0.0, dismiss);
         if let Some(m) = pending {
             draw_consent(&mut modal, input, rc, m);
         } else if let Some(id) = remove_id {
@@ -1194,81 +1115,6 @@ fn draw_catalog(
 
 // ───────────────────────────── Fenêtres modales ─────────────────────────────
 
-fn modal_card(p: &mut Painter, card: Rect) {
-    let pal = p.pal;
-    p.push_quad(
-        Quad::rounded(
-            card.x,
-            card.y,
-            card.width,
-            card.height,
-            pal.overlay_bg,
-            14.0,
-        )
-        .with_border(pal.border_strong, 1.0)
-        .with_shadow(pal.shadow, 24.0, 8.0),
-    );
-    p.hit(card, UiAction::NoOp);
-}
-
-/// Pose la carte centrée, au plus grande que `h` dans `rc`.
-fn centered_card(rc: Rect, max_w: f32, h: f32) -> Rect {
-    let w = max_w.min(rc.width - 16.0).max(120.0).min(rc.width);
-    let h = h.min((rc.height - 16.0).max(60.0));
-    r(
-        rc.x + (rc.width - w) / 2.0,
-        rc.y + ((rc.height - h) / 2.0).max(4.0),
-        w,
-        h,
-    )
-}
-
-/// Fenêtre trop petite pour une fenêtre modale lisible : message d'agrandissement et seule
-/// sortie sûre (`cancel`). Aucune action qui modifie les extensions n'est exposée, afin qu'un
-/// consentement ou une suppression ne soit jamais validé sans que l'utilisateur puisse lire.
-fn draw_too_small(p: &mut Painter, rc: Rect, message: &str, cancel: UiAction) {
-    let pal = p.pal;
-    let pad = 8.0;
-    let avail_h = (rc.height - 16.0).max(60.0);
-    let btn_h = if avail_h < 140.0 { 28.0 } else { MODAL_BTN_H };
-    let width = rc.width.clamp(40.0, 520.0);
-    let iw = (width - 2.0 * pad).max(8.0);
-    let max_lines = (((avail_h - 2.0 * pad - btn_h - 6.0) / LINE_H)
-        .floor()
-        .max(1.0)) as usize;
-    let lines = clamp_lines(wrap_text(message, iw, 11.5), max_lines);
-    let h = 2.0 * pad + lines.len() as f32 * LINE_H + 6.0 + btn_h;
-    let card = centered_card(rc, width, h);
-    modal_card(p, card);
-    for (i, line) in lines.iter().enumerate() {
-        p.label(
-            r(card.x + pad, card.y + pad + i as f32 * LINE_H, iw, LINE_H),
-            line,
-            11.5,
-            pal.text_secondary,
-        );
-    }
-    let bw = (card.width - 2.0 * pad).clamp(24.0, 130.0);
-    let btn = r(
-        card.x + (card.width - bw) / 2.0,
-        card.y + card.height - pad - btn_h,
-        bw,
-        btn_h,
-    );
-    p.bordered(
-        btn,
-        if p.is_hovered(&cancel) {
-            pal.surface_hover
-        } else {
-            pal.surface_alt
-        },
-        9.0,
-        pal.border,
-    );
-    p.centered(btn, "Annuler", 13.0, pal.text_secondary, FontWeight::Medium);
-    p.hit(btn, cancel);
-}
-
 fn draw_status_lines(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, w: f32) -> f32 {
     let Some(status) = input
         .ui
@@ -1298,66 +1144,17 @@ fn status_lines(status: Option<&str>, w: f32) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn modal_buttons(
-    p: &mut Painter,
-    card: Rect,
-    pad: f32,
-    cancel: (&str, UiAction),
-    ok: (&str, UiAction),
-    danger: bool,
-) {
-    let pal = p.pal;
-    let bw = ((card.width - 2.0 * pad - 8.0) / 2.0).clamp(40.0, 130.0);
-    let by = card.y + card.height - pad - MODAL_BTN_H;
-    let ok_rect = r(card.x + card.width - pad - bw, by, bw, MODAL_BTN_H);
-    let cancel_rect = r(ok_rect.x - 8.0 - bw, by, bw, MODAL_BTN_H);
-    let label_w = (bw - 10.0).max(8.0);
-    let cancel_label = fit_text(cancel.0, label_w, 12.5);
-    let ok_label = fit_text(ok.0, label_w, 12.5);
-    p.bordered(
-        cancel_rect,
-        if p.is_hovered(&cancel.1) {
-            pal.surface_hover
-        } else {
-            pal.surface_alt
-        },
-        9.0,
-        pal.border,
-    );
-    p.centered(
-        cancel_rect,
-        &cancel_label,
-        12.5,
-        pal.text_secondary,
-        FontWeight::Medium,
-    );
-    p.hit(cancel_rect, cancel.1);
-    if danger {
-        p.quad(ok_rect, pal.danger, 9.0);
-        p.centered(
-            ok_rect,
-            &ok_label,
-            12.5,
-            pal.on_accent,
-            FontWeight::SemiBold,
-        );
-        p.hit(ok_rect, ok.1);
-    } else {
-        accent_button(p, ok_rect, &ok_label, ok.1);
-    }
-}
-
 fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: ExtensionView<'_>) {
     let pal = p.pal;
     let ui = input.ui;
-    let pad = if rc.width < 340.0 { 12.0 } else { 20.0 };
+    let pad = dialog::padding(rc);
     let avail_h = (rc.height - 16.0).max(60.0);
     let max_h = MODAL_MAX_H.min(avail_h);
     let width = 520.0_f32.min(rc.width - 16.0).max(120.0).min(rc.width);
     let iw = (width - 2.0 * pad).max(8.0);
 
     let (title, meta, ok_label) = if m.web {
-        let label = if iw >= text_w(WEB_LABEL, 11.5) {
+        let label = if iw >= safe_text_width(WEB_LABEL, 11.5) {
             WEB_LABEL
         } else {
             "MV3 expérimentale"
@@ -1428,16 +1225,16 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
             desc_lines.len() as f32 * LINE_H + 6.0
         }
         + 22.0;
-    let foot_h = status_h + MODAL_BTN_H + 12.0;
+    let foot_h = status_h + dialog::BTN_H + 12.0;
     let fixed = 2.0 * pad + head_h + foot_h;
 
     let lines = rights_lines(&m.permissions, iw);
     let all_fit = fixed + lines.len() as f32 * LINE_H <= max_h;
-    if rc.width < MIN_MODAL_W || (!all_fit && fixed + PAGER_H + 8.0 + LINE_H > max_h) {
-        draw_too_small(
+    if rc.width < dialog::MIN_W || (!all_fit && fixed + PAGER_H + 8.0 + LINE_H > max_h) {
+        dialog::too_small(
             p,
             rc,
-            "Fenêtre trop petite : agrandissez-la pour examiner les droits avant d'installer.",
+            "Fenêtre trop petite : agrandissez-la pour examiner les droits avant d’installer.",
             UiAction::CancelExtensionInstall,
         );
         return;
@@ -1451,17 +1248,10 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
     let page = ui.extension_consent_page.min(ranges.len() - 1);
     let (from, to) = ranges[page];
 
-    let card = centered_card(rc, width, card_h);
-    modal_card(p, card);
+    let card = dialog::centered_card(rc, width, card_h);
+    dialog::card(p, card);
     let mut y = card.y + pad;
-    p.text_ex(
-        r(card.x + pad, y, iw, 26.0),
-        &truncate(&title, ((iw / (15.0 * 0.56)).floor() as usize).max(1)),
-        15.0,
-        pal.text_primary,
-        FontWeight::SemiBold,
-        TextAlign::Left,
-    );
+    dialog::title(p, r(card.x + pad, y, iw, 26.0), &title);
     y += 26.0;
     for line in &meta_lines {
         p.label(r(card.x + pad, y, iw, LINE_H), line, 11.5, pal.text_muted);
@@ -1504,7 +1294,7 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
     if ranges.len() > 1 {
         let bar = r(
             card.x + pad,
-            card.y + card.height - pad - MODAL_BTN_H - status_h - 8.0 - PAGER_H,
+            card.y + card.height - pad - dialog::BTN_H - status_h - 8.0 - PAGER_H,
             iw,
             PAGER_H,
         );
@@ -1522,25 +1312,23 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
             p,
             input,
             card.x + pad,
-            card.y + card.height - pad - MODAL_BTN_H - status_h,
+            card.y + card.height - pad - dialog::BTN_H - status_h,
             iw,
         );
     }
-    modal_buttons(
+    dialog::buttons(
         p,
         card,
         pad,
-        ("Annuler", UiAction::CancelExtensionInstall),
+        UiAction::CancelExtensionInstall,
         (ok_label, UiAction::ConfirmExtensionInstall),
-        false,
+        dialog::Tone::Accent,
+        Some(ui.dialog_confirm_focused),
     );
 }
 
 fn draw_remove_confirm(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, id: &str) {
-    let pal = p.pal;
-    let pad = if rc.width < 340.0 { 12.0 } else { 20.0 };
-    let width = 420.0_f32.min(rc.width - 16.0).max(120.0).min(rc.width);
-    let iw = (width - 2.0 * pad).max(8.0);
+    let iw = (420.0_f32.min(rc.width - 16.0) - 2.0 * dialog::padding(rc)).max(8.0);
     let label = if let Some(e) = input.ui.webextensions.iter().find(|e| e.id == id) {
         format!(
             "{WEB_LABEL} · {} (version {}, {})",
@@ -1558,48 +1346,18 @@ fn draw_remove_confirm(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, id: &
         clean(id)
     };
     let body = format!("« {label} » sera supprimée définitivement, avec ses réglages. Cette action est irréversible.");
-    let lines = wrap_text(&body, iw, 12.5);
-    let status = status_lines(input.ui.extension_status.as_deref(), iw);
-    let status_h = if status.is_empty() {
-        0.0
-    } else {
-        status.len() as f32 * LINE_H + 6.0
-    };
-    let h = 2.0 * pad + 28.0 + lines.len() as f32 * 18.0 + 12.0 + status_h + MODAL_BTN_H;
-    if rc.width < MIN_MODAL_W || h > (rc.height - 16.0).max(60.0) {
-        draw_too_small(
-            p,
-            rc,
-            "Fenêtre trop petite : agrandissez-la pour confirmer la suppression.",
-            UiAction::CancelRemoveExtension,
-        );
-        return;
-    }
-    let card = centered_card(rc, width, h);
-    modal_card(p, card);
-    let mut y = card.y + pad;
-    p.text_ex(
-        r(card.x + pad, y, iw, 28.0),
-        "Supprimer cette extension ?",
-        15.0,
-        pal.text_primary,
-        FontWeight::SemiBold,
-        TextAlign::Left,
-    );
-    y += 28.0;
-    for line in &lines {
-        p.label(r(card.x + pad, y, iw, 18.0), line, 12.5, pal.text_secondary);
-        y += 18.0;
-    }
-    if status_h > 0.0 {
-        draw_status_lines(p, input, card.x + pad, y + 6.0, iw);
-    }
-    modal_buttons(
+    dialog::draw_confirm(
         p,
-        card,
-        pad,
-        ("Annuler", UiAction::CancelRemoveExtension),
-        ("Supprimer", UiAction::ConfirmRemoveExtension),
-        true,
+        rc,
+        dialog::Confirm {
+            title: "Supprimer cette extension ?",
+            body: &body,
+            status: &status_lines(input.ui.extension_status.as_deref(), iw),
+            ok_label: "Supprimer",
+            cancel: UiAction::CancelRemoveExtension,
+            ok: UiAction::ConfirmRemoveExtension,
+            confirm_focused: input.ui.dialog_confirm_focused,
+            too_small: "Fenêtre trop petite : agrandissez-la pour confirmer la suppression.",
+        },
     );
 }

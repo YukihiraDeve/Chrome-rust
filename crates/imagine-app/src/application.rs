@@ -19,7 +19,7 @@ use imagine_platform::{
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
 use imagine_ui::layout::TAB_BAR_H;
-use imagine_ui::{BookmarkDragPreview, FrameOutput, PlatformChrome, UiAction, UiState};
+use imagine_ui::{counted, BookmarkDragPreview, FrameOutput, PlatformChrome, UiAction, UiState};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, Position};
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
@@ -245,7 +245,7 @@ impl App {
                     self.register_window(win);
                 }
                 Err(e) => {
-                    tracing::error!("restauration d'une fenêtre : {e}");
+                    tracing::error!("restauration d’une fenêtre : {e}");
                     self.shared
                         .as_mut()
                         .expect("application initialisée")
@@ -540,8 +540,10 @@ impl App {
                 imagine_engine_webview::purge_memory_caches();
                 shared.memory = sample_memory();
                 if notify {
-                    WindowContext::new(&mut self.windows[index], shared)
-                        .show_toast(format!("{count} onglet(s) mis en veille"));
+                    WindowContext::new(&mut self.windows[index], shared).show_toast(match count {
+                        0 => "Aucun onglet à mettre en veille".into(),
+                        n => counted(n, "onglet mis en veille", "onglets mis en veille"),
+                    });
                 }
             }
             WindowCommand::TogglePipDetach(tab) => {
@@ -2326,7 +2328,6 @@ impl WinState {
             tab_drop_content: Default::default(),
             video_tabs: Default::default(),
             modifiers: Default::default(),
-            select_all_field: false,
             cursor: (0.0, 0.0),
             resize_edge_hover: false,
             title_bar_click: None,
@@ -2350,6 +2351,7 @@ impl WinState {
             detected_browsers: Vec::new(),
             detected_scanned: false,
             toast_until: None,
+            confirmation_opened_at: None,
             bookmark_anim_targets: HashMap::new(),
             bookmark_anim_tick: None,
         };

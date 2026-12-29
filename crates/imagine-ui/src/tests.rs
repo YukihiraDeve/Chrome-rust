@@ -269,7 +269,7 @@ fn compact_tab_icon_propagates_animation_alpha_in_floating_list() {
         .images
         .iter()
         .find(|img| img.id == ImageId::Mascot && img.w == 16.0)
-        .expect("ImageId::Mascot de l'onglet natif attendu dans floating_list");
+        .expect("ImageId::Mascot de l’onglet natif attendu dans floating_list");
     assert!(
         (mascot_img.opacity - 0.4).abs() < 1e-3,
         "opacity mascotte attendue ~0.4, observée {}",
@@ -1253,7 +1253,7 @@ fn pip_source_tab_has_an_accent_indicator_in_both_layouts() {
                         )
                         .accent
             })
-            .expect("indicateur PiP sur l'onglet source");
+            .expect("indicateur PiP sur l’onglet source");
         assert!(!plain.main_list.quads.contains(indicator));
     }
 }
@@ -2041,6 +2041,93 @@ fn omnibox_draws_recent_searches_and_scrolls_to_all_results() {
 }
 
 #[test]
+fn omnibox_names_the_chosen_engine_and_keeps_the_same_footer_in_every_layout() {
+    for layout in [
+        LayoutMode::Horizontal,
+        LayoutMode::Vertical,
+        LayoutMode::Compact,
+    ] {
+        let mut b = browser(layout);
+        b.settings.search_engine = SearchEngineId::Ecosia;
+        let mut ui = UiState::default();
+        // Au repos, la barre d'adresse et la page Nouvel onglet emploient la même formule.
+        let placeholder = "Rechercher avec Ecosia ou saisir une adresse";
+        let f = build_frame(&test_input(&b, &ui));
+        assert!(
+            f.main_list.texts.iter().any(|t| t.text == placeholder),
+            "{layout:?}"
+        );
+
+        ui.open_omnibox("");
+        ui.omnibox_suggestions = vec![sugg("rust", "rust")];
+        for width in [480.0, 1280.0] {
+            let mut input = test_input(&b, &ui);
+            input.width = width;
+            input.height = 400.0;
+            input.inline_overlay = true;
+            let f = build_frame(&input);
+            let texts: Vec<_> = f
+                .main_list
+                .overlay_texts
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.starts_with("Rechercher avec Ecosia")),
+                "{layout:?} {width}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("Google")),
+                "{layout:?} {width}"
+            );
+            for hint in ["Rechercher", "Fermer"] {
+                assert!(texts.contains(&hint), "{layout:?} {width} : {hint}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bookmark_star_opens_the_same_popover_in_every_layout_and_rests_on_internal_pages() {
+    for layout in [
+        LayoutMode::Horizontal,
+        LayoutMode::Vertical,
+        LayoutMode::Compact,
+    ] {
+        let mut b = browser(layout);
+        let ui = UiState::default();
+        let star = |f: &FrameOutput| {
+            f.main_list
+                .texts
+                .iter()
+                .chain(&f.main_list.overlay_texts)
+                .chain(f.floating_list.iter().flat_map(|l| &l.texts))
+                .find(|t| t.text == "☆")
+                .map(|t| t.color)
+        };
+        let internal = build_frame(&test_input(&b, &ui));
+        assert!(
+            !has(&internal, &UiAction::OpenBookmarkPopover),
+            "{layout:?}"
+        );
+
+        b.navigate_active("https://exemple.fr/", 1);
+        let web = build_frame(&test_input(&b, &ui));
+        let rc = find(&web, &UiAction::OpenBookmarkPopover);
+        let (x, y) = center(&rc);
+        assert_eq!(
+            web.hit_test_main(x, y),
+            Some(UiAction::OpenBookmarkPopover),
+            "{layout:?}"
+        );
+        let (dimmed, active) = (star(&internal).unwrap(), star(&web).unwrap());
+        assert!(dimmed.a < active.a, "{layout:?}");
+    }
+}
+
+#[test]
 fn omnibox_utf8_editing() {
     let mut ui = UiState::default();
     ui.open_omnibox("été");
@@ -2120,11 +2207,10 @@ fn omnibox_navigation_and_completion() {
 fn add_shortcut_editing() {
     let mut ui = UiState::default();
     ui.open_add_shortcut();
-    ui.add_shortcut_insert("Wikipédia");
-    ui.add_shortcut_backspace();
-    assert_eq!(ui.add_shortcut_title, "Wikipédi");
-    ui.add_shortcut_focus_url = true;
-    ui.add_shortcut_insert("fr.wikipedia.org");
+    ui.active_text_field().unwrap().push_str("Wikipédia");
+    assert_eq!(ui.add_shortcut_title, "Wikipédia");
+    ui.move_form_focus(false);
+    ui.active_text_field().unwrap().push_str("fr.wikipedia.org");
     assert_eq!(ui.add_shortcut_url, "fr.wikipedia.org");
     ui.close_add_shortcut();
     assert!(!ui.add_shortcut_open && ui.add_shortcut_url.is_empty());
@@ -2196,7 +2282,7 @@ fn internal_pages_render() {
             .texts
             .iter()
             .any(|t| t.text.contains("Moniteur Mémoire")));
-        assert!(f.main_list.texts.iter().any(|t| t.text == "Hiberné"));
+        assert!(f.main_list.texts.iter().any(|t| t.text == "En veille"));
         assert!(f
             .hit_boxes
             .iter()
@@ -2303,7 +2389,7 @@ fn settings_sections() -> [(SettingsSection, &'static str, Vec<UiAction>); 8] {
         (Languages, "Langues", vec![]),
         (
             About,
-            "À propos d'Imagine",
+            "À propos d’Imagine",
             vec![
                 UiAction::OpenInternalPage(InternalPage::Memory),
                 UiAction::CheckForUpdates,
@@ -2503,6 +2589,16 @@ fn settings_live_search_filters_across_sections() {
         2
     );
 
+    // Les libellés portent l'apostrophe typographique, le clavier saisit la droite.
+    let ui = UiState {
+        settings_search: "l'ordinateur".into(),
+        ..UiState::default()
+    };
+    assert!(has(
+        &build_frame(&test_input(&b, &ui)),
+        &UiAction::ToggleLaunchAtLogin
+    ));
+
     let ui = UiState {
         settings_search: "duckduckgo.com".into(),
         ..UiState::default()
@@ -2600,12 +2696,12 @@ fn memory_page_eco_toggle_shows_current_mode() {
     for (limit, label, fill, border, color) in [
         (
             2,
-            "Mode Éco : OFF",
+            "Mode Éco désactivé",
             pal.surface_alt,
             1.0,
             pal.text_secondary,
         ),
-        (1, "Mode Éco : ON", pal.accent, 0.0, pal.on_accent),
+        (1, "Mode Éco activé", pal.accent, 0.0, pal.on_accent),
     ] {
         b.settings.memory_policy.max_live_webviews = limit;
         let f = frame(
@@ -2694,7 +2790,10 @@ fn memory_page_shows_pinned_and_sensitive_badges_inside_the_protection_column() 
         let hib = f.main_list.texts.iter().find(|t| t.text == "Protégée");
         let hib = hib.expect("indication visible");
         for label in ["Sensible", "Épinglé"] {
-            let badge = f.main_list.texts.iter().find(|t| t.text == label);
+            // Tableau : badge dans sa colonne ; fenêtre étroite : mention dans la ligne de détail.
+            let badge = f.main_list.texts.iter().find(|t| {
+                t.text == label || (w < 1000.0 && t.text.split(" · ").any(|part| part == label))
+            });
             let badge = badge.unwrap_or_else(|| panic!("badge {label} absent à {w}"));
             assert!(badge.x + badge.max_width <= hib.x, "{label} déborde à {w}");
         }
@@ -2779,7 +2878,7 @@ fn reader_mode_renders() {
         .main_list
         .texts
         .iter()
-        .any(|t| t.text.starts_with("Mode Lecture · Rust pur · 42 mots")));
+        .any(|t| t.text.starts_with("Mode Lecture · 42 mots")));
     assert!(f
         .hit_boxes
         .iter()
@@ -3166,6 +3265,13 @@ fn new_internal_pages_render_and_empty_states() {
         &UiAction::OpenUrl("https://www.rust-lang.org/".into())
     ));
     assert!(has(&f, &UiAction::ClearHistory) && has(&f, &UiAction::FocusHistorySearch));
+    let empty = PageData {
+        history: &[],
+        ..data
+    };
+    let f = frame_data(&b, &ui, true, empty);
+    assert!(!has(&f, &UiAction::ClearHistory) && has(&f, &UiAction::FocusHistorySearch));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "Tout effacer…"));
     b.navigate_active("imagine://passwords", 3);
     let f = frame_data(&b, &ui, true, data);
     assert!(
@@ -3457,7 +3563,7 @@ fn bookmarks_manager_modals_own_their_overlay_hits() {
     for label in [
         "Ajouter un favori",
         "Documentation Rust",
-        "https://doc.rust-lang.org",
+        "https://doc.rust-lang.org|",
     ] {
         assert!(
             f.main_list.overlay_texts.iter().any(|t| t.text == label),
@@ -3489,7 +3595,7 @@ fn bookmarks_manager_modals_own_their_overlay_hits() {
         .main_list
         .overlay_texts
         .iter()
-        .any(|t| t.text == "Travail"));
+        .any(|t| t.text == "Travail|"));
     let (x, y) = center(&find(&f, &UiAction::SubmitNewFolderModal));
     assert_eq!(f.hit_test_main(x, y), Some(UiAction::SubmitNewFolderModal));
     let rc = f.content_rect;
@@ -3628,7 +3734,7 @@ fn bookmark_star_zoom_and_autofill_button() {
     b.set_active_zoom(1.1);
     let f = frame_data(&b, &ui, true, PageData::default());
     assert!(has(&f, &UiAction::ResetZoom));
-    assert!(f.main_list.texts.iter().any(|t| t.text == "110%"));
+    assert!(f.main_list.texts.iter().any(|t| t.text == "110 %"));
     // Pas d'étoile sur une page interne.
     let mut b2 = browser(LayoutMode::Horizontal);
     b2.navigate_active("imagine://history", 2);
@@ -3684,7 +3790,7 @@ fn password_picker_lists_google_accounts_in_both_layouts() {
             "accounts.google.com",
             "mail.google.com",
             "Chercher dans Trousseau macOS",
-            "Gérer les mots de passe…",
+            "Gérer les mots de passe",
         ] {
             assert!(texts.iter().any(|text| text.text == label), "{label}");
         }
@@ -4134,9 +4240,7 @@ fn menu_has_platform_shortcuts_and_opens_away_from_its_button() {
 fn find_history_and_add_password_editing() {
     let mut ui = UiState::default();
     ui.open_find();
-    ui.find_insert("héllo\n");
-    ui.find_insert("é");
-    ui.find_backspace();
+    ui.active_text_field().unwrap().push_str("héllo");
     assert_eq!(ui.find_query, "héllo");
     ui.find_results = Some((2, 14));
     ui.open_find();
@@ -4148,19 +4252,17 @@ fn find_history_and_add_password_editing() {
     assert_eq!(ui.find_results, None);
     ui.close_find();
 
-    ui.history_search_insert("日本");
-    ui.history_search_insert("x");
-    ui.history_search_backspace();
+    assert!(ui.active_text_field().is_none());
+    ui.history_search_focused = true;
+    ui.active_text_field().unwrap().push_str("日本");
     assert_eq!(ui.history_search, "日本");
 
     ui.open_add_password("");
     assert_eq!(ui.add_password_field, 0);
-    ui.add_password_insert("https://a.com");
-    ui.add_password_next_field();
-    ui.add_password_insert("é");
-    ui.add_password_next_field();
-    ui.add_password_insert("sécret");
-    ui.add_password_backspace();
+    for text in ["https://a.com", "é", "sécre"] {
+        ui.active_text_field().unwrap().push_str(text);
+        ui.move_form_focus(false);
+    }
     assert_eq!(
         (
             ui.add_password_origin.as_str(),
@@ -4169,8 +4271,9 @@ fn find_history_and_add_password_editing() {
         ),
         ("https://a.com", "é", "sécre")
     );
-    ui.add_password_next_field();
     assert_eq!(ui.add_password_field, 0);
+    ui.move_form_focus(true);
+    assert_eq!(ui.add_password_field, 2);
     ui.revealed_password = Some((1, "pw".into()));
     ui.clear_sensitive();
     assert!(ui.revealed_password.is_none() && ui.add_password_secret.is_empty());
@@ -4202,7 +4305,6 @@ fn google_export_toast_is_visible_below_the_native_webview() {
     let message = "Exportez en CSV sur Google, puis cliquez sur Importer CSV";
     let ui = UiState {
         toast: Some(message.into()),
-        dock_toast: true,
         ..UiState::default()
     };
     for (width, height) in [(240.0, 180.0), (1280.0, 800.0)] {
@@ -4235,9 +4337,6 @@ fn omnibox_select_all_replace_cut_and_word_delete() {
     ui.omnibox_select_all();
     assert_eq!(ui.omnibox_cut(), "xhello ");
     assert!(ui.omnibox_input.is_empty() && !ui.omnibox_all_selected);
-    ui.find_insert("foo bar");
-    ui.find_delete_word_backward();
-    assert_eq!(ui.find_query, "foo ");
     ui.find_results = Some((0, 0));
     ui.find_clear();
     assert!(ui.find_query.is_empty() && ui.find_results.is_none());
@@ -4307,6 +4406,78 @@ fn context_menu_renders_and_triggers_only_enabled_items() {
     ui2.omnibox_open = true;
     let f = frame_data(&b, &ui2, false, PageData::default());
     assert_eq!(f.overlay_panel_rect.unwrap().width, 248.0);
+}
+
+#[test]
+fn context_menu_follows_the_keyboard_and_marks_deletions() {
+    use crate::{handle_context_menu_key, MenuKeyOutcome, MenuNavKey};
+    let entry = |label: &str, action, disabled| crate::ContextMenuItem {
+        label: label.into(),
+        shortcut: None,
+        action,
+        disabled,
+        separator_before: false,
+    };
+    let delete = UiAction::DeleteBookmark(7);
+    let mut ui = UiState::default();
+    assert_eq!(
+        handle_context_menu_key(&mut ui, MenuNavKey::Down),
+        MenuKeyOutcome::Ignored
+    );
+    ui.open_context_menu(crate::ContextMenuState {
+        x: 100.0,
+        y: 100.0,
+        items: vec![
+            entry("Recharger", UiAction::Reload, true),
+            entry("Nouvel onglet", UiAction::NewTab, false),
+            entry("Supprimer le favori", delete.clone(), false),
+        ],
+    });
+    // Sans choix, Entrée ne lance rien : la première flèche surligne une commande active.
+    assert_eq!(
+        handle_context_menu_key(&mut ui, MenuNavKey::Activate),
+        MenuKeyOutcome::Ignored
+    );
+    for (key, expected) in [
+        (MenuNavKey::Down, &UiAction::NewTab),
+        (MenuNavKey::Down, &delete),
+        (MenuNavKey::Down, &UiAction::NewTab),
+        (MenuNavKey::Up, &delete),
+        (MenuNavKey::Home, &UiAction::NewTab),
+        (MenuNavKey::Tab, &delete),
+    ] {
+        assert_eq!(
+            handle_context_menu_key(&mut ui, key),
+            MenuKeyOutcome::Updated
+        );
+        assert_eq!(ui.hovered_action.as_ref(), Some(expected), "{key:?}");
+    }
+    let b = browser(LayoutMode::Horizontal);
+    let f = frame_data(&b, &ui, false, PageData::default());
+    let list = f.overlay_list.as_ref().unwrap();
+    let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+    let color = |label: &str| list.texts.iter().find(|t| t.text == label).unwrap().color;
+    assert_eq!(color("Supprimer le favori"), pal.danger);
+    assert_eq!(color("Nouvel onglet"), pal.text_primary);
+    assert_eq!(color("Recharger"), pal.text_muted);
+    let row = f
+        .overlay_hit_boxes
+        .iter()
+        .find(|h| h.action == delete)
+        .unwrap()
+        .rect;
+    assert!(list
+        .quads
+        .iter()
+        .any(|q| q.y == row.y && q.fill == pal.overlay_selected));
+    assert_eq!(
+        handle_context_menu_key(&mut ui, MenuNavKey::Activate),
+        MenuKeyOutcome::Trigger(delete)
+    );
+    assert_eq!(
+        handle_context_menu_key(&mut ui, MenuNavKey::Escape),
+        MenuKeyOutcome::CloseMenu
+    );
 }
 
 #[test]
@@ -4393,7 +4564,7 @@ fn import_page_renders_cards_and_report() {
     assert!(texts.iter().any(|t| t.contains("Importer dans Imagine")));
     assert!(texts
         .iter()
-        .any(|t| t.contains("Import Google Chrome : 12 historiques, 3 favoris")));
+        .any(|t| t.contains("Import Google Chrome : 12 pages d’historique, 3 favoris")));
     assert!(texts.iter().any(|t| t.contains("Historique · Favoris")));
     assert!(texts.iter().any(|t| t.contains("Accès complet")));
     assert!(texts
@@ -4454,14 +4625,14 @@ fn passwords_page_keychain_actions_and_key_button() {
         .main_list
         .texts
         .iter()
-        .any(|t| t.text.contains("Sync Trousseau macOS : Activée")));
+        .any(|t| t.text.contains("Synchro Trousseau macOS activée")));
     b.settings.sync_os_keychain = false;
     let f = frame_data(&b, &UiState::default(), true, data);
     assert!(f
         .main_list
         .texts
         .iter()
-        .any(|t| t.text.contains("Désactivée")));
+        .any(|t| t.text.contains("désactivée")));
     // Bouton « Clé » dans la barre d'adresse.
     let mut b = browser(LayoutMode::Horizontal);
     b.open_url_in_new_tab("https://example.com/", 1);
@@ -4719,7 +4890,7 @@ fn newtab_omnibox_keeps_search_and_suggestions_under_the_mascot() {
             .iter()
             .any(|text| { text.text == "éza" && text.x == bar.x + 38.0 && text.size == 14.0 }));
         assert!(focused.main_list.overlay_quads.iter().any(|quad| {
-            quad.x == bar.x + 38.0 + ui.omnibox_cursor_x_px
+            quad.x == bar.x + 38.0 + ui.omnibox_cursor_x_px - crate::omnibox::CARET_LEAD
                 && quad.width == 1.8
                 && quad.fill == pal.accent_bright
         }));
@@ -5075,7 +5246,8 @@ fn hover_opens_each_main_submenu_and_exposes_its_actions() {
                 UiAction::OpenInternalPage(InternalPage::History),
                 UiAction::ReopenClosedTabAt(6),
                 UiAction::ReopenClosedTabAt(2),
-                UiAction::OpenSettingsSection(SettingsSection::Privacy),
+                // Même action que ⇧⌘⌫, affiché en regard : la confirmation, pas les Paramètres.
+                UiAction::ClearBrowsingData,
             ],
         ),
         (
@@ -5462,7 +5634,7 @@ fn bookmark_folders_open_nested_menus_and_expand_in_the_sidebar() {
         .unwrap()
         .texts
         .iter()
-        .any(|t| t.text == "Ouvrir les 1 favoris"));
+        .any(|t| t.text == "Ouvrir le favori"));
     ui.set_hovered_action(Some(UiAction::HoverBookmarkSubfolder(4)));
     let f = frame_data(&b, &ui, false, data);
     assert_overlay_click(&f, &crate::menu::bookmark_action(&bookmarks[2]));
@@ -5718,7 +5890,7 @@ fn bookmark_popover_is_anchored_and_owns_its_editing_actions() {
         .unwrap()
         .texts
         .iter()
-        .any(|t| t.text == "Été"));
+        .any(|t| t.text == "Été|"));
 
     let f = frame_data(&b, &ui, true, data);
     assert_eq!(
@@ -6038,11 +6210,11 @@ fn onboarding_preview_and_summary_follow_current_settings() {
     for label in [
         "Sombre",
         "Violet",
-        "Barre latérale verticale",
+        "Verticale",
         "Ecosia",
-        "Désactivée",
+        "Désactivé",
         "Google Chrome · 42 favoris, 120 entrées",
-        "Astuce : Ctrl+L place le curseur dans la barre d'adresse.",
+        "Astuce : Ctrl+L place le curseur dans la barre d’adresse.",
     ] {
         assert!(
             ready.main_list.texts.iter().any(|t| t.text == label),
@@ -6157,7 +6329,7 @@ fn compact_full_bar_vs_reduced_pill_hit_targets_and_regions() {
     for action in [
         UiAction::GoBack,
         UiAction::Reload,
-        UiAction::ToggleBookmark,
+        UiAction::OpenBookmarkPopover,
         UiAction::ToggleMenu,
         UiAction::OpenOmnibox,
     ] {
@@ -6185,7 +6357,7 @@ fn compact_full_bar_vs_reduced_pill_hit_targets_and_regions() {
             .overlay_texts
             .iter()
             .any(|t| t.text == b.tabs.len().to_string()),
-        "le badge compteur d'onglets ne doit plus être affiché dans la pilule compacte"
+        "le badge compteur d’onglets ne doit plus être affiché dans la pilule compacte"
     );
     // Icônes vectorielles SDF (Back + Reload) au lieu de glyphes texte.
     assert!(f
@@ -6239,7 +6411,7 @@ fn compact_full_bar_vs_reduced_pill_hit_targets_and_regions() {
     for gone in [
         UiAction::GoBack,
         UiAction::Reload,
-        UiAction::ToggleBookmark,
+        UiAction::OpenBookmarkPopover,
         UiAction::ToggleMenu,
         UiAction::OpenOmnibox,
     ] {
@@ -6483,7 +6655,7 @@ fn compact_menu_and_floating_omnibox_overlays() {
             .overlay_texts
             .iter()
             .any(|t| t.text == b.tabs.len().to_string()),
-        "le badge compteur d'onglets ne doit pas apparaître en saisie Omnibox compacte"
+        "le badge compteur d’onglets ne doit pas apparaître en saisie Omnibox compacte"
     );
 }
 
@@ -6598,7 +6770,7 @@ fn nav_buttons_emit_vector_icons_across_all_layouts() {
                 f.main_list.quads.iter().any(|q| q.icon == icon
                     && q.width == 15.0
                     && (q.border_width - 1.6).abs() < 1e-4),
-                "{layout:?} doit émettre l'icône SDF {icon:?}"
+                "{layout:?} doit émettre l’icône SDF {icon:?}"
             );
         }
         assert!(f
@@ -7460,9 +7632,9 @@ fn split_popover_lists_six_layouts_and_only_offers_exit_when_split() {
                 "Ctrl+Alt+D"
             };
             for label in [
-                "Diviser l'écran",
+                "Diviser l’écran",
                 shortcut,
-                "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l'ouvrir à côté.",
+                "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l’ouvrir à côté.",
             ] {
                 assert!(overlay.texts.iter().any(|t| t.text == label));
             }
@@ -7788,7 +7960,7 @@ fn compact_split_drop_preview_overlays_the_page_below_the_tabs() {
                 assert!((0.0..1.0).contains(&dashed.fill.a));
                 for expected in [
                     label,
-                    "Relâchez pour diviser l'écran · Échap pour annuler",
+                    "Relâchez pour diviser l’écran · Échap pour annuler",
                     "Guide de démarrage",
                 ] {
                     assert!(list.texts.iter().any(|t| t.text == expected), "{expected}");
@@ -8632,7 +8804,11 @@ mod extensions_ui {
                     .unwrap()
                     .rect,
             );
-            assert_eq!(f.hit_test_main(x, y), Some(UiAction::NoOp), "{action:?}");
+            assert_eq!(
+                f.hit_test_main(x, y),
+                Some(UiAction::CancelExtensionInstall),
+                "{action:?}"
+            );
         }
         assert!(!has(&f, &UiAction::ExtensionConsentPage(1)));
     }
@@ -8702,13 +8878,13 @@ mod extensions_ui {
     #[test]
     fn status_and_errors_are_displayed_in_the_page_and_in_the_consent() {
         let b = extensions_browser(LayoutMode::Horizontal);
-        let msg = "Fichier invalide : le sélecteur « div p » n'est pas autorisé.";
+        let msg = "Fichier invalide : le sélecteur « div p » n’est pas autorisé.";
         let ui = UiState {
             extension_status: Some(msg.into()),
             ..UiState::default()
         };
         let text = all_text(&render(&b, &ui, 1280.0, 800.0));
-        assert!(text.contains("Fichier invalide") && text.contains("n'est pas autorisé"));
+        assert!(text.contains("Fichier invalide") && text.contains("n’est pas autorisé"));
         let ui = UiState {
             extension_status: Some(msg.into()),
             extension_pending: Some(consent_manifest()),
@@ -8783,7 +8959,7 @@ mod extensions_ui {
                 .unwrap()
                 .rect,
         );
-        assert_eq!(f.hit_test_main(x, y), Some(UiAction::NoOp));
+        assert_eq!(f.hit_test_main(x, y), Some(UiAction::CancelRemoveExtension));
         for (w, h) in [(300.0, 300.0), (480.0, 360.0)] {
             let f = render(&b, &ui, w, h);
             assert_eq!(
@@ -8909,7 +9085,7 @@ mod extensions_ui {
                 assert_eq!(click(&f, &next), Some(next.clone()));
             }
             for needle in [
-                "code d'un tiers",
+                "code d’un tiers",
                 "sûreté",
                 "formulaires",
                 "saisies",
@@ -8954,7 +9130,10 @@ mod extensions_ui {
         for permission in webextension(1).permissions() {
             assert!(modal.contains(&permission), "{permission}");
         }
-        assert_eq!(click(&f, &UiAction::AddExtension), Some(UiAction::NoOp));
+        assert_eq!(
+            click(&f, &UiAction::AddExtension),
+            Some(UiAction::CancelExtensionInstall)
+        );
         let tiny = render(&b, &ui, 240.0, 180.0);
         assert!(!has(&tiny, &UiAction::ConfirmExtensionInstall));
         assert_eq!(
@@ -9169,7 +9348,7 @@ mod extensions_ui {
         let control = hint_browser(LayoutMode::Compact, InternalPage::Settings.url());
         assert!(
             has(&render(&control, &UiState::default(), 600.0, 600.0), &hint),
-            "témoin : l'astuce reste affichée ailleurs"
+            "témoin : l’astuce reste affichée ailleurs"
         );
         let with_consent = UiState {
             extension_pending: Some(consent_manifest()),
@@ -9274,6 +9453,8 @@ mod extensions_ui {
                                     | UiAction::ConfirmExtensionInstall
                             )
                         })
+                        // Le voile annule lui aussi, sous les boutons.
+                        .filter(|h| h.rect != c)
                         .collect();
                     for (i, a) in modal.iter().enumerate() {
                         assert!(
@@ -9849,7 +10030,10 @@ mod extensions_ui {
             .unwrap()
             .rect;
         let (bx, by) = center(&bg_btn);
-        assert_eq!(f_inst.hit_test_main(bx, by), Some(UiAction::NoOp));
+        assert_eq!(
+            f_inst.hit_test_main(bx, by),
+            Some(UiAction::CancelExtensionInstall)
+        );
 
         // 2. Mise à jour vérifiée depuis le catalogue (1.0.0 -> 1.1.0).
         let ui_update = UiState {
@@ -10056,7 +10240,7 @@ mod extensions_ui {
             .find(|t| {
                 (t.x - cancel_rect.x).abs() < 0.5 && (t.max_width - cancel_rect.width).abs() < 0.5
             })
-            .expect("libellé du bouton d'annulation à 200×420");
+            .expect("libellé du bouton d’annulation à 200×420");
         assert!(
             cancel_span.text.chars().count() as f32 * cancel_span.size * 0.56
                 <= cancel_rect.width - 10.0 + 0.01,
@@ -10087,7 +10271,7 @@ mod extensions_ui {
                 (t.x - normal_cancel.x).abs() < 0.5
                     && (t.max_width - normal_cancel.width).abs() < 0.5
             })
-            .expect("libellé du bouton d'annulation à 700×520");
+            .expect("libellé du bouton d’annulation à 700×520");
         assert_eq!(normal_cancel_span.text, "Annuler");
     }
 }
@@ -10237,7 +10421,7 @@ fn classic_autohide_moves_the_toolbar_and_settings_below_the_tabs() {
                 .texts
                 .iter()
                 .find(|t| {
-                    t.text == "Réglages"
+                    t.text == "Paramètres"
                         && t.x >= tab.x
                         && t.x < tab.x + tab.width
                         && t.y >= tab.y
@@ -10514,6 +10698,340 @@ fn customize_offers_tab_autohide_only_in_classic_layout() {
                 f.hit_test_main(x, y),
                 Some(UiAction::ToggleClassicTabsAutohide)
             );
+        }
+    }
+}
+
+/// Confirmation des effacements : même boîte partout, lisible et sûre dans toutes les tailles.
+mod confirmations {
+    use super::*;
+    use crate::state::HitBox;
+    use crate::PendingConfirmation;
+
+    fn all() -> [PendingConfirmation; 5] {
+        [
+            PendingConfirmation::ClearHistory,
+            PendingConfirmation::ClearBrowsingData,
+            PendingConfirmation::DeletePassword {
+                id: 7,
+                site: "https://comptes.exemple-assez-long.fr".into(),
+                username: "prenom.nom@exemple.fr".into(),
+            },
+            PendingConfirmation::DeleteBookmarks(vec![1, 2, 3]),
+            PendingConfirmation::DeleteBookmarkFolder {
+                id: 4,
+                name: "Travail".into(),
+                bookmarks: 12,
+                subfolders: 1,
+            },
+        ]
+    }
+
+    fn asking(pending: PendingConfirmation) -> UiState {
+        let mut ui = UiState::default();
+        ui.request_confirmation(pending);
+        ui
+    }
+
+    fn render(
+        b: &BrowserState,
+        ui: &UiState,
+        theme: ResolvedTheme,
+        size: (f32, f32),
+        inline: bool,
+    ) -> FrameOutput {
+        build_frame(&RenderInput {
+            theme,
+            width: size.0,
+            height: size.1,
+            inline_overlay: inline,
+            ..test_input(b, ui)
+        })
+    }
+
+    fn button(boxes: &[HitBox], action: &UiAction) -> Rect {
+        boxes
+            .iter()
+            .rev()
+            .find(|h| h.action == *action)
+            .unwrap_or_else(|| panic!("{action:?} absente"))
+            .rect
+    }
+
+    #[test]
+    fn every_deletion_reads_in_full_and_offers_cancel_then_confirm_in_all_window_sizes() {
+        let (cancel, confirm) = (UiAction::CancelConfirmation, UiAction::ConfirmPendingAction);
+        for layout in [
+            LayoutMode::Horizontal,
+            LayoutMode::Vertical,
+            LayoutMode::Compact,
+        ] {
+            let b = browser(layout);
+            for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+                for size in [(480.0, 400.0), (1280.0, 800.0)] {
+                    for pending in all() {
+                        let ui = asking(pending.clone());
+                        let f = render(&b, &ui, theme, size, true);
+                        let card = f.overlay_panels[0].0;
+                        assert!(
+                            card.x >= 0.0
+                                && card.y >= 0.0
+                                && card.x + card.width <= size.0
+                                && card.y + card.height <= size.1,
+                            "{pending:?} {size:?} {card:?}"
+                        );
+                        let left = button(&f.hit_boxes, &cancel);
+                        let right = button(&f.hit_boxes, &confirm);
+                        assert_eq!(left.width, right.width);
+                        assert_eq!((left.height, left.y), (right.height, right.y));
+                        assert!(left.height >= 32.0 && left.x + left.width < right.x);
+                        for (rect, action) in [(left, &cancel), (right, &confirm)] {
+                            let (x, y) = center(&rect);
+                            assert_eq!(f.hit_test_main(x, y).as_ref(), Some(action));
+                            assert!(contains(&card, x, y));
+                        }
+                        // Le message entier est à l'écran, sans troncature.
+                        let text = f
+                            .main_list
+                            .overlay_texts
+                            .iter()
+                            .map(|t| t.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        assert!(
+                            text.contains("irréversible."),
+                            "{pending:?} {size:?} {text}"
+                        );
+                        // Rien de l'interface située derrière n'est cliquable.
+                        for (x, y) in [
+                            (2.0, 2.0),
+                            (size.0 - 2.0, 2.0),
+                            (size.0 / 2.0, size.1 - 2.0),
+                        ] {
+                            assert_eq!(f.hit_test_main(x, y), Some(cancel.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_covers_web_pages_from_its_own_window() {
+        let mut b = browser(LayoutMode::Compact);
+        b.open_url_in_new_tab("https://exemple.fr", 1);
+        let ui = asking(PendingConfirmation::ClearBrowsingData);
+        let f = render(&b, &ui, ResolvedTheme::Dark, (480.0, 400.0), false);
+        assert_eq!(
+            f.overlay_rect,
+            Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 480.0,
+                height: 400.0
+            })
+        );
+        for action in [UiAction::CancelConfirmation, UiAction::ConfirmPendingAction] {
+            let rc = button(&f.overlay_hit_boxes, &action);
+            let (x, y) = center(&rc);
+            assert_eq!(f.hit_test_overlay(x, y), Some(action.clone()));
+        }
+        assert_eq!(
+            f.hit_test_overlay(4.0, 200.0),
+            Some(UiAction::CancelConfirmation)
+        );
+
+        // Sans transparence, la fenêtre se limite à la carte et reste complète.
+        let f = build_frame(&RenderInput {
+            overlay_opaque: true,
+            width: 480.0,
+            height: 400.0,
+            ..test_input(&b, &ui)
+        });
+        let window = f.overlay_rect.unwrap();
+        assert!(window.width < 480.0 && window.height < 400.0);
+        for action in [UiAction::CancelConfirmation, UiAction::ConfirmPendingAction] {
+            let rc = button(&f.overlay_hit_boxes, &action);
+            assert!(rc.x >= 0.0 && rc.x + rc.width <= window.width, "{action:?}");
+            assert!(rc.y >= 0.0 && rc.y + rc.height <= window.height);
+        }
+    }
+
+    #[test]
+    fn unreadable_confirmation_only_offers_to_cancel() {
+        let b = browser(LayoutMode::Horizontal);
+        for size in [(150.0, 120.0), (90.0, 80.0), (480.0, 90.0)] {
+            let ui = asking(PendingConfirmation::ClearBrowsingData);
+            let f = render(&b, &ui, ResolvedTheme::Light, size, true);
+            assert!(!has(&f, &UiAction::ConfirmPendingAction), "{size:?}");
+            assert!(has(&f, &UiAction::CancelConfirmation), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn requesting_or_closing_a_confirmation_leaves_no_menu_behind() {
+        let mut ui = UiState {
+            menu_open: true,
+            omnibox_open: true,
+            move_bookmarks_menu_open: true,
+            ..UiState::default()
+        };
+        ui.request_confirmation(PendingConfirmation::ClearHistory);
+        assert!(!ui.menu_open && !ui.omnibox_open && !ui.move_bookmarks_menu_open);
+        assert!(!ui.dialog_confirm_focused);
+        ui.dialog_confirm_focused = true;
+        // Fermer tous les panneaux annule aussi la demande ; la suivante repart sur « Annuler ».
+        ui.close_all_menus();
+        assert_eq!(ui.pending_confirmation, None);
+        assert!(!ui.dialog_confirm_focused);
+        assert_eq!(ui.confirmation_actions(), None);
+    }
+}
+
+/// Lisibilité des libellés dans les petites fenêtres : rien d'utile n'est coupé en silence.
+mod readable_labels {
+    use super::*;
+    use crate::draw::safe_text_width;
+
+    fn at<'a>(b: &'a BrowserState, ui: &'a UiState, size: (f32, f32)) -> FrameOutput {
+        build_frame(&RenderInput {
+            width: size.0,
+            height: size.1,
+            inline_overlay: true,
+            ..test_input(b, ui)
+        })
+    }
+
+    #[test]
+    fn menu_shortcuts_are_shown_whole_or_not_at_all() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.test/", 1);
+        for submenu in [
+            None,
+            Some(MainSubmenu::History),
+            Some(MainSubmenu::MoreTools),
+        ] {
+            let ui = UiState {
+                menu_open: true,
+                active_submenu: submenu,
+                ..UiState::default()
+            };
+            for size in [(1280.0, 800.0), (480.0, 400.0)] {
+                let f = at(&b, &ui, size);
+                let shortcuts: Vec<_> = f
+                    .main_list
+                    .overlay_texts
+                    .iter()
+                    .filter(|t| t.text.contains('⌘') || t.text.contains("Ctrl+"))
+                    .collect();
+                assert!(!shortcuts.is_empty(), "{submenu:?} {size:?}");
+                for t in shortcuts {
+                    assert!(
+                        t.max_width >= safe_text_width(&t.text, t.size),
+                        "{} coupé dans {submenu:?} à {size:?}",
+                        t.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_history_submenu_keeps_its_commands_readable() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.test/", 1);
+        let ui = UiState {
+            menu_open: true,
+            active_submenu: Some(MainSubmenu::History),
+            ..UiState::default()
+        };
+        let labels = |b: &BrowserState| -> Vec<String> {
+            let f = at(b, &ui, (480.0, 400.0));
+            let texts = f.main_list.overlay_texts.into_iter();
+            texts
+                .inspect(|t| {
+                    // Les titres de groupe ne passent pas par la troncature : ils doivent tenir.
+                    let width = t.text.chars().count() as f32 * t.size * 0.5;
+                    let heading = t.text.contains("fermé");
+                    assert!(!heading || width <= t.max_width, "{} coupé", t.text);
+                })
+                .map(|t| t.text)
+                .collect()
+        };
+        let empty = labels(&b);
+        for label in [
+            "Historique complet",
+            "Aucun onglet fermé",
+            "Effacer les données…",
+        ] {
+            assert!(empty.iter().any(|t| t == label), "{label} : {empty:?}");
+        }
+        let closed = b.open_url_in_new_tab("https://ferme.test/", 2);
+        b.close_tab(closed, 3);
+        assert!(labels(&b).iter().any(|t| t == "Onglets récemment fermés"));
+    }
+
+    #[test]
+    fn internal_tabs_carry_the_title_of_their_page() {
+        for (page, title) in [
+            (InternalPage::Settings, "Paramètres"),
+            (InternalPage::Memory, "Moniteur Mémoire"),
+            (InternalPage::History, "Historique"),
+            (InternalPage::Downloads, "Téléchargements"),
+            (InternalPage::Extensions, "Extensions"),
+        ] {
+            let mut b = browser(LayoutMode::Horizontal);
+            b.navigate_active(page.url(), 1);
+            let tab = b.active_tab.and_then(|id| b.tab(id)).unwrap();
+            assert_eq!(tab.title, title);
+            let f = at(&b, &UiState::default(), (1280.0, 800.0));
+            // Une fois dans l'onglet, une fois en titre de page.
+            let shown = f.main_list.texts.iter().filter(|t| t.text == title);
+            assert!(shown.count() >= 2, "{title}");
+        }
+    }
+
+    #[test]
+    fn memory_rows_move_details_under_the_title_when_columns_would_be_cut() {
+        let mut b = browser(LayoutMode::Horizontal);
+        let id = b.open_url_in_new_tab("https://exemple.test/", 1);
+        b.toggle_pin(id);
+        b.navigate_active(InternalPage::Memory.url(), 2);
+        let ui = UiState::default();
+        let wide = at(&b, &ui, (1280.0, 800.0));
+        assert!(wide.main_list.texts.iter().any(|t| t.text == "Moteur"));
+        let narrow = at(&b, &ui, (480.0, 400.0));
+        let texts = &narrow.main_list.texts;
+        assert!(texts.iter().all(|t| t.text != "Moteur"));
+        let details = texts.iter().find(|t| t.text.contains(" · Actif")).unwrap();
+        assert!(!details.text.ends_with('…'), "{}", details.text);
+        for h in &narrow.hit_boxes {
+            if matches!(h.action, UiAction::TogglePinTab(_)) {
+                assert!(details.x + details.max_width <= h.rect.x);
+            }
+        }
+    }
+
+    #[test]
+    fn omnibox_panel_keeps_equal_margins_in_a_small_window() {
+        for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+            let mut b = browser(layout);
+            b.open_url_in_new_tab("https://exemple.test/", 1);
+            let ui = UiState {
+                omnibox_open: true,
+                ..UiState::default()
+            };
+            let f = at(&b, &ui, (480.0, 400.0));
+            let quads = f.main_list.overlay_quads.iter();
+            let panel = quads
+                .filter(|q| q.width > 200.0 && q.width < 480.0 && q.height > 40.0)
+                .max_by(|a, b| a.width.total_cmp(&b.width))
+                .unwrap_or_else(|| panic!("panneau absent : {layout:?}"));
+            let right = 480.0 - panel.x - panel.width;
+            assert!(panel.x >= 0.0 && right >= 0.0, "{layout:?}");
+            if layout == LayoutMode::Horizontal {
+                assert!((panel.x - right).abs() <= 1.0, "{} / {right}", panel.x);
+            }
         }
     }
 }

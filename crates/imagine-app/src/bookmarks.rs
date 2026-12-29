@@ -2,7 +2,7 @@
 
 use imagine_core::{classify_input, Bookmark, InputIntent, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_storage::StorageResult;
-use imagine_ui::BookmarkPopoverState;
+use imagine_ui::{counted, search_key, BookmarkPopoverState};
 
 use super::{Shared, WindowCommand, WindowContext};
 
@@ -105,6 +105,7 @@ impl WindowContext<'_> {
             let result = self.shared.storage.remove_bookmark(id);
             if self.bookmark_result(result) {
                 self.win.close_popups();
+                self.show_toast("Favori supprimé");
             }
         }
     }
@@ -124,7 +125,10 @@ impl WindowContext<'_> {
             }
         }
         self.shared.reload_bookmarks();
-        self.show_toast(format!("{added} favori(s) ajouté(s)"));
+        self.show_toast(match added {
+            0 => "Aucun nouvel onglet à ajouter aux favoris".into(),
+            n => counted(n, "favori ajouté", "favoris ajoutés"),
+        });
     }
 
     pub(super) fn open_folder_urls(&mut self, folder: i64, new_window: bool, now: u64) {
@@ -232,6 +236,7 @@ impl WindowContext<'_> {
         );
         if self.bookmark_result(result) {
             self.win.ui.add_bookmark_modal_open = false;
+            self.show_toast("Favori ajouté");
         }
     }
 
@@ -250,6 +255,7 @@ impl WindowContext<'_> {
                 self.move_selected_bookmarks(id);
             } else {
                 self.select_bookmark_folder(id);
+                self.show_toast("Dossier créé");
             }
         }
         self.bookmark_result(result);
@@ -261,7 +267,9 @@ impl WindowContext<'_> {
             .storage
             .move_bookmarks(&self.win.ui.bookmarks_selected_ids, folder);
         if self.bookmark_result(result) {
+            let moved = self.win.ui.bookmarks_selected_ids.len();
             self.select_bookmark_folder(folder);
+            self.show_toast(counted(moved, "favori déplacé", "favoris déplacés"));
         }
     }
 }
@@ -280,20 +288,4 @@ fn folder_of(bookmark: &Bookmark) -> i64 {
 
 pub(super) fn is_web_url(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
-}
-
-// Même normalisation que la recherche du gestionnaire.
-fn search_key(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'à' | 'â' | 'ä' => 'a',
-            'ç' => 'c',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'î' | 'ï' => 'i',
-            'ô' | 'ö' => 'o',
-            'ù' | 'û' | 'ü' => 'u',
-            _ => c,
-        })
-        .collect()
 }

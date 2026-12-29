@@ -418,6 +418,20 @@ fn seed_recent_searches(tx: &Transaction<'_>) -> StorageResult<()> {
     Ok(())
 }
 
+/// Termes d'une recherche dont la ponctuation compte (« c++ », « a.com »), en minuscules.
+/// Le schéma, l'apostrophe, le trait d'union et la ponctuation qui entoure un mot sont ignorés.
+fn punctuated_terms(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '’' | '-'))
+        .map(|term| {
+            let term = term.split_once("://").map_or(term, |(_, rest)| rest);
+            term.trim_matches(|c: char| "\"“”«»()[],;:!?".contains(c))
+                .to_lowercase()
+        })
+        .filter(|t| t.chars().any(char::is_alphanumeric) && t.chars().any(|c| !c.is_alphanumeric()))
+        .collect()
+}
+
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
     Ok(HistoryEntry {
         id: r.get(0)?,
@@ -844,6 +858,9 @@ impl Storage {
         let only_plain = query
             .chars()
             .all(|c| c.is_alphanumeric() || c.is_whitespace());
+        // FTS ignore la ponctuation : « c++ » y devient « c* » et ramènerait tous les « .com ».
+        let exact = punctuated_terms(query);
+        let sql_limit = if exact.is_empty() { limit as i64 } else { -1 };
         let mut out = Vec::new();
         if !tokens.is_empty() {
             let sql = format!(
@@ -852,9 +869,19 @@ impl Storage {
                  ORDER BY bm25(history_fts), h.visit_count DESC, h.last_visited_ms DESC LIMIT ?2"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(params![tokens.join(" "), limit as i64], row_to_entry)?;
+            let rows = stmt.query_map(params![tokens.join(" "), sql_limit], row_to_entry)?;
             for r in rows {
-                out.push(r?);
+                if out.len() >= limit {
+                    break;
+                }
+                let e = r?;
+                if !exact.is_empty() {
+                    let (url, title) = (e.url.to_lowercase(), e.title.to_lowercase());
+                    if !exact.iter().all(|t| url.contains(t) || title.contains(t)) {
+                        continue;
+                    }
+                }
+                out.push(e);
             }
         }
         if out.is_empty() || !only_plain {
@@ -1778,6 +1805,35 @@ mod tests {
         assert_eq!(s.search_history("https://a.com/x?", 5).unwrap().len(), 1);
         assert_eq!(s.search_history("\"(*", 5).unwrap().len(), 0);
         assert_eq!(s.search_history("a.com", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn punctuated_search_ignores_unrelated_prefixes() {
+        let s = Storage::open_in_memory().unwrap();
+        for i in 0..20 {
+            s.record_visit(&format!("https://meteo{i}.example.com/"), "Météo", 10 + i)
+                .unwrap();
+        }
+        s.record_visit("https://isocpp.org/", "Apprendre le C++ moderne", 1)
+            .unwrap();
+        s.record_visit("https://amazon.com/", "Amazon", 2).unwrap();
+        s.record_visit("https://a.com/", "A", 3).unwrap();
+        s.record_visit("https://exemple.fr/", "C’est l’été à la plage", 4)
+            .unwrap();
+        let urls = |query: &str| -> Vec<String> {
+            let found = s.search_history(query, 5).unwrap();
+            found.into_iter().map(|e| e.url).collect()
+        };
+        assert_eq!(urls("c++"), ["https://isocpp.org/"]);
+        assert_eq!(urls("c++ apprendre"), ["https://isocpp.org/"]);
+        assert_eq!(urls("a.com"), ["https://a.com/"]);
+        assert_eq!(urls("http://a.com"), ["https://a.com/"]);
+        // Mots non contigus, accents et apostrophe droite : la ponctuation d'un mot ne filtre pas.
+        assert_eq!(urls("plage ete"), ["https://exemple.fr/"]);
+        assert_eq!(urls("l'été"), ["https://exemple.fr/"]);
+        assert_eq!(urls("\"plage\" ?"), ["https://exemple.fr/"]);
+        assert!(urls("c#").is_empty());
+        assert_eq!(urls("example.com").len(), 5);
     }
 
     #[test]

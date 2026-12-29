@@ -1048,8 +1048,8 @@ impl BrowserState {
 fn internal_title(p: InternalPage) -> &'static str {
     match p {
         InternalPage::NewTab => "Nouvel onglet",
-        InternalPage::Memory => "Mémoire",
-        InternalPage::Settings => "Réglages",
+        InternalPage::Memory => "Moniteur Mémoire",
+        InternalPage::Settings => "Paramètres",
         InternalPage::History => "Historique",
         InternalPage::Bookmarks => "Favoris",
         InternalPage::Passwords => "Mots de passe",

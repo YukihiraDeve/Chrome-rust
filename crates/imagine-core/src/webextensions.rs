@@ -61,13 +61,13 @@ impl WebExtension {
             return Err("aucune origine ciblée".to_string());
         }
         if self.origins.len() > MAX_WEBEXT_ORIGINS {
-            return Err(format!("trop d'origines (maximum {MAX_WEBEXT_ORIGINS})"));
+            return Err(format!("trop d’origines (maximum {MAX_WEBEXT_ORIGINS})"));
         }
         let mut seen = HashSet::new();
         for origin in &self.origins {
             validate_webextension_origin(origin)?;
             if !seen.insert(origin.as_str()) {
-                return Err(format!("l'origine « {origin} » est répétée"));
+                return Err(format!("l’origine « {origin} » est répétée"));
             }
         }
         if !self.origins.windows(2).all(|w| w[0] < w[1]) {
@@ -79,9 +79,9 @@ impl WebExtension {
     /// Permissions lisibles (français) à présenter avant le consentement.
     pub fn permissions(&self) -> Vec<String> {
         let mut out = vec![
-            "Exécuter le code d'un tiers dans les pages des sites listés ci-dessous : ce code \
+            "Exécuter le code d’un tiers dans les pages des sites listés ci-dessous : ce code \
              peut lire et modifier leur contenu (texte, formulaires, saisies, éléments affichés) \
-             et agir comme vous sur ces sites. Imagine n'analyse pas la sûreté de ce code."
+             et agir comme vous sur ces sites. Imagine n’analyse pas la sûreté de ce code."
                 .to_string(),
         ];
         out.extend(self.origins.iter().map(|origin| {
@@ -103,7 +103,7 @@ pub fn validate_webextensions(items: &[WebExtension]) -> Result<(), String> {
         item.validate()
             .map_err(|e| format!("WebExtension « {} » : {e}", item.name))?;
         if !ids.insert(item.id.as_str()) {
-            return Err(format!("l'identifiant de « {} » est répété", item.name));
+            return Err(format!("l’identifiant de « {} » est répété", item.name));
         }
     }
     Ok(())
@@ -187,9 +187,9 @@ pub fn validate_webextension_origin(origin: &str) -> Result<(), String> {
 /// Refusés : tout autre schéma que https, `<all_urls>`, jokers de schéma ou de domaine
 /// (`*.example.org`), ports, IP et domaines internes ; le chemin n'accepte qu'un `*` final.
 pub fn parse_match_pattern(pattern: &str) -> Result<String, String> {
-    let bad = |why: &str| format!("motif d'accès « {pattern} » refusé : {why}");
+    let bad = |why: &str| format!("motif d’accès « {pattern} » refusé : {why}");
     if pattern == "<all_urls>" || pattern.starts_with("*://") || pattern.starts_with("*/") {
-        return Err(bad("l'accès à tous les sites n'est pas pris en charge"));
+        return Err(bad("l’accès à tous les sites n’est pas pris en charge"));
     }
     let rest = pattern
         .strip_prefix("https://")
@@ -279,7 +279,7 @@ mod tests {
         let a = sample();
         assert!(
             validate_webextensions(&[a.clone(), a]).is_err(),
-            "doublon d'id"
+            "doublon d’id"
         );
         let many: Vec<WebExtension> = (0..=MAX_WEBEXTENSIONS)
             .map(|i| WebExtension {
@@ -314,7 +314,7 @@ mod tests {
     fn permissions_are_explicit_in_french() {
         let p = sample().permissions();
         assert!(p[0].contains("lire et modifier"));
-        assert!(p[0].contains("code d'un tiers"));
+        assert!(p[0].contains("code d’un tiers"));
         assert_eq!(p.len(), 3);
         assert!(p.iter().any(|l| l.contains("https://www.example.org")));
     }

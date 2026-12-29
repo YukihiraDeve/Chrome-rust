@@ -35,6 +35,7 @@ pub fn primary_modifier() -> ModifiersState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutCmd {
     OpenOmnibox,
+    ToggleMenu,
     NewTab,
     NewWindow,
     CloseTab,
@@ -209,6 +210,9 @@ pub fn map_shortcut_for(
     if matches!(key, Key::Named(NamedKey::F6)) {
         return Some(ShortcutCmd::OpenOmnibox);
     }
+    if matches!(key, Key::Named(NamedKey::F10)) && mods.is_empty() {
+        return Some(ShortcutCmd::ToggleMenu);
+    }
     if matches!(key, Key::Named(NamedKey::F12)) {
         return Some(ShortcutCmd::ToggleDevTools);
     }
@@ -239,6 +243,7 @@ pub fn map_shortcut_for(
                 "b" => return Some(ShortcutCmd::OpenBookmarksManager),
                 "i" | "j" | "c" => return Some(ShortcutCmd::ToggleDevTools),
                 "u" => return Some(ShortcutCmd::ViewPageSource),
+                "l" => return Some(ShortcutCmd::OpenDownloads),
                 _ => {}
             },
             Key::Named(NamedKey::ArrowRight) => return Some(ShortcutCmd::NextTab),
@@ -257,6 +262,11 @@ pub fn map_shortcut_for(
         return match key {
             Key::Character(c) if mods == ModifiersState::ALT && c.eq_ignore_ascii_case("p") => {
                 Some(ShortcutCmd::TogglePip)
+            }
+            Key::Character(c)
+                if !super_primary && mods == ModifiersState::ALT && c.eq_ignore_ascii_case("f") =>
+            {
+                Some(ShortcutCmd::ToggleMenu)
             }
             Key::Named(NamedKey::ArrowLeft) => Some(ShortcutCmd::Back),
             Key::Named(NamedKey::ArrowRight) => Some(ShortcutCmd::Forward),
@@ -386,6 +396,7 @@ pub fn map_webview_shortcut_for(
         "ArrowRight" => Key::Named(NamedKey::ArrowRight),
         "F5" => Key::Named(NamedKey::F5),
         "F6" => Key::Named(NamedKey::F6),
+        "F10" => Key::Named(NamedKey::F10),
         "F12" => Key::Named(NamedKey::F12),
         s if s.chars().count() == 1 => Key::Character(s.into()),
         _ => return None,
@@ -449,6 +460,44 @@ pub fn map_edit(key: &Key, text: Option<&str>, mods: ModifiersState) -> Option<E
     }
     let t = text?;
     (!t.is_empty() && !t.chars().any(char::is_control)).then(|| EditCmd::Insert(t.to_string()))
+}
+
+/// Convertit une touche clavier en commande de navigation du menu principal ⋯.
+/// Préserve toute combinaison avec Cmd, Ctrl ou Alt pour les raccourcis plateforme.
+pub fn map_menu_nav_key(
+    key: &Key,
+    mods: ModifiersState,
+    repeat: bool,
+) -> Option<imagine_ui::MenuNavKey> {
+    use imagine_ui::MenuNavKey;
+    if mods.control_key() || mods.super_key() || mods.alt_key() {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::Escape) if mods.is_empty() && !repeat => Some(MenuNavKey::Escape),
+        Key::Named(NamedKey::ArrowUp) if mods.is_empty() => Some(MenuNavKey::Up),
+        Key::Named(NamedKey::ArrowDown) if mods.is_empty() => Some(MenuNavKey::Down),
+        Key::Named(NamedKey::ArrowLeft) if mods.is_empty() => Some(MenuNavKey::Left),
+        Key::Named(NamedKey::ArrowRight) if mods.is_empty() => Some(MenuNavKey::Right),
+        Key::Named(NamedKey::Home) if mods.is_empty() => Some(MenuNavKey::Home),
+        Key::Named(NamedKey::End) if mods.is_empty() => Some(MenuNavKey::End),
+        Key::Named(NamedKey::PageUp) if mods.is_empty() => Some(MenuNavKey::PageUp),
+        Key::Named(NamedKey::PageDown) if mods.is_empty() => Some(MenuNavKey::PageDown),
+        Key::Named(NamedKey::Tab) if mods.is_empty() => Some(MenuNavKey::Tab),
+        Key::Named(NamedKey::Tab) if mods == ModifiersState::SHIFT => Some(MenuNavKey::BackTab),
+        Key::Named(NamedKey::Enter | NamedKey::Space) if mods.is_empty() && !repeat => {
+            Some(MenuNavKey::Activate)
+        }
+        Key::Character(s) if s == " " && mods.is_empty() && !repeat => Some(MenuNavKey::Activate),
+        _ => None,
+    }
+}
+
+pub fn map_menu_nav_event(
+    event: &KeyEvent,
+    mods: ModifiersState,
+) -> Option<imagine_ui::MenuNavKey> {
+    map_menu_nav_key(&event.logical_key, mods, event.repeat)
 }
 
 #[cfg(test)]
@@ -927,6 +976,7 @@ mod tests {
             ("b", ShortcutCmd::OpenBookmarksManager),
             ("i", ShortcutCmd::ToggleDevTools),
             ("u", ShortcutCmd::ViewPageSource),
+            ("l", ShortcutCmd::OpenDownloads),
         ] {
             assert_eq!(
                 map_shortcut_for(&ch(key), cmd_alt, CMD),
@@ -1140,5 +1190,226 @@ mod tests {
             Some(ShortcutCmd::ToggleCompactTabsPinned)
         );
         assert_eq!(map_shortcut_for(&ch("e"), CMD, CMD), None);
+    }
+
+    #[test]
+    fn menu_toggle_and_navigation_keys_preserve_platform_shortcuts() {
+        use imagine_ui::MenuNavKey;
+
+        let none = ModifiersState::empty();
+        // F10 ouvre/ferme le menu sur macOS et Windows ; Alt+F uniquement sur Windows.
+        for primary in [CMD, CTRL] {
+            assert_eq!(
+                map_shortcut_for(&Key::Named(NamedKey::F10), none, primary),
+                Some(ShortcutCmd::ToggleMenu)
+            );
+            assert_eq!(
+                map_webview_shortcut_for("F10", false, false, false, false, primary),
+                Some(ShortcutCmd::ToggleMenu)
+            );
+        }
+        assert_eq!(
+            map_shortcut_for(&ch("f"), ModifiersState::ALT, CTRL),
+            Some(ShortcutCmd::ToggleMenu)
+        );
+        assert_eq!(map_shortcut_for(&ch("f"), ModifiersState::ALT, CMD), None);
+        // Même règle pour Alt+F relayé par une page Web.
+        assert_eq!(
+            map_webview_shortcut_for("f", false, false, false, true, CTRL),
+            Some(ShortcutCmd::ToggleMenu)
+        );
+        assert_eq!(
+            map_webview_shortcut_for("f", false, false, false, true, CMD),
+            None
+        );
+
+        // Flèches, Tab/Shift+Tab, Home/End, PageUp/Down, Entrée, Espace, Échap.
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::ArrowDown), none, false),
+            Some(MenuNavKey::Down)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::ArrowDown), none, true),
+            Some(MenuNavKey::Down)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::ArrowUp), none, false),
+            Some(MenuNavKey::Up)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::ArrowLeft), none, false),
+            Some(MenuNavKey::Left)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::ArrowRight), none, false),
+            Some(MenuNavKey::Right)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Tab), none, false),
+            Some(MenuNavKey::Tab)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Tab), ModifiersState::SHIFT, false),
+            Some(MenuNavKey::BackTab)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Enter), none, false),
+            Some(MenuNavKey::Activate)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Enter), none, true),
+            None
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Space), none, false),
+            Some(MenuNavKey::Activate)
+        );
+        assert_eq!(
+            map_menu_nav_key(&ch(" "), none, false),
+            Some(MenuNavKey::Activate)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Escape), none, false),
+            Some(MenuNavKey::Escape)
+        );
+        assert_eq!(
+            map_menu_nav_key(&Key::Named(NamedKey::Escape), none, true),
+            None
+        );
+
+        // Les combinaisons avec Cmd / Ctrl / Alt ne sont jamais captées par le menu.
+        for mods in [CMD, CTRL, ModifiersState::ALT] {
+            assert_eq!(
+                map_menu_nav_key(&Key::Named(NamedKey::ArrowLeft), mods, false),
+                None
+            );
+            assert_eq!(
+                map_menu_nav_key(&Key::Named(NamedKey::ArrowRight), mods, false),
+                None
+            );
+            assert_eq!(
+                map_menu_nav_key(&Key::Named(NamedKey::Enter), mods, false),
+                None
+            );
+        }
+    }
+
+    /// Lit un raccourci tel qu'il est affiché (« ⇧⌘N », « Ctrl+Maj+N »).
+    fn parse_shown(shown: &str) -> (Key, ModifiersState) {
+        let mut mods = ModifiersState::empty();
+        let mut rest = shown;
+        while let Some((modifier, tail)) = [
+            ("⌘", CMD),
+            ("⇧", ModifiersState::SHIFT),
+            ("⌥", ModifiersState::ALT),
+            ("Ctrl+", CTRL),
+            ("Maj+", ModifiersState::SHIFT),
+            ("Alt+", ModifiersState::ALT),
+        ]
+        .into_iter()
+        .find_map(|(prefix, m)| rest.strip_prefix(prefix).map(|tail| (m, tail)))
+        {
+            mods |= modifier;
+            rest = tail;
+        }
+        let key = match rest {
+            "⌫" => Key::Named(NamedKey::Backspace),
+            "Suppr" => Key::Named(NamedKey::Delete),
+            other => ch(other),
+        };
+        (key, mods)
+    }
+
+    #[test]
+    fn every_shortcut_shown_in_the_menu_runs_its_own_entry() {
+        use imagine_core::{BrowserState, InternalPage, LayoutMode, MemoryPressure, ResolvedTheme};
+        use imagine_ui::{MainSubmenu, PageData, PlatformChrome, RenderInput, UiAction, UiState};
+
+        let page = UiAction::OpenInternalPage;
+        let action_of = |cmd: ShortcutCmd| match cmd {
+            ShortcutCmd::NewTab => UiAction::NewTab,
+            ShortcutCmd::NewWindow => UiAction::NewWindow,
+            ShortcutCmd::NewPrivateWindow => UiAction::NewPrivateWindow,
+            ShortcutCmd::OpenDownloads => page(InternalPage::Downloads),
+            ShortcutCmd::OpenHistory => page(InternalPage::History),
+            ShortcutCmd::OpenBookmarksManager => page(InternalPage::Bookmarks),
+            ShortcutCmd::OpenSettings => page(InternalPage::Settings),
+            ShortcutCmd::PrintPage => UiAction::PrintPage,
+            ShortcutCmd::SavePage => UiAction::SavePage,
+            ShortcutCmd::FindInPage => UiAction::OpenFindInPage,
+            ShortcutCmd::Quit => UiAction::QuitApp,
+            ShortcutCmd::ToggleBookmark => UiAction::OpenBookmarkPopover,
+            ShortcutCmd::BookmarkAllTabs => UiAction::BookmarkAllTabs,
+            ShortcutCmd::ToggleBookmarksBar => UiAction::ToggleBookmarksBar,
+            ShortcutCmd::ReopenClosedTab => UiAction::ReopenClosedTabAt(0),
+            ShortcutCmd::ClearBrowsingData => UiAction::ClearBrowsingData,
+            ShortcutCmd::TakeScreenshot => UiAction::TakeScreenshot,
+            ShortcutCmd::ViewPageSource => UiAction::ViewPageSource,
+            ShortcutCmd::ReportIssue => UiAction::ReportIssue,
+            other => panic!("commande inattendue dans le menu : {other:?}"),
+        };
+        let mut browser = BrowserState::new_with_defaults(0);
+        browser.settings.layout = LayoutMode::Horizontal;
+        let closed = browser.open_url_in_new_tab("https://ferme.test/", 1);
+        browser.close_tab(closed, 2);
+        browser.open_url_in_new_tab("https://exemple.test/", 3);
+
+        // Les libellés dépendent de la plateforme de compilation, comme les raccourcis.
+        let primary = primary_modifier();
+        let mut checked = 0;
+        for submenu in [
+            None,
+            Some(MainSubmenu::Bookmarks),
+            Some(MainSubmenu::History),
+            Some(MainSubmenu::MoreTools),
+            Some(MainSubmenu::Help),
+        ] {
+            let ui = UiState {
+                menu_open: true,
+                active_submenu: submenu,
+                ..UiState::default()
+            };
+            let f = imagine_ui::build_frame(&RenderInput {
+                browser: &browser,
+                ui: &ui,
+                theme: ResolvedTheme::Light,
+                chrome_translucent_effective: false,
+                platform: PlatformChrome::current(),
+                memory: imagine_platform::MemorySnapshot {
+                    app_bytes: 0,
+                    web_subprocesses_bytes: 0,
+                    total_bytes: 0,
+                    subprocess_count: 0,
+                    pressure: MemoryPressure::Normal,
+                    metric_name: "test",
+                },
+                reader_doc: None,
+                pane_reader_docs: &[],
+                pane_reader_scrolls: &[],
+                width: 1280.0,
+                height: 800.0,
+                resize_inset: 0.0,
+                inline_overlay: true,
+                overlay_opaque: false,
+                floating_separate_layer: false,
+                native_glass_active: false,
+                data: PageData::default(),
+            });
+            for t in &f.main_list.overlay_texts {
+                let shown = ["⌘", "⇧", "⌥", "Ctrl+", "Alt+"];
+                if !shown.iter().any(|prefix| t.text.starts_with(prefix)) {
+                    continue;
+                }
+                let (key, mods) = parse_shown(&t.text);
+                let cmd = map_shortcut_for(&key, mods, primary)
+                    .unwrap_or_else(|| panic!("{} est affiché mais ne fait rien", t.text));
+                let clicked = f
+                    .hit_test_overlay(t.x + t.max_width * 0.5, t.y + t.size * 0.5)
+                    .or_else(|| f.hit_test_main(t.x + t.max_width * 0.5, t.y + t.size * 0.5));
+                assert_eq!(clicked, Some(action_of(cmd)), "{}", t.text);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 15, "{checked} raccourcis trouvés");
     }
 }

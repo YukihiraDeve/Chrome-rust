@@ -135,7 +135,7 @@ impl ExtensionManifest {
             && self.hide.is_empty()
         {
             return Err(
-                "l'extension est vide : elle doit définir un thème, une couleur d'accent, \
+                "l’extension est vide : elle doit définir un thème, une couleur d’accent, \
                  un mot-clé de recherche ou des éléments à masquer"
                     .to_string(),
             );
@@ -152,11 +152,11 @@ impl ExtensionManifest {
                 ThemeMode::Light => "clair",
                 ThemeMode::Dark => "sombre",
             };
-            out.push(format!("Changer le thème de l'interface : thème {label}"));
+            out.push(format!("Changer le thème de l’interface : thème {label}"));
         }
         if let Some(accent) = self.accent {
             out.push(format!(
-                "Changer la couleur d'accent de l'interface : {}",
+                "Changer la couleur d’accent de l’interface : {}",
                 accent.label()
             ));
         }
@@ -184,7 +184,7 @@ impl ExtensionManifest {
 pub fn validate_installation(items: &[InstalledExtension]) -> Result<(), String> {
     if items.len() > MAX_EXTENSIONS {
         return Err(format!(
-            "trop d'extensions installées ({} sur {MAX_EXTENSIONS} au maximum)",
+            "trop d’extensions installées ({} sur {MAX_EXTENSIONS} au maximum)",
             items.len()
         ));
     }
@@ -204,7 +204,7 @@ pub fn validate_installation(items: &[InstalledExtension]) -> Result<(), String>
         }
         if !ids.insert(m.id.as_str()) {
             return Err(format!(
-                "l'identifiant « {} » est installé plusieurs fois",
+                "l’identifiant « {} » est installé plusieurs fois",
                 m.id
             ));
         }
@@ -449,7 +449,7 @@ fn split_search_template(url: &str) -> Result<(&str, &str), String> {
         Some(key) if !key.is_empty() && !key.contains(['=', '%']) => {}
         _ => {
             return Err(invalid(
-                "%s doit être la valeur complète d'un paramètre (par ex. q=%s)",
+                "%s doit être la valeur complète d’un paramètre (par ex. q=%s)",
             ))
         }
     }
@@ -523,11 +523,11 @@ fn validate_hide(rules: &[HideRule]) -> Result<(), String> {
     for rule in rules {
         validate_origin(&rule.origin)?;
         if !origins.insert(rule.origin.as_str()) {
-            return Err(format!("l'origine « {} » est répétée", rule.origin));
+            return Err(format!("l’origine « {} » est répétée", rule.origin));
         }
         if rule.selectors.is_empty() {
             return Err(format!(
-                "aucun sélecteur pour l'origine « {} »",
+                "aucun sélecteur pour l’origine « {} »",
                 rule.origin
             ));
         }

@@ -82,18 +82,18 @@ pub fn is_valid_sha256_hex(s: &str) -> bool {
 /// Valide le nom d'éditeur d'une entrée du catalogue.
 pub fn validate_publisher(publisher: &str) -> Result<(), String> {
     if publisher.trim().is_empty() {
-        return Err("l'éditeur est vide".to_string());
+        return Err("l’éditeur est vide".to_string());
     }
     if publisher != publisher.trim() {
-        return Err("l'éditeur ne doit pas commencer ou finir par un espace".to_string());
+        return Err("l’éditeur ne doit pas commencer ou finir par un espace".to_string());
     }
     if publisher.chars().count() > MAX_PUBLISHER_CHARS {
         return Err(format!(
-            "l'éditeur dépasse {MAX_PUBLISHER_CHARS} caractères"
+            "l’éditeur dépasse {MAX_PUBLISHER_CHARS} caractères"
         ));
     }
     if has_forbidden_char(publisher) {
-        return Err("l'éditeur contient un caractère de contrôle ou invisible".to_string());
+        return Err("l’éditeur contient un caractère de contrôle ou invisible".to_string());
     }
     Ok(())
 }
@@ -129,7 +129,7 @@ pub fn catalog_status(item: &CatalogItem, installed: &[InstalledExtension]) -> C
 pub fn validate_catalog(items: &[CatalogItem]) -> Result<(), String> {
     if items.len() > MAX_EXTENSIONS {
         return Err(format!(
-            "trop d'entrées dans le catalogue ({} sur {MAX_EXTENSIONS} au maximum)",
+            "trop d’entrées dans le catalogue ({} sur {MAX_EXTENSIONS} au maximum)",
             items.len()
         ));
     }
@@ -140,7 +140,7 @@ pub fn validate_catalog(items: &[CatalogItem]) -> Result<(), String> {
             .map_err(|e| format!("catalogue « {} » : {e}", item.manifest.id))?;
         if !ids.insert(item.manifest.id.as_str()) {
             return Err(format!(
-                "l'identifiant « {} » apparaît plusieurs fois dans le catalogue",
+                "l’identifiant « {} » apparaît plusieurs fois dans le catalogue",
                 item.manifest.id
             ));
         }

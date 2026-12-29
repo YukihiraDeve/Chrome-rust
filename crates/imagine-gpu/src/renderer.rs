@@ -252,10 +252,16 @@ fn select_ui_sans_serif<'a>(
 fn text_area_layout(span: &TextSpan, scale: f32) -> (f32, f32, TextBounds) {
     let left = (span.x * scale).round();
     let top = (span.y * scale).round();
+    // Aligné à droite, le dernier glyphe peut être arrondi un pixel plus loin que la zone.
+    let spill = if span.align == TextAlign::Right && span.max_width > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
     let bounds = TextBounds {
         left: left as i32,
         top: top as i32,
-        right: (left + (span.max_width * scale).ceil().max(0.0)) as i32,
+        right: (left + (span.max_width * scale).ceil().max(0.0) + spill) as i32,
         bottom: (top + (span.max_height * scale).ceil().max(0.0)) as i32,
     };
     (left, top, bounds)

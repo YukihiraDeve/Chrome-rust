@@ -7,17 +7,18 @@ use imagine_core::{
     OTHER_BOOKMARKS_FOLDER_ID,
 };
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+use imagine_gpu::{FontWeight, TextAlign};
 
+use crate::dialog;
 use crate::draw::{contains, r, Painter};
 use crate::layout::{
     animated_bookmark_rect, bookmark_slot, draw_bookmark_slot, FrameOutput, RenderInput,
 };
 use crate::menu::{bookmark_action, bookmark_label, folder_icon, folder_name};
 use crate::pages::{
-    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_intersection,
-    page_painter, search_field, search_key, small_button, split_page, text_field,
-    PAGE_NAV_BREAKPOINT,
+    accent_button, append_page_view, bookmark_outline, find_shortcut, fit_label, inset_x,
+    page_intersection, page_painter, search_field, search_key, small_button, split_page,
+    FieldFocus, PAGE_NAV_BREAKPOINT,
 };
 use crate::state::{BookmarkDragSurface, PlatformChrome, UiAction};
 
@@ -499,10 +500,21 @@ fn draw_folder(
     }
     let col = inset_x(view, if view.width < 420.0 { 12.0 } else { 23.0 });
     let tools_inline = col.width >= 665.0;
+    let short_view = !tools_inline && view.height < 260.0;
     let header_h = if tools_inline {
         94.0
     } else if col.width >= 395.0 {
-        135.0
+        if short_view {
+            if model.path.len() > 1 {
+                122.0
+            } else {
+                104.0
+            }
+        } else {
+            135.0
+        }
+    } else if short_view {
+        152.0
     } else {
         177.0
     };
@@ -524,12 +536,26 @@ fn draw_folder(
     } else {
         0.0
     };
+    let fixed_header = leading_h + 104.0 <= view.height;
+    let avail_after_header = if fixed_header {
+        (view.height - leading_h - menu_h).max(0.0)
+    } else {
+        (view.height - menu_h).max(0.0)
+    };
+    let empty_compact = model.row_count() == 0 && avail_after_header < 184.0;
     let list_h = if model.row_count() == 0 {
-        192.0
+        if empty_compact {
+            if model.searching {
+                76.0
+            } else {
+                104.0
+            }
+        } else {
+            192.0
+        }
     } else {
         TABLE_HEADER_H + ROW_H * model.row_count() as f32 + 8.0
     };
-    let fixed_header = leading_h + 104.0 <= view.height;
     let scroll_h = if fixed_header {
         menu_h + list_h
     } else {
@@ -554,6 +580,7 @@ fn draw_folder(
         r(col.x, top, col.width, header_h),
         model,
         tools_inline,
+        short_view,
     );
     if selected > 0 {
         draw_selection(
@@ -578,7 +605,7 @@ fn draw_folder(
     if model.row_count() == 0 {
         let empty_y = list.y
             + if fixed_header {
-                (scroll_view.height - menu_h - list_h - leading_h).max(0.0) / 2.0
+                (scroll_view.height - menu_h - list_h).max(0.0) / 2.0
             } else {
                 0.0
             };
@@ -587,6 +614,8 @@ fn draw_folder(
             input.platform,
             r(list.x, empty_y, list.width, list.height),
             model,
+            input.ui.bookmarks_search.trim(),
+            empty_compact,
         );
     } else {
         draw_table(&mut body, input, list, model, scroll_view, out);
@@ -600,9 +629,12 @@ fn draw_header(
     rc: Rect,
     model: &BookmarkView<'_>,
     inline: bool,
+    short_view: bool,
 ) {
     let pal = p.pal;
     let heading = inset_x(rc, 8.0);
+    let has_crumbs = model.path.len() > 1;
+    let crumb_y = rc.y + if short_view { 4.0 } else { 13.0 };
     let mut x = heading.x;
     for &id in &model.path[..model.path.len() - 1] {
         let label = format!("{} ›", model.tree.name(input, id));
@@ -610,7 +642,7 @@ fn draw_header(
         if width < 18.0 {
             break;
         }
-        let step = r(x, rc.y + 13.0, width, 19.0);
+        let step = r(x, crumb_y, width, 19.0);
         p.label(
             step,
             &fit_label(&label, width, 11.5),
@@ -621,6 +653,12 @@ fn draw_header(
         x += width;
     }
 
+    let title_y = if short_view {
+        rc.y + if has_crumbs { 22.0 } else { 6.0 }
+    } else {
+        rc.y + 33.0
+    };
+    let summary_y = title_y + if short_view { 27.0 } else { 31.0 };
     let title_w = if inline {
         heading.width - 475.0
     } else {
@@ -631,10 +669,11 @@ fn draw_header(
     } else {
         model.name
     };
+    let title_size = if short_view { 19.5 } else { 22.0 };
     p.text_ex(
-        r(heading.x, rc.y + 33.0, title_w, 31.0),
-        title,
-        22.0,
+        r(heading.x, title_y, title_w, 31.0),
+        &fit_label(title, title_w, title_size),
+        title_size,
         pal.text_primary,
         FontWeight::Bold,
         TextAlign::Left,
@@ -649,8 +688,8 @@ fn draw_header(
         counts.label()
     };
     p.label(
-        r(heading.x, rc.y + 64.0, title_w, 20.0),
-        &summary,
+        r(heading.x, summary_y, title_w, 20.0),
+        &fit_label(&summary, title_w, 12.0),
         12.0,
         pal.text_secondary,
     );
@@ -658,7 +697,14 @@ fn draw_header(
     let split_tools = !inline && rc.width < 395.0;
     let tools_w = if inline { 465.0 } else { heading.width };
     let tools_x = heading.x + heading.width - tools_w;
-    let tools_y = rc.y + if inline { 45.0 } else { 91.0 };
+    let tools_y = if inline {
+        rc.y + 45.0
+    } else if short_view {
+        summary_y + 24.0
+    } else {
+        rc.y + 91.0
+    };
+    let tool_h = if short_view { 32.0 } else { 34.0 };
     let more_w = 34.0_f32.min(tools_w / 4.0);
     let add_w = 140.0_f32.min((tools_w - more_w - 8.0).max(0.0));
     let search_w = if split_tools {
@@ -666,24 +712,24 @@ fn draw_header(
     } else {
         tools_w - add_w - more_w - 18.0
     };
-    let search = r(tools_x, tools_y, search_w, 34.0);
-    let shortcut = match input.platform {
-        PlatformChrome::MacOs => "⌘F",
-        PlatformChrome::Windows => "Ctrl+F",
-    };
+    let search = r(tools_x, tools_y, search_w, tool_h);
     search_field(
         p,
         search,
         &input.ui.bookmarks_search,
         "Rechercher dans les favoris",
-        input.ui.bookmarks_search_focused,
-        shortcut,
+        FieldFocus::new(input.ui.bookmarks_search_focused, input.ui),
+        find_shortcut(input.platform),
     );
     p.hit(search, UiAction::FocusBookmarksSearch);
 
     let add_x = heading.x + heading.width - add_w - more_w - 8.0;
-    let action_y = if split_tools { tools_y + 41.0 } else { tools_y };
-    let add = r(add_x, action_y, add_w, 34.0);
+    let action_y = if split_tools {
+        tools_y + tool_h + 7.0
+    } else {
+        tools_y
+    };
+    let add = r(add_x, action_y, add_w, tool_h);
     accent_button(
         p,
         add,
@@ -692,7 +738,7 @@ fn draw_header(
     );
     small_button(
         p,
-        r(add.x + add.width + 8.0, action_y, more_w, 34.0),
+        r(add.x + add.width + 8.0, action_y, more_w, tool_h),
         "⋯",
         UiAction::ToggleMoveBookmarksMenu,
     );
@@ -751,7 +797,10 @@ fn draw_selection(p: &mut Painter, bar: Rect, count: usize) {
     } else {
         dismiss.x - group_x
     };
-    let open = format!("Ouvrir les {count}");
+    let open = match count {
+        1 => "Ouvrir".to_string(),
+        n => format!("Ouvrir les {n}"),
+    };
     let mut x = group_x;
     for (label, fraction, action, color) in [
         (
@@ -767,7 +816,7 @@ fn draw_selection(p: &mut Painter, bar: Rect, count: usize) {
             pal.text_primary,
         ),
         (
-            "Supprimer",
+            "Supprimer…",
             0.29,
             UiAction::DeleteSelectedBookmarks,
             pal.danger,
@@ -860,28 +909,65 @@ fn draw_menu(
     }
 }
 
-fn draw_empty(p: &mut Painter, platform: PlatformChrome, rc: Rect, model: &BookmarkView<'_>) {
+fn draw_empty(
+    p: &mut Painter,
+    platform: PlatformChrome,
+    rc: Rect,
+    model: &BookmarkView<'_>,
+    query: &str,
+    compact: bool,
+) {
     let pal = p.pal;
     let center = rc.x + rc.width / 2.0;
-    let icon_w = 52.0_f32.min(rc.width);
-    let icon = r(center - icon_w / 2.0, rc.y + 4.0, icon_w, 52.0);
-    p.quad(icon, pal.surface_alt, 26.0);
-    if icon.width >= 14.0 {
-        bookmark_outline(p, icon, pal.text_secondary);
-    }
+    let title_y = if compact {
+        rc.y + 4.0
+    } else {
+        let icon_w = 52.0_f32.min(rc.width);
+        let icon = r(center - icon_w / 2.0, rc.y + 4.0, icon_w, 52.0);
+        p.quad(icon, pal.surface_alt, 26.0);
+        if icon.width >= 14.0 {
+            bookmark_outline(p, icon, pal.text_secondary);
+        }
+        rc.y + 67.0
+    };
     let title = if model.searching {
         "Aucun résultat".into()
     } else {
         format!("Aucun favori dans « {} »", model.name)
     };
+    let title_h = if compact { 24.0 } else { 28.0 };
+    let title_size = if compact { 14.5 } else { 15.0 };
     p.centered(
-        r(rc.x, rc.y + 67.0, rc.width, 28.0),
-        &fit_label(&title, rc.width, 15.0),
-        15.0,
+        r(rc.x, title_y, rc.width, title_h),
+        &fit_label(&title, rc.width, title_size),
+        title_size,
         pal.text_primary,
         FontWeight::SemiBold,
     );
     if model.searching {
+        let detail_y = title_y + if compact { 24.0 } else { 28.0 };
+        let line1 = if query.is_empty() {
+            "Aucun favori ni dossier ne correspond à votre recherche.".to_string()
+        } else {
+            format!("Aucun favori ni dossier ne correspond à « {query} ».")
+        };
+        let line2 = "Essayez un autre mot-clé ou sélectionnez un dossier.";
+        p.centered(
+            r(rc.x, detail_y, rc.width, 20.0),
+            &fit_label(&line1, rc.width, 12.0),
+            12.0,
+            pal.text_secondary,
+            FontWeight::Regular,
+        );
+        if detail_y + 38.0 <= rc.y + rc.height {
+            p.centered(
+                r(rc.x, detail_y + 18.0, rc.width, 20.0),
+                &fit_label(line2, rc.width, 12.0),
+                12.0,
+                pal.text_secondary,
+                FontWeight::Regular,
+            );
+        }
         return;
     }
     let shortcut = match platform {
@@ -889,8 +975,10 @@ fn draw_empty(p: &mut Painter, platform: PlatformChrome, rc: Rect, model: &Bookm
         PlatformChrome::Windows => "Ctrl+D",
     };
     let detail = format!("Ajoutez la page ouverte avec {shortcut}.");
+    let detail_y = title_y + if compact { 23.0 } else { 27.0 };
+    let detail_h = if compact { 22.0 } else { 30.0 };
     p.centered(
-        r(rc.x, rc.y + 94.0, rc.width, 30.0),
+        r(rc.x, detail_y, rc.width, detail_h),
         &fit_label(&detail, rc.width, 12.0),
         12.0,
         pal.text_secondary,
@@ -900,15 +988,21 @@ fn draw_empty(p: &mut Painter, platform: PlatformChrome, rc: Rect, model: &Bookm
     let add_w = 126.0_f32.min((rc.width - gap) * 0.46);
     let import_w = 148.0_f32.min(rc.width - gap - add_w);
     let x = center - (add_w + gap + import_w) / 2.0;
+    let btn_y = if compact {
+        detail_y + 28.0
+    } else {
+        rc.y + 142.0
+    };
+    let btn_h = if compact { 32.0 } else { 34.0 };
     accent_button(
         p,
-        r(x, rc.y + 142.0, add_w, 34.0),
+        r(x, btn_y, add_w, btn_h),
         &fit_label("Ajouter un favori", add_w - 7.0, 12.5),
         UiAction::OpenAddBookmarkModal,
     );
     small_button(
         p,
-        r(x + add_w + gap, rc.y + 142.0, import_w, 34.0),
+        r(x + add_w + gap, btn_y, import_w, btn_h),
         &fit_label("Importer des favoris", import_w - 7.0, 12.0),
         UiAction::OpenInternalPage(InternalPage::Import),
     );
@@ -1221,123 +1315,161 @@ pub(crate) fn french_date(timestamp_ms: u64) -> String {
 
 fn draw_modal(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let ui = input.ui;
-    let pal = p.pal;
-    let adding = ui.add_bookmark_modal_open;
-    let (title, cancel, submit, desired_h) = if adding {
-        (
-            "Ajouter un favori",
-            UiAction::CancelAddBookmarkModal,
-            UiAction::SubmitAddBookmarkModal,
-            253.0,
-        )
-    } else {
-        (
-            "Nouveau dossier",
-            UiAction::CancelNewFolderModal,
-            UiAction::SubmitNewFolderModal,
-            184.0,
-        )
-    };
-    let mut overlay = page_painter(p, input);
-    overlay.quad(rc, Color::from_hex_alpha(0x000000, 0.43), 0.0);
-    overlay.hit(rc, cancel.clone());
-    let width = 428.0_f32.min(rc.width * 0.94);
-    let height = rc.height.min(desired_h);
-    let panel = r(
-        rc.x + (rc.width - width) / 2.0,
-        rc.y + (rc.height - height) / 2.0,
-        width,
-        height,
-    );
-    if height < 28.0 || width < 25.0 {
-        p.append_as_overlay(overlay);
-        return;
-    }
-    let mut form = page_painter(p, input);
-    form.push_quad(
-        Quad::rounded(
-            panel.x,
-            panel.y,
-            panel.width,
-            panel.height,
-            pal.overlay_bg,
-            13.0,
-        )
-        .with_border(pal.border, 1.0),
-    );
-    form.hit(panel, UiAction::NoOp);
-    let inner = inset_x(panel, 22.0);
-    let scale = height / desired_h;
-    let heading = r(inner.x, panel.y + 9.0 * scale, inner.width, 36.0 * scale);
-    form.text_ex(
-        heading,
-        &fit_label(title, heading.width, 18.0),
-        18.0,
-        pal.text_primary,
-        FontWeight::Bold,
-        TextAlign::Left,
-    );
-    let first_label = if adding { "Nom" } else { "Nom du dossier" };
-    let fields = if adding {
-        vec![
-            (
-                first_label,
-                ui.add_bookmark_title.as_str(),
-                "Nom du favori",
-                ui.add_bookmark_field == 0,
-                UiAction::FocusAddBookmarkField(0),
-            ),
-            (
-                "Adresse",
-                ui.add_bookmark_url.as_str(),
-                "https://",
-                ui.add_bookmark_field == 1,
-                UiAction::FocusAddBookmarkField(1),
-            ),
-        ]
-    } else {
-        vec![(
-            first_label,
-            ui.new_folder_name.as_str(),
-            "Nom du dossier",
-            true,
-            UiAction::NoOp,
-        )]
-    };
-    for (i, (label, value, placeholder, focused, action)) in fields.into_iter().enumerate() {
-        let y = panel.y + (51.0 + i as f32 * 68.0) * scale;
-        form.label(
-            r(inner.x, y, inner.width, 20.0 * scale),
+    let form = if ui.add_bookmark_modal_open {
+        let field = |i: u8, label, placeholder, value| dialog::FormField {
             label,
-            12.0,
-            pal.text_secondary,
-        );
-        text_field(
-            &mut form,
-            r(inner.x, y + 22.0 * scale, inner.width, 34.0 * scale),
-            value,
             placeholder,
-            focused,
-            action,
-        );
+            value,
+            focus: FieldFocus::new(ui.add_bookmark_field == i, ui),
+            action: UiAction::FocusAddBookmarkField(i),
+        };
+        dialog::Form {
+            title: "Ajouter un favori",
+            fields: vec![
+                field(0, "Nom", "Nom du favori", ui.add_bookmark_title.as_str()),
+                field(1, "Adresse", "https://", ui.add_bookmark_url.as_str()),
+            ],
+            cancel: UiAction::CancelAddBookmarkModal,
+            submit: ("Ajouter", UiAction::SubmitAddBookmarkModal),
+        }
+    } else {
+        dialog::Form {
+            title: "Nouveau dossier",
+            fields: vec![dialog::FormField {
+                label: "Nom du dossier",
+                placeholder: "Nom du dossier",
+                value: &ui.new_folder_name,
+                focus: FieldFocus::new(true, ui),
+                action: UiAction::NoOp,
+            }],
+            cancel: UiAction::CancelNewFolderModal,
+            submit: ("Créer", UiAction::SubmitNewFolderModal),
+        }
+    };
+    dialog::draw_form(p, rc, form);
+}
+
+#[cfg(test)]
+mod mission_c_tests {
+    use imagine_core::{
+        Bookmark, BookmarksBarMode, BrowserState, InternalPage, LayoutMode, MemoryPressure,
+        ResolvedTheme, BOOKMARKS_BAR_FOLDER_ID,
+    };
+    use imagine_platform::MemorySnapshot;
+
+    use crate::layout::{build_frame, PageData, RenderInput};
+    use crate::state::{PlatformChrome, UiAction, UiState};
+
+    fn render_bookmarks(
+        ui: &UiState,
+        data: PageData<'_>,
+        width: f32,
+        height: f32,
+    ) -> crate::layout::FrameOutput {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.settings.layout = LayoutMode::Horizontal;
+        b.settings.classic_tabs_autohide = false;
+        b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
+        b.navigate_active(InternalPage::Bookmarks.url(), 1);
+        build_frame(&RenderInput {
+            browser: &b,
+            ui,
+            theme: ResolvedTheme::Light,
+            chrome_translucent_effective: false,
+            platform: PlatformChrome::MacOs,
+            memory: MemorySnapshot {
+                app_bytes: 0,
+                web_subprocesses_bytes: 0,
+                total_bytes: 0,
+                subprocess_count: 0,
+                pressure: MemoryPressure::Normal,
+                metric_name: "test",
+            },
+            reader_doc: None,
+            pane_reader_docs: &[],
+            pane_reader_scrolls: &[],
+            width,
+            height,
+            resize_inset: 0.0,
+            inline_overlay: true,
+            overlay_opaque: false,
+            floating_separate_layer: false,
+            native_glass_active: false,
+            data,
+        })
     }
-    let button_w = 94.0_f32.min(inner.width * 0.45);
-    let gap = (inner.width - button_w * 2.0).min(8.0);
-    let y = panel.y + (desired_h - 52.0) * scale;
-    let submit_rc = r(inner.x + inner.width - button_w, y, button_w, 34.0 * scale);
-    small_button(
-        &mut form,
-        r(submit_rc.x - gap - button_w, y, button_w, submit_rc.height),
-        &fit_label("Annuler", button_w, 12.0),
-        cancel,
-    );
-    let text = if adding { "Ajouter" } else { "Créer" };
-    accent_button(
-        &mut form,
-        submit_rc,
-        &fit_label(text, button_w, 12.5),
-        submit,
-    );
-    append_page_view(&mut overlay, form, panel);
-    p.append_as_overlay(overlay);
+
+    #[test]
+    fn empty_folder_and_failed_search_are_distinct_and_clickable_at_480x400() {
+        for (w, h) in [(480.0, 400.0), (1280.0, 800.0)] {
+            // Dossier vide : boutons Ajouter et Importer directement visibles et cliquables.
+            let empty_f = render_bookmarks(&UiState::default(), PageData::default(), w, h);
+            assert!(
+                empty_f
+                    .main_list
+                    .texts
+                    .iter()
+                    .any(|t| t.text.contains("Aucun favori dans")),
+                "titre dossier vide absent à {w}x{h}"
+            );
+            for action in [
+                UiAction::OpenAddBookmarkModal,
+                UiAction::OpenInternalPage(InternalPage::Import),
+                UiAction::FocusBookmarksSearch,
+            ] {
+                let hit = empty_f
+                    .hit_boxes
+                    .iter()
+                    .rev()
+                    .find(|hb| hb.action == action)
+                    .unwrap_or_else(|| panic!("{action:?} absent à {w}x{h}"));
+                let cx = hit.rect.x + hit.rect.width * 0.5;
+                let cy = hit.rect.y + hit.rect.height * 0.5;
+                assert_eq!(
+                    empty_f.hit_test_main(cx, cy),
+                    Some(action.clone()),
+                    "clic {action:?} à {w}x{h}"
+                );
+            }
+
+            // Recherche infructueuse : message distinct + indication utile en français.
+            let items = [Bookmark {
+                id: 1,
+                url: "https://doc.rust-lang.org/".into(),
+                title: "Documentation Rust".into(),
+                folder: String::new(),
+                folder_id: BOOKMARKS_BAR_FOLDER_ID,
+                created_at_ms: 1,
+                position: 0,
+            }];
+            let ui = UiState {
+                bookmarks_search: "python".into(),
+                bookmarks_search_focused: true,
+                ..UiState::default()
+            };
+            let miss_f = render_bookmarks(
+                &ui,
+                PageData {
+                    bookmarks: &items,
+                    ..PageData::default()
+                },
+                w,
+                h,
+            );
+            let texts: Vec<&str> = miss_f
+                .main_list
+                .texts
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            assert!(texts.iter().any(|t| t.contains("Aucun résultat")));
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("ne correspond") || t.contains("mot-clé")),
+                "indication utile absente pour recherche infructueuse à {w}x{h}: {texts:?}"
+            );
+            assert!(!texts.iter().any(|t| t.contains("Aucun favori dans")));
+        }
+    }
 }

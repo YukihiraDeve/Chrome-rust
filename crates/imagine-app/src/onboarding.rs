@@ -177,7 +177,7 @@ impl WindowContext<'_> {
         if let Err(e) = self.shared.storage.save_settings(&settings) {
             tracing::warn!("sauvegarde du lancement à l'ouverture de session : {e}");
             match imagine_platform::set_launch_at_login(previous) {
-                Ok(()) => self.show_toast("Impossible d’enregistrer le réglage de démarrage."),
+                Ok(()) => self.show_toast("Impossible d’enregistrer le réglage de démarrage"),
                 Err(e) => {
                     self.win.browser.settings = settings;
                     self.publish_settings();
@@ -204,7 +204,7 @@ impl WindowContext<'_> {
             }
             Err(e) => {
                 tracing::warn!("import de favoris HTML : {e}");
-                self.show_toast("Impossible d’importer ce fichier de favoris HTML.");
+                self.show_toast("Impossible d’importer ce fichier de favoris");
             }
         }
     }

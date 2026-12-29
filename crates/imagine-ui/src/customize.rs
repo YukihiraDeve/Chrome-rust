@@ -58,9 +58,14 @@ pub(crate) fn draw_customize(
         );
         let label_w = close.x - header.x - padding;
         if label_w >= 16.0 {
+            let title = if label_w >= 185.0 {
+                "Personnaliser Imagine".to_string()
+            } else {
+                crate::pages::fit_label("Personnaliser Imagine", label_w, 15.0)
+            };
             p.text_ex(
                 r(header.x + padding, header.y, label_w, header.height),
-                "Personnaliser Imagine",
+                &title,
                 15.0,
                 pal.text_primary,
                 FontWeight::Bold,
@@ -273,21 +278,12 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
     );
 
     let reset = at(newtab_y + 138.0 + (shortcut_h - 48.0), 34.0);
-    let action = UiAction::ResetAppearanceDefaults;
-    let fill = if p.is_hovered(&action) {
-        pal.surface_hover
-    } else {
-        pal.surface
-    };
-    p.bordered(reset, fill, 8.0, pal.border_strong);
-    p.centered(
+    crate::pages::small_button(
+        p,
         reset,
         "Rétablir les réglages par défaut",
-        12.0,
-        pal.text_primary,
-        FontWeight::SemiBold,
+        UiAction::ResetAppearanceDefaults,
     );
-    p.hit(reset, action);
     slider_track
 }
 
@@ -443,9 +439,14 @@ fn draw_themes(p: &mut Painter, bar: Rect, current: ThemeMode) {
         } else if p.is_hovered(&action) {
             p.quad(rc, pal.surface_hover, 7.0);
         }
+        let theme_label = if rc.width >= 64.0 {
+            name.to_string()
+        } else {
+            crate::pages::fit_label(name, (rc.width - 6.0).max(0.0), 12.0)
+        };
         p.centered(
             rc,
-            name,
+            &theme_label,
             12.0,
             if current == mode {
                 pal.text_primary
@@ -738,11 +739,13 @@ pub(crate) fn draw_switch(p: &mut Painter, track: Rect, value: bool, enabled: bo
         track.x + pad
     };
     p.quad(track, fill, track.height * 0.5);
-    p.quad(
-        r(knob_x, track.y + pad, knob, knob),
-        Color::from_hex(0xFFFFFF),
-        knob * 0.5,
-    );
+    // Graphite sombre a une piste active presque blanche : le curseur y prend la couleur `on_accent`.
+    let knob_color = if on {
+        pal.on_accent
+    } else {
+        Color::from_hex(0xFFFFFF)
+    };
+    p.quad(r(knob_x, track.y + pad, knob, knob), knob_color, knob * 0.5);
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {
@@ -767,18 +770,150 @@ fn append_visible(p: &mut Painter, content: Painter, view: Rect) {
             p.push_quad(quad);
         }
     }
-    for text in content.list.texts {
-        if text.y >= view.y
-            && text.y + text.max_height <= view.y + view.height
-            && text.max_width > 0.0
+    for mut text in content.list.texts {
+        if text.x >= view.x && text.y >= view.y && text.y + text.max_height <= view.y + view.height
         {
-            p.list.push_text(text);
+            text.max_width = text.max_width.min(view.x + view.width - text.x);
+            if text.max_width > 0.0 {
+                p.list.push_text(text);
+            }
         }
     }
     for hit in content.hits {
         let visible = intersection(hit.rect, view);
         if visible.width > 0.0 && visible.height > 0.0 {
             p.hit(visible, hit.action);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mission_c_tests {
+    use imagine_core::{
+        AccentColor, BrowserState, LayoutMode, MemoryPressure, ResolvedTheme, ThemeMode,
+    };
+    use imagine_platform::MemorySnapshot;
+
+    use super::customize_scroll_limit;
+    use crate::layout::{build_frame, PageData, RenderInput};
+    use crate::state::{PlatformChrome, UiAction, UiState};
+
+    #[test]
+    fn switch_knob_stays_visible_on_its_track_for_every_theme_and_accent() {
+        use crate::draw::{r, Painter};
+        use crate::theme::ThemePalette;
+
+        let luminance = |color: imagine_gpu::Color| {
+            let [r, g, b, _] = color.to_linear_rgba();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            for accent in AccentColor::ALL {
+                let pal = ThemePalette::for_theme_and_accent(theme, accent);
+                for on in [true, false] {
+                    let mut p = Painter::new(imagine_gpu::Color::TRANSPARENT, pal, None);
+                    super::draw_switch(&mut p, r(0.0, 0.0, 38.0, 22.0), on, true);
+                    let [track, knob] = &p.list.quads[..] else {
+                        panic!("un interrupteur est une piste et un curseur");
+                    };
+                    let (a, b) = (luminance(track.fill), luminance(knob.fill));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 3.0, "{theme:?}/{accent:?}/{on} : {ratio:.2}:1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn customize_controls_remain_inside_panel_and_reachable_from_480x400_to_1280x800() {
+        let cases = LayoutMode::ALL.into_iter().flat_map(|layout| {
+            [(480.0_f32, 400.0_f32), (640.0, 480.0), (1280.0, 800.0)]
+                .into_iter()
+                .map(move |size| (layout, size))
+        });
+        for (layout, (w, h)) in cases {
+            let mut b = BrowserState::new_with_defaults(0);
+            b.settings.layout = layout;
+            b.settings.classic_tabs_autohide = false;
+            b.navigate_active("https://exemple.fr/", 1);
+
+            let mut ui = UiState {
+                customize_open: true,
+                ..UiState::default()
+            };
+            let render = |ui: &UiState| {
+                build_frame(&RenderInput {
+                    browser: &b,
+                    ui,
+                    theme: ResolvedTheme::Light,
+                    chrome_translucent_effective: true,
+                    platform: PlatformChrome::MacOs,
+                    memory: MemorySnapshot {
+                        app_bytes: 0,
+                        web_subprocesses_bytes: 0,
+                        total_bytes: 0,
+                        subprocess_count: 0,
+                        pressure: MemoryPressure::Normal,
+                        metric_name: "test",
+                    },
+                    reader_doc: None,
+                    pane_reader_docs: &[],
+                    pane_reader_scrolls: &[],
+                    width: w,
+                    height: h,
+                    resize_inset: 0.0,
+                    inline_overlay: true,
+                    overlay_opaque: false,
+                    floating_separate_layer: false,
+                    native_glass_active: false,
+                    data: PageData::default(),
+                })
+            };
+
+            let top_frame = render(&ui);
+            let panel = top_frame.customize_panel_rect.expect("panneau ouvert");
+            assert!(panel.x >= 0.0 && panel.x + panel.width <= w + 0.01);
+            assert!(panel.y >= 0.0 && panel.y + panel.height <= h + 0.01);
+            for action in [
+                UiAction::CloseCustomize,
+                UiAction::SetTheme(ThemeMode::Dark),
+                UiAction::SetAccent(AccentColor::Purple),
+            ] {
+                let hit = top_frame
+                    .hit_boxes
+                    .iter()
+                    .find(|hb| hb.action == action)
+                    .unwrap_or_else(|| panic!("{action:?} absent en haut ({layout:?} {w}x{h})"));
+                let cx = hit.rect.x + hit.rect.width * 0.5;
+                let cy = hit.rect.y + hit.rect.height * 0.5;
+                assert_eq!(top_frame.hit_test_main(cx, cy), Some(action));
+            }
+
+            ui.customize_scroll_y = customize_scroll_limit(panel);
+            let bottom_frame = render(&ui);
+            for text in bottom_frame
+                .main_list
+                .texts
+                .iter()
+                .filter(|t| t.x >= panel.x && t.y >= panel.y)
+            {
+                assert!(
+                    text.x + text.max_width <= panel.x + panel.width + 0.01,
+                    "texte déborde du panneau ({layout:?} {w}x{h}): {}",
+                    text.text
+                );
+            }
+            let reset = bottom_frame
+                .hit_boxes
+                .iter()
+                .find(|hb| hb.action == UiAction::ResetAppearanceDefaults)
+                .expect("bouton réinitialiser visible en bas");
+            let rx = reset.rect.x + reset.rect.width * 0.5;
+            let ry = reset.rect.y + reset.rect.height * 0.5;
+            assert_eq!(
+                bottom_frame.hit_test_main(rx, ry),
+                Some(UiAction::ResetAppearanceDefaults)
+            );
         }
     }
 }

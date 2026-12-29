@@ -15,6 +15,8 @@ const FOOTER_H: f32 = 36.0;
 pub const MAX_SUGGESTIONS: usize = 6;
 pub const COMPACT_DROPDOWN_GAP: f32 = 8.0;
 pub const PANEL_INPUT_FONT: f32 = 15.0;
+/// Le curseur se place juste avant le caractère suivant, sans mordre dessus.
+pub(crate) const CARET_LEAD: f32 = 1.5;
 pub const COMPACT_INPUT_FONT: f32 = 13.5;
 pub const NEWTAB_SEARCH_FONT: f32 = 14.0;
 
@@ -30,14 +32,6 @@ pub fn compact_dropdown_height(ui: &UiState) -> f32 {
     let n = ui.omnibox_suggestions.len().min(MAX_SUGGESTIONS) as f32;
     let list = if n > 0.0 { n * ROW_H + 12.0 + 1.0 } else { 0.0 };
     list + FOOTER_H
-}
-
-fn icon_for(kind: SuggestionKind) -> &'static str {
-    match kind {
-        SuggestionKind::History => "◷",
-        SuggestionKind::DirectUrl => "↗",
-        SuggestionKind::SearchGoogle | SuggestionKind::Autocomplete => "Q",
-    }
 }
 
 pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_engine::Rect) {
@@ -74,7 +68,7 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
         8.0
     };
     let tx = panel.x + text_offset;
-    let badge_w = if panel.width >= 280.0 { 86.0 } else { 0.0 };
+    let badge_w = if panel.width >= 280.0 { 104.0 } else { 0.0 };
     let text_w = (panel.width - text_offset - badge_w - 24.0_f32.min(panel.width / 4.0)).max(0.0);
     if ui.omnibox_all_selected && !ui.omnibox_input.is_empty() {
         let sw = ui.omnibox_cursor_x_px.clamp(8.0_f32.min(text_w), text_w);
@@ -87,7 +81,10 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
     if ui.omnibox_input.is_empty() {
         p.label(
             r(tx, panel.y, text_w, input_h),
-            "Rechercher sur Google ou saisir une URL",
+            &truncate(
+                &address_placeholder(input),
+                (text_w / 8.0).max(1.0) as usize,
+            ),
             PANEL_INPUT_FONT,
             pal.text_muted,
         );
@@ -101,7 +98,7 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
     }
     let cx = tx + ui.omnibox_cursor_x_px.clamp(0.0, text_w);
     p.quad(
-        r(cx, panel.y + (input_h - 20.0) / 2.0, 2.0, 20.0),
+        r(cx - CARET_LEAD, panel.y + (input_h - 20.0) / 2.0, 2.0, 20.0),
         pal.accent_bright,
         1.0,
     );
@@ -113,122 +110,29 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
                 badge_w,
                 24.0,
             ),
-            "google.com",
+            input.browser.settings.search_engine.domain(),
             11.0,
         );
     }
 
-    // Suggestions.
     let show_footer = panel.width >= 360.0 && panel.height >= panel_height(ui);
-    let footer_h = if show_footer { FOOTER_H } else { 0.0 };
-    let list_space = (panel.height - input_h - footer_h - 13.0).max(0.0);
-    let shown = ui
-        .omnibox_suggestions
-        .len()
-        .min(MAX_SUGGESTIONS)
-        .min((list_space / ROW_H) as usize);
-    let footer_y = panel.y + panel.height - footer_h;
-    if shown > 0 || show_footer {
+    let rest = r(
+        panel.x,
+        panel.y + input_h + 1.0,
+        panel.width,
+        (panel.height - input_h - 1.0).max(0.0),
+    );
+    if draw_suggestions(p, input, rest, show_footer) || show_footer {
         p.separator_h(panel.x, panel.y + input_h, panel.width);
     }
-    if shown > 0 {
-        let mut y = panel.y + input_h + 7.0;
-        let first = ui
-            .omnibox_selected
-            .saturating_sub(shown - 1)
-            .min(ui.omnibox_suggestions.len().min(MAX_SUGGESTIONS) - shown);
-        for (i, s) in ui
-            .omnibox_suggestions
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(shown)
-        {
-            let row = r(panel.x + 6.0, y, panel.width - 12.0, ROW_H);
-            let selected = i == ui.omnibox_selected;
-            if selected {
-                p.quad(row, pal.overlay_selected, 8.0);
-            } else if p.is_hovered(&UiAction::SelectSuggestion(i)) {
-                p.quad(row, pal.overlay_selected.with_alpha(0.6), 8.0);
-            }
-            let icon_color = if selected {
-                pal.accent_bright
-            } else {
-                pal.text_muted
-            };
-            let text_offset = if row.width >= 80.0 {
-                p.centered(
-                    r(row.x + 8.0, row.y, 28.0, row.height),
-                    icon_for(s.kind),
-                    13.0,
-                    icon_color,
-                    FontWeight::SemiBold,
-                );
-                44.0
-            } else {
-                6.0
-            };
-            let secondary = s.secondary.as_ref().filter(|_| row.width >= 280.0);
-            let pw = if secondary.is_some() {
-                row.width * 0.58
-            } else {
-                row.width - 8.0
-            };
-            p.label(
-                r(row.x + text_offset, row.y, pw - text_offset, row.height),
-                &truncate(&s.primary, ((pw - text_offset) / 7.5).max(1.0) as usize),
-                14.0,
-                pal.text_primary,
-            );
-            if let Some(sec) = secondary {
-                let sw = row.width - pw - 16.0;
-                p.text_ex(
-                    r(row.x + pw, row.y, sw, row.height),
-                    &truncate(sec, (sw / 6.5).max(4.0) as usize),
-                    12.0,
-                    pal.text_muted,
-                    FontWeight::Regular,
-                    TextAlign::Right,
-                );
-            }
-            p.hit(row, UiAction::SelectSuggestion(i));
-            y += ROW_H;
-        }
-        if show_footer {
-            p.separator_h(panel.x, footer_y - 1.0, panel.width);
-        }
-    }
+}
 
-    // Pied de page : raccourcis clavier.
-    if !show_footer {
-        return;
-    }
-    let fy = footer_y;
-    let mut x = panel.x + 16.0;
-    for (key, label, kw) in [
-        ("↵", "Rechercher", 24.0),
-        ("↑↓", "Naviguer", 30.0),
-        ("Tab", "Compléter", 34.0),
-    ] {
-        p.badge(r(x, fy + 8.0, kw, 20.0), key, 10.5);
-        x += kw + 6.0;
-        p.label(r(x, fy, 80.0, FOOTER_H), label, 11.5, pal.text_muted);
-        x += 80.0;
-    }
-    if panel.width >= 590.0 {
-        let engine = format!(
-            "Moteur par défaut : {}",
-            input.browser.settings.search_engine_name
-        );
-        p.text_ex(
-            r(panel.x + panel.width - 216.0, fy, 200.0, FOOTER_H),
-            &engine,
-            11.5,
-            pal.text_muted,
-            FontWeight::Regular,
-            TextAlign::Right,
-        );
-    }
+/// Libellé d'une adresse vide, identique dans toutes les barres de saisie.
+pub(crate) fn address_placeholder(input: &RenderInput<'_>) -> String {
+    format!(
+        "Rechercher avec {} ou saisir une adresse",
+        input.browser.settings.search_engine.label()
+    )
 }
 
 /// Dessine la pilule URL flottante en état focus + le panneau de suggestions ancré dessous.
@@ -266,20 +170,14 @@ pub fn draw_compact_omnibox(
                 26.0,
                 26.0,
             );
-            let (glyph, color) = if input.data.active_bookmarked {
-                ("★", pal.accent)
-            } else {
-                ("☆", pal.text_muted)
-            };
-            p.icon_button(star, glyph, color, UiAction::ToggleBookmark);
+            crate::layout::draw_bookmark_star(p, input, star, 1.0, true);
         }
 
         let side_pad = if pill.width >= 120.0 { 36.0 } else { 12.0 };
         let inner_x = pill.x + side_pad;
         let inner_w = (pill.width - 2.0 * side_pad).max(0.0);
         let icon_space = if inner_w >= 64.0 { 20.0 } else { 0.0 };
-        let engine = input.browser.settings.search_engine.label();
-        let placeholder = format!("Rechercher avec {engine} ou saisir une adresse");
+        let placeholder = address_placeholder(input);
         let font = COMPACT_INPUT_FONT;
         let measured_text = if ui.omnibox_input.is_empty() {
             approx_text_width(&placeholder, font)
@@ -332,7 +230,12 @@ pub fn draw_compact_omnibox(
         };
         let cx = tx + cursor_offset.clamp(0.0, text_w);
         p.quad(
-            r(cx, pill.y + (pill.height - 18.0) * 0.5, 1.8, 18.0),
+            r(
+                cx - CARET_LEAD,
+                pill.y + (pill.height - 18.0) * 0.5,
+                1.8,
+                18.0,
+            ),
             pal.accent_bright,
             0.9,
         );
@@ -394,10 +297,7 @@ pub(crate) fn draw_newtab_omnibox(
     }
     if field.width >= 8.0 {
         if ui.omnibox_input.is_empty() {
-            let label = truncate(
-                &format!("Rechercher avec {engine} ou saisir une adresse"),
-                (field.width / 7.5) as usize,
-            );
+            let label = truncate(&address_placeholder(input), (field.width / 7.5) as usize);
             p.label(field, &label, NEWTAB_SEARCH_FONT, pal.text_muted);
         } else {
             p.label(
@@ -410,7 +310,7 @@ pub(crate) fn draw_newtab_omnibox(
     }
     p.quad(
         r(
-            field.x + offset,
+            field.x + offset - CARET_LEAD,
             bar.y + (bar.height - 18.0) / 2.0,
             1.8,
             18.0,
@@ -425,7 +325,6 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
         return;
     }
     let pal = p.pal;
-    let ui = input.ui;
     p.push_quad(
         Quad::rounded(
             dropdown.x,
@@ -441,17 +340,29 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
     p.hit(dropdown, UiAction::NoOp);
 
     let show_footer = dropdown.width >= 300.0 && dropdown.height >= FOOTER_H;
+    draw_suggestions(p, input, dropdown, show_footer);
+}
+
+/// Lignes de résultats puis rappel des touches, communs au panneau et au menu ancré.
+/// Fait défiler la liste avec la sélection et indique si au moins un résultat est visible.
+fn draw_suggestions(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    area: Rect,
+    show_footer: bool,
+) -> bool {
+    let pal = p.pal;
+    let ui = input.ui;
     let footer_h = if show_footer { FOOTER_H } else { 0.0 };
-    let list_space = (dropdown.height - footer_h - 13.0).max(0.0);
+    let list_space = (area.height - footer_h - 12.0).max(0.0);
     let shown = ui
         .omnibox_suggestions
         .len()
         .min(MAX_SUGGESTIONS)
         .min((list_space / ROW_H) as usize);
-    let footer_y = dropdown.y + dropdown.height - footer_h;
-
+    let footer_y = area.y + area.height - footer_h;
     if shown > 0 {
-        let mut y = dropdown.y + 6.0;
+        let mut y = area.y + 6.0;
         let selected_index = ui.omnibox_selected.min(ui.omnibox_suggestions.len() - 1);
         let first = selected_index.saturating_sub(shown - 1);
         for (i, s) in ui
@@ -461,8 +372,8 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
             .skip(first)
             .take(shown)
         {
-            let row = r(dropdown.x + 6.0, y, dropdown.width - 12.0, ROW_H);
-            let selected = i == ui.omnibox_selected;
+            let row = r(area.x + 6.0, y, area.width - 12.0, ROW_H);
+            let selected = i == selected_index;
             if selected {
                 p.quad(row, pal.overlay_selected, 8.0);
             } else if p.is_hovered(&UiAction::SelectSuggestion(i)) {
@@ -474,18 +385,23 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
                 pal.text_muted
             };
             let text_offset = if row.width >= 80.0 {
-                let icon = if s.recent_search && s.kind == SuggestionKind::History {
-                    "↺"
-                } else {
-                    icon_for(s.kind)
+                let glyph = match s.kind {
+                    SuggestionKind::History if s.recent_search => Some("↺"),
+                    SuggestionKind::History => Some("◷"),
+                    SuggestionKind::DirectUrl => Some("↗"),
+                    SuggestionKind::SearchGoogle | SuggestionKind::Autocomplete => None,
                 };
-                p.centered(
-                    r(row.x + 8.0, row.y, 28.0, row.height),
-                    icon,
-                    13.0,
-                    icon_color,
-                    FontWeight::SemiBold,
-                );
+                if let Some(glyph) = glyph {
+                    p.centered(
+                        r(row.x + 8.0, row.y, 28.0, row.height),
+                        glyph,
+                        13.0,
+                        icon_color,
+                        FontWeight::SemiBold,
+                    );
+                } else {
+                    p.magnifier(row.x + 14.5, row.y + (row.height - 15.0) / 2.0, icon_color);
+                }
                 44.0
             } else {
                 6.0
@@ -499,7 +415,7 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
             p.label(
                 r(row.x + text_offset, row.y, pw - text_offset, row.height),
                 &truncate(&s.primary, ((pw - text_offset) / 7.5).max(1.0) as usize),
-                13.5,
+                14.0,
                 pal.text_primary,
             );
             if let Some(sec) = secondary {
@@ -517,40 +433,50 @@ fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rec
             y += ROW_H;
         }
         if show_footer {
-            p.separator_h(dropdown.x, footer_y - 1.0, dropdown.width);
+            p.separator_h(area.x, footer_y - 1.0, area.width);
         }
     }
 
-    if !show_footer {
-        return;
-    }
-    let fy = footer_y;
-    let mut x = dropdown.x + 14.0;
-    for (key, label, kw, lw) in [
-        ("↵", "Rechercher", 22.0, 68.0),
-        ("↑↓", "Naviguer", 28.0, 56.0),
-        ("Échap", "Fermer", 42.0, 44.0),
-    ] {
-        if x + kw + 5.0 + lw > dropdown.x + dropdown.width - 12.0 {
-            break;
+    if show_footer {
+        // Le moteur s'affiche s'il laisse la place aux rappels ; à l'étroit, « Compléter »
+        // puis « Naviguer » s'effacent pour garder « Rechercher » et « Fermer ».
+        let engine_w = if area.width >= 500.0 { 180.0 } else { 0.0 };
+        let limit = area.x + area.width - 14.0 - engine_w;
+        let mut x = area.x + 14.0;
+        let mut hints = vec![
+            ("↵", "Rechercher", 22.0, 68.0),
+            ("↑↓", "Naviguer", 28.0, 56.0),
+            ("Tab", "Compléter", 34.0, 62.0),
+            ("Échap", "Fermer", 42.0, 44.0),
+        ];
+        for optional in ["Tab", "↑↓"] {
+            let needed: f32 = hints.iter().map(|(_, _, kw, lw)| kw + lw + 9.0).sum();
+            if x + needed - 4.0 > limit {
+                hints.retain(|(key, ..)| *key != optional);
+            }
         }
-        p.badge(r(x, fy + 8.0, kw, 20.0), key, 10.5);
-        x += kw + 5.0;
-        p.label(r(x, fy, lw, FOOTER_H), label, 11.5, pal.text_muted);
-        x += lw + 4.0;
+        for (key, label, kw, lw) in hints {
+            if x + kw + 5.0 + lw > limit {
+                break;
+            }
+            p.badge(r(x, footer_y + 8.0, kw, 20.0), key, 10.5);
+            x += kw + 5.0;
+            p.label(r(x, footer_y, lw, FOOTER_H), label, 11.5, pal.text_muted);
+            x += lw + 4.0;
+        }
+        if engine_w > 0.0 {
+            p.text_ex(
+                r(limit, footer_y, engine_w, FOOTER_H),
+                &format!(
+                    "Moteur par défaut : {}",
+                    input.browser.settings.search_engine.label()
+                ),
+                11.5,
+                pal.text_muted,
+                FontWeight::Regular,
+                TextAlign::Right,
+            );
+        }
     }
-    if dropdown.width >= 440.0 {
-        let engine = format!(
-            "Moteur par défaut : {}",
-            input.browser.settings.search_engine.label()
-        );
-        p.text_ex(
-            r(dropdown.x + dropdown.width - 194.0, fy, 180.0, FOOTER_H),
-            &engine,
-            11.5,
-            pal.text_muted,
-            FontWeight::Regular,
-            TextAlign::Right,
-        );
-    }
+    shown > 0
 }

@@ -718,7 +718,7 @@ fn check_install_dir_writable(install_path: &Path) -> Result<(), String> {
     };
     probe_write().map_err(|error| {
         tracing::debug!(%error, path = %dir.display(), "Vérification du dossier d’installation");
-        "Le dossier d'installation est en lecture seule.".into()
+        "Le dossier d’installation est en lecture seule.".into()
     })
 }
 
@@ -1308,7 +1308,7 @@ mod tests {
         fs::write(&file, "").unwrap();
         assert_eq!(
             check_install_dir_writable(&file.join("Imagine.exe")),
-            Err("Le dossier d'installation est en lecture seule.".into()),
+            Err("Le dossier d’installation est en lecture seule.".into()),
         );
         clean_staging(&dir);
     }
@@ -1325,7 +1325,7 @@ mod tests {
         clean_staging(&dir);
         assert_eq!(
             result,
-            Err("Le dossier d'installation est en lecture seule.".into())
+            Err("Le dossier d’installation est en lecture seule.".into())
         );
     }
 

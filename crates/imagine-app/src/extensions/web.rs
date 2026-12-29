@@ -26,8 +26,8 @@ pub(super) fn conflict(items: &[WebExtension], candidate: &WebExtension) -> Opti
         .find(|item| normalized_name(&item.name) == key)
         .map(|old| {
             format!(
-                "Une extension nommée « {} » (version {}) est déjà installée. Retirez d'abord \
-                 l'ancienne version, puis importez de nouveau « {} » (version {}).",
+                "Une extension nommée « {} » (version {}) est déjà installée. Retirez d’abord \
+                 l’ancienne version, puis importez de nouveau « {} » (version {}).",
                 old.name, old.version, candidate.name, candidate.version
             )
         })
@@ -155,8 +155,8 @@ impl Registry {
             Err(error) => {
                 tracing::warn!("nettoyage du paquet WebExtension retiré : {error}");
                 format!(
-                    " Avertissement : la copie de « {} » dans le profil n'a pas été supprimée \
-                     ({error}). L'extension reste retirée ; vos fichiers d'origine sont intacts.",
+                    " Avertissement : la copie de « {} » dans le profil n’a pas été supprimée \
+                     ({error}). L’extension reste retirée ; vos fichiers d’origine sont intacts.",
                     item.name
                 )
             }

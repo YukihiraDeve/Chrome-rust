@@ -132,7 +132,7 @@ pub fn theme_from_winit(t: Option<winit::window::Theme>) -> ResolvedTheme {
     }
 }
 
-/// Format lisible en français : « 0 o », « 512 Ko », « 42.3 Mo », « 1.25 Go ».
+/// Format lisible en français : « 0 o », « 512 Ko », « 42,3 Mo », « 1.25 Go ».
 pub fn format_bytes(bytes: u64) -> String {
     const KO: f64 = 1024.0;
     const MO: f64 = KO * 1024.0;
@@ -143,9 +143,9 @@ pub fn format_bytes(bytes: u64) -> String {
     } else if b < MO {
         format!("{} Ko", (b / KO).round() as u64)
     } else if b < GO {
-        format!("{:.1} Mo", b / MO)
+        format!("{:.1} Mo", b / MO).replace('.', ",")
     } else {
-        format!("{:.2} Go", b / GO)
+        format!("{:.2} Go", b / GO).replace('.', ",")
     }
 }
 
@@ -165,10 +165,10 @@ mod tests {
     fn formats_bytes() {
         assert_eq!(format_bytes(0), "0 o");
         assert_eq!(format_bytes(512 * 1024), "512 Ko");
-        assert_eq!(format_bytes((42.3 * 1024.0 * 1024.0) as u64), "42.3 Mo");
+        assert_eq!(format_bytes((42.3 * 1024.0 * 1024.0) as u64), "42,3 Mo");
         assert_eq!(
             format_bytes((1.25 * 1024.0 * 1024.0 * 1024.0) as u64),
-            "1.25 Go"
+            "1,25 Go"
         );
     }
 

@@ -1,15 +1,14 @@
 //! Pages internes (`NewTab`, `Memory`, `Settings`, `History`, `Bookmarks`, `Passwords`, `Downloads`, `Extensions`) et Mode Lecture, dessinées dans `content_rect`.
 
-use imagine_core::{
-    DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, ResolvedTheme, TabMeta,
-};
+use imagine_core::{DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, TabMeta};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{Color, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
 use imagine_platform::format_bytes;
 
-use crate::draw::{approx_text_width, r, short_host, truncate, Painter};
+use crate::dialog;
+use crate::draw::{approx_text_width, counted, r, short_host, truncate, Painter, DISABLED_ALPHA};
 use crate::layout::{FrameOutput, RenderInput};
-use crate::state::UiAction;
+use crate::state::{PlatformChrome, UiAction};
 use crate::{bookmarks_page, settings_page};
 
 pub(crate) fn draw_page(
@@ -62,7 +61,7 @@ fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc
     let top = rc.y + (rc.height * 0.05).clamp(8.0, 24.0);
     p.centered(
         r(col.x, top, col.width, 28.0),
-        "Que voulez-vous ouvrir ici ?",
+        &fit_label("Que voulez-vous ouvrir ici ?", col.width, 16.0),
         16.0,
         pal.text_primary,
         FontWeight::SemiBold,
@@ -96,19 +95,36 @@ fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc
     let list_y = field.y + field.height + 16.0;
     p.text_ex(
         r(col.x, list_y, col.width, 20.0),
-        "Onglets ouverts",
+        &fit_label("Onglets ouverts", col.width, 11.5),
         11.5,
         pal.text_secondary,
         FontWeight::SemiBold,
         TextAlign::Left,
     );
     let group = input.browser.active_split_group();
-    let candidates = input.browser.tabs.iter().filter(|other| {
-        other.id != tab.id
-            && !group.is_some_and(|group| group.panes.contains(&other.id))
-            && InternalPage::from_url(&other.url) != Some(InternalPage::SplitPicker)
-    });
-    for (index, other) in candidates.enumerate() {
+    let candidates: Vec<_> = input
+        .browser
+        .tabs
+        .iter()
+        .filter(|other| {
+            other.id != tab.id
+                && !group.is_some_and(|group| group.panes.contains(&other.id))
+                && InternalPage::from_url(&other.url) != Some(InternalPage::SplitPicker)
+        })
+        .collect();
+    if candidates.is_empty() {
+        if list_y + 46.0 <= rc.y + rc.height {
+            let hint = "Aucun autre onglet ouvert · saisissez une adresse ci-dessus.";
+            p.label(
+                r(col.x, list_y + 24.0, col.width, 22.0),
+                &fit_label(hint, col.width, 12.0),
+                12.0,
+                pal.text_muted,
+            );
+        }
+        return;
+    }
+    for (index, other) in candidates.into_iter().enumerate() {
         let row = r(col.x, list_y + 22.0 + index as f32 * 36.0, col.width, 34.0);
         if row.y + row.height > rc.y + rc.height {
             break;
@@ -160,6 +176,8 @@ fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc
 const LOGO_GAP: f32 = 24.0;
 const COMPACT_SHORTCUT_HEIGHT: f32 = 54.0;
 const COMPACT_SHORTCUT_GAP: f32 = 6.0;
+const MEDIUM_SHORTCUT_HEIGHT: f32 = 74.0;
+const MEDIUM_SHORTCUT_GAP: f32 = 16.0;
 
 pub(crate) fn newtab_search_bar_rect(input: &RenderInput<'_>, rc: Rect) -> Option<Rect> {
     newtab_search_geometry(input, rc).map(|(bar, _)| bar)
@@ -170,17 +188,24 @@ fn newtab_search_geometry(input: &RenderInput<'_>, rc: Rect) -> Option<(Rect, Op
         return None;
     }
     let cx = rc.x + rc.width / 2.0;
+    let has_shortcuts = show_newtab_shortcuts(input);
     let compact = rc.height < 220.0;
-    let (top, bar_h) = if compact {
+    let medium = !compact && has_shortcuts && rc.height < 360.0;
+    let (top, bar_h, shortcut_space) = if compact {
         let top = 4.0_f32.min(rc.height - 30.0);
-        (top, 32.0_f32.min(rc.height - top))
+        let space = if has_shortcuts {
+            COMPACT_SHORTCUT_GAP + COMPACT_SHORTCUT_HEIGHT
+        } else {
+            0.0
+        };
+        (top, 32.0_f32.min(rc.height - top), space)
+    } else if medium {
+        let bar_h = 42.0;
+        let space = MEDIUM_SHORTCUT_GAP + MEDIUM_SHORTCUT_HEIGHT;
+        let slack = (rc.height - (80.0 + LOGO_GAP + bar_h + space)).max(0.0);
+        ((slack * 0.45).clamp(12.0, 32.0), bar_h, space)
     } else {
-        ((rc.height * 0.2).max(24.0), 46.0)
-    };
-    let shortcut_space = if compact && show_newtab_shortcuts(input) {
-        COMPACT_SHORTCUT_GAP + COMPACT_SHORTCUT_HEIGHT
-    } else {
-        0.0
+        ((rc.height * 0.2).max(24.0), 46.0, 0.0)
     };
     let logo_size = 80.0_f32
         .min(rc.width)
@@ -188,7 +213,10 @@ fn newtab_search_geometry(input: &RenderInput<'_>, rc: Rect) -> Option<(Rect, Op
     let logo_y = rc.y + top;
     let logo = (logo_size >= 24.0).then(|| r(cx - logo_size / 2.0, logo_y, logo_size, logo_size));
     let bar_y = logo.map_or(logo_y, |_| logo_y + logo_size + LOGO_GAP);
-    let bw = 560.0_f32.min(rc.width - 48.0).max(200.0).min(rc.width);
+    let bw = 560.0_f32
+        .min(rc.width - 48.0)
+        .max(200.0)
+        .min(rc.width - 16.0);
     Some((r(cx - bw / 2.0, bar_y, bw, bar_h), logo))
 }
 
@@ -264,7 +292,7 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
         let field = newtab_search_text_rect(p, bar, engine);
         if field.width >= 8.0 {
             let label = truncate(
-                &format!("Rechercher avec {engine} ou saisir une adresse"),
+                &crate::omnibox::address_placeholder(input),
                 (field.width / 7.5) as usize,
             );
             p.label(
@@ -280,11 +308,14 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
     let cx = rc.x + rc.width / 2.0;
     if show_newtab_shortcuts(input) {
         let compact = rc.height < 220.0;
+        let medium = !compact && rc.height < 360.0;
         // Rangée de raccourcis + tuile « Ajouter ».
-        let (tw, th, gap) = if compact {
-            (32.0, COMPACT_SHORTCUT_HEIGHT, 12.0)
+        let (tw, th, gap, top_gap) = if compact {
+            (32.0, COMPACT_SHORTCUT_HEIGHT, 12.0, COMPACT_SHORTCUT_GAP)
+        } else if medium {
+            (48.0, MEDIUM_SHORTCUT_HEIGHT, 18.0, MEDIUM_SHORTCUT_GAP)
         } else {
-            (56.0, 88.0, 24.0)
+            (56.0, 88.0, 24.0, 40.0)
         };
         let norm = |url: &str| url.trim().to_lowercase().trim_end_matches('/').to_string();
         let mut seen: std::collections::HashSet<String> = input
@@ -299,79 +330,101 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
                 .collect();
         let shortcut_count = input.browser.shortcuts.len();
         let count = shortcut_count + favorites.len() + 1;
-        let margin = if compact { 16.0 } else { 48.0 };
+        let margin = if compact {
+            16.0
+        } else if medium {
+            32.0
+        } else {
+            48.0
+        };
         let per_row = (((rc.width - margin + gap) / (tw + gap)).floor() as usize).max(1);
-        let mut y = bar.y + bar.height + if compact { COMPACT_SHORTCUT_GAP } else { 40.0 };
-        for start in (0..count).step_by(per_row) {
+        let mut y = bar.y + bar.height + top_gap;
+        let avail_h = (rc.y + rc.height - y).max(0.0);
+        let max_rows = if avail_h >= th {
+            1 + ((avail_h - th) / (th + gap)).floor() as usize
+        } else {
+            0
+        };
+        let max_slots = max_rows * per_row;
+        let visible_count = count.min(max_slots);
+        let items_shown = visible_count.saturating_sub(1);
+        for start in (0..visible_count).step_by(per_row) {
             if y + th > rc.y + rc.height {
                 break;
             }
-            let end = (start + per_row).min(count);
+            let end = (start + per_row).min(visible_count);
             let n = (end - start) as f32;
             let x0 = cx - (n * tw + (n - 1.0) * gap) / 2.0;
             for (col, idx) in (start..end).enumerate() {
                 let tile = r(x0 + col as f32 * (tw + gap), y, tw, tw);
                 let label = r(tile.x - gap / 2.0, tile.y + tw + 2.0, tw + gap, 20.0);
-                if let Some(s) = input.browser.shortcuts.get(idx) {
-                    let open = UiAction::OpenUrl(s.url.clone());
-                    let rm = UiAction::RemoveShortcut(s.id.clone());
-                    let hov = p.is_hovered(&open) || p.is_hovered(&rm);
-                    let fill = if hov {
-                        pal.surface_hover
-                    } else {
-                        pal.surface_alt
-                    };
-                    p.bordered(tile, fill, 14.0, pal.border);
-                    p.centered(
-                        tile,
-                        &s.monogram,
-                        18.0,
-                        pal.text_secondary,
-                        FontWeight::SemiBold,
-                    );
-                    let label_len = if compact { 7 } else { 12 };
-                    p.centered(
-                        label,
-                        &truncate(&s.title, label_len),
-                        12.0,
-                        pal.text_secondary,
-                        FontWeight::Medium,
-                    );
-                    p.hit(tile, open);
-                    if hov {
-                        p.icon_button(
-                            r(tile.x + tw - 20.0, tile.y + 2.0, 18.0, 18.0),
-                            "×",
-                            pal.text_muted,
-                            rm,
+                let label_len = if compact {
+                    7
+                } else if medium {
+                    10
+                } else {
+                    12
+                };
+                if idx < items_shown {
+                    if let Some(s) = input.browser.shortcuts.get(idx) {
+                        let open = UiAction::OpenUrl(s.url.clone());
+                        let rm = UiAction::RemoveShortcut(s.id.clone());
+                        let hov = p.is_hovered(&open) || p.is_hovered(&rm);
+                        let fill = if hov {
+                            pal.surface_hover
+                        } else {
+                            pal.surface_alt
+                        };
+                        p.bordered(tile, fill, 14.0, pal.border);
+                        p.centered(
+                            tile,
+                            &s.monogram,
+                            18.0,
+                            pal.text_secondary,
+                            FontWeight::SemiBold,
                         );
+                        p.centered(
+                            label,
+                            &truncate(&s.title, label_len),
+                            12.0,
+                            pal.text_secondary,
+                            FontWeight::Medium,
+                        );
+                        p.hit(tile, open);
+                        if hov {
+                            p.icon_button(
+                                r(tile.x + tw - 20.0, tile.y + 2.0, 18.0, 18.0),
+                                "×",
+                                pal.text_muted,
+                                rm,
+                            );
+                        }
+                    } else if let Some(b) = favorites.get(idx - shortcut_count) {
+                        let open = crate::menu::bookmark_action(b);
+                        let fill = if p.is_hovered(&open) {
+                            pal.surface_hover
+                        } else {
+                            pal.surface_alt
+                        };
+                        p.bordered(tile, fill, 14.0, pal.border);
+                        let mono = imagine_core::extract_monogram(&b.url, &b.title);
+                        p.centered(tile, &mono, 18.0, pal.text_secondary, FontWeight::SemiBold);
+                        p.centered(
+                            label,
+                            &truncate(crate::menu::bookmark_label(b), label_len),
+                            12.0,
+                            pal.text_secondary,
+                            FontWeight::Medium,
+                        );
+                        p.centered(
+                            r(tile.x + tw - 16.0, tile.y + 2.0, 14.0, 14.0),
+                            "★",
+                            10.0,
+                            pal.text_muted,
+                            FontWeight::Regular,
+                        );
+                        p.hit(tile, open);
                     }
-                } else if let Some(b) = favorites.get(idx - shortcut_count) {
-                    let open = crate::menu::bookmark_action(b);
-                    let fill = if p.is_hovered(&open) {
-                        pal.surface_hover
-                    } else {
-                        pal.surface_alt
-                    };
-                    p.bordered(tile, fill, 14.0, pal.border);
-                    let mono = imagine_core::extract_monogram(&b.url, &b.title);
-                    p.centered(tile, &mono, 18.0, pal.text_secondary, FontWeight::SemiBold);
-                    let label_len = if compact { 7 } else { 12 };
-                    p.centered(
-                        label,
-                        &truncate(crate::menu::bookmark_label(b), label_len),
-                        12.0,
-                        pal.text_secondary,
-                        FontWeight::Medium,
-                    );
-                    p.centered(
-                        r(tile.x + tw - 16.0, tile.y + 2.0, 14.0, 14.0),
-                        "★",
-                        10.0,
-                        pal.text_muted,
-                        FontWeight::Regular,
-                    );
-                    p.hit(tile, open);
                 } else {
                     p.push_quad(
                         Quad::rounded(
@@ -401,126 +454,33 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
 
     if active && input.ui.add_shortcut_open {
         // Modale dans la couche overlay : aucun texte de la page ne traverse.
-        let mut modal = Painter::new(
-            imagine_gpu::Color::TRANSPARENT,
-            pal,
-            input.ui.hovered_action.clone(),
-        );
-        let scrim = imagine_gpu::Color::from_hex_alpha(
-            0x000000,
-            if input.theme == ResolvedTheme::Dark {
-                0.30
-            } else {
-                0.08
+        let ui = input.ui;
+        dialog::draw_form(
+            p,
+            rc,
+            dialog::Form {
+                title: "Ajouter un raccourci",
+                fields: vec![
+                    dialog::FormField {
+                        label: "Nom",
+                        placeholder: "Nom du site",
+                        value: &ui.add_shortcut_title,
+                        focus: FieldFocus::new(!ui.add_shortcut_focus_url, ui),
+                        action: UiAction::FocusAddShortcutTitle,
+                    },
+                    dialog::FormField {
+                        label: "Adresse",
+                        placeholder: "https://",
+                        value: &ui.add_shortcut_url,
+                        focus: FieldFocus::new(ui.add_shortcut_focus_url, ui),
+                        action: UiAction::FocusAddShortcutUrl,
+                    },
+                ],
+                cancel: UiAction::CancelAddShortcut,
+                submit: ("Ajouter", UiAction::SubmitAddShortcut),
             },
         );
-        modal.quad(rc, scrim, 0.0);
-        modal.hit(rc, UiAction::NoOp);
-        let fw = 400.0_f32.min(rc.width - 16.0);
-        let fh = 196.0;
-        draw_add_form(
-            &mut modal,
-            input,
-            r(
-                cx - fw / 2.0,
-                rc.y + ((rc.height - fh) / 2.0).max(8.0),
-                fw,
-                fh,
-            ),
-        );
-        p.append_as_overlay(modal);
     }
-}
-
-fn draw_add_form(p: &mut Painter, input: &RenderInput<'_>, form: Rect) {
-    let pal = p.pal;
-    let ui = input.ui;
-    p.push_quad(
-        Quad::rounded(
-            form.x,
-            form.y,
-            form.width,
-            form.height,
-            pal.overlay_bg,
-            14.0,
-        )
-        .with_border(pal.border_strong, 1.0)
-        .with_shadow(pal.shadow, 24.0, 8.0),
-    );
-    p.label(
-        r(form.x + 20.0, form.y + 8.0, form.width - 40.0, 34.0),
-        "+ Ajouter un raccourci",
-        14.0,
-        pal.text_primary,
-    );
-    let fields = [
-        (
-            "Titre",
-            &ui.add_shortcut_title,
-            false,
-            UiAction::FocusAddShortcutTitle,
-        ),
-        (
-            "URL",
-            &ui.add_shortcut_url,
-            true,
-            UiAction::FocusAddShortcutUrl,
-        ),
-    ];
-    for (i, (label, value, is_url, action)) in fields.into_iter().enumerate() {
-        let f = r(
-            form.x + 20.0,
-            form.y + 46.0 + i as f32 * 44.0,
-            form.width - 40.0,
-            36.0,
-        );
-        let focused = ui.add_shortcut_focus_url == is_url;
-        let bd = if focused {
-            pal.accent_bright
-        } else {
-            pal.border
-        };
-        p.bordered(f, pal.surface_alt, 9.0, bd);
-        let shown = if value.is_empty() {
-            label.to_string()
-        } else if focused {
-            format!("{value}|")
-        } else {
-            value.clone()
-        };
-        let c = if value.is_empty() {
-            pal.text_muted
-        } else {
-            pal.text_primary
-        };
-        p.label(
-            r(f.x + 12.0, f.y, f.width - 24.0, f.height),
-            &shown,
-            13.0,
-            c,
-        );
-        p.hit(f, action);
-    }
-    let by = form.y + form.height - 50.0;
-    let cancel = r(
-        form.x + form.width - 20.0 - 96.0 - 8.0 - 84.0,
-        by,
-        84.0,
-        34.0,
-    );
-    let ok = r(form.x + form.width - 20.0 - 96.0, by, 96.0, 34.0);
-    p.bordered(cancel, pal.surface_alt, 9.0, pal.border);
-    p.centered(
-        cancel,
-        "Annuler",
-        13.0,
-        pal.text_secondary,
-        FontWeight::Medium,
-    );
-    p.hit(cancel, UiAction::CancelAddShortcut);
-    p.quad(ok, pal.accent, 9.0);
-    p.centered(ok, "Ajouter", 13.0, pal.on_accent, FontWeight::SemiBold);
-    p.hit(ok, UiAction::SubmitAddShortcut);
 }
 
 // ───────────────────────────── Mémoire ─────────────────────────────
@@ -528,16 +488,17 @@ fn draw_add_form(p: &mut Painter, input: &RenderInput<'_>, form: Rect) {
 fn lifecycle_label(l: Lifecycle) -> &'static str {
     match l {
         Lifecycle::Live => "Actif",
-        Lifecycle::Lazy | Lifecycle::Throttled => "Veille",
-        Lifecycle::Hibernated => "Hiberné",
+        Lifecycle::Lazy => "Non chargé",
+        Lifecycle::Throttled => "Ralenti",
+        Lifecycle::Hibernated => "En veille",
     }
 }
 
 fn engine_label(e: EngineKind) -> &'static str {
     match e {
-        EngineKind::Native => "Native",
-        EngineKind::Reader => "Reader",
-        EngineKind::WebView => "WebView",
+        EngineKind::Native => "Imagine",
+        EngineKind::Reader => "Lecture",
+        EngineKind::WebView => "Page Web",
     }
 }
 
@@ -607,65 +568,74 @@ fn column(rc: Rect, max_w: f32) -> Rect {
 
 fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
-    let col = column(rc, 960.0);
+    let short = rc.height < 360.0;
+    let mut col = column(rc, 960.0);
+    if short {
+        let top = 12.0_f32.min(rc.height * 0.1);
+        col.y = rc.y + top;
+        col.height = (rc.height - top).max(0.0);
+    }
+    let title_h = if short { 28.0 } else { 34.0 };
+    let title_size = if short || col.width < 340.0 {
+        19.0
+    } else {
+        22.0
+    };
     p.text_ex(
-        r(col.x, col.y, col.width, 34.0),
-        "Moniteur Mémoire — Imagine",
-        22.0,
+        r(col.x, col.y, col.width, title_h),
+        &fit_label("Moniteur Mémoire", col.width, title_size),
+        title_size,
         pal.text_primary,
         FontWeight::Bold,
         TextAlign::Left,
     );
-    let free = r(col.x + col.width - 130.0, col.y + 34.0, 130.0, 30.0);
-    let eco = r(free.x - 8.0 - 130.0, free.y, 130.0, free.height);
-    let eco_action = UiAction::ToggleEcoMode;
-    if input.browser.settings.memory_policy.max_live_webviews <= 1 {
-        p.quad(eco, pal.accent, 15.0);
-        p.centered(
-            eco,
-            "Mode Éco : ON",
-            12.5,
-            pal.on_accent,
-            FontWeight::SemiBold,
-        );
+    let m = &input.memory;
+    let stacked_actions = col.width < 360.0;
+    let btn_w = if stacked_actions {
+        ((col.width - 8.0) * 0.5).clamp(40.0, 130.0)
     } else {
-        let fill = if p.is_hovered(&eco_action) {
-            pal.surface_hover
-        } else {
-            pal.surface_alt
-        };
-        p.bordered(eco, fill, 15.0, pal.border);
-        p.centered(
-            eco,
-            "Mode Éco : OFF",
+        130.0
+    };
+    let action_y = if stacked_actions {
+        p.label(
+            r(col.x, col.y + title_h, col.width, 20.0),
+            &fit_label(&format!("Mesure : {}", m.metric_name), col.width, 12.0),
+            12.0,
+            pal.text_muted,
+        );
+        col.y + title_h + 22.0
+    } else {
+        col.y + title_h
+    };
+    let free = r(col.x + col.width - btn_w, action_y, btn_w, 30.0);
+    let eco = r(free.x - 8.0 - btn_w, free.y, btn_w, free.height);
+    let eco_on = input.browser.settings.memory_policy.max_live_webviews <= 1;
+    let eco_text = if eco_on {
+        "Mode Éco activé"
+    } else {
+        "Mode Éco désactivé"
+    };
+    let eco_label = fit_label(eco_text, btn_w - 8.0, 12.0);
+    if eco_on {
+        accent_button(p, eco, &eco_label, UiAction::ToggleEcoMode);
+    } else {
+        small_button(p, eco, &eco_label, UiAction::ToggleEcoMode);
+    }
+    accent_button(
+        p,
+        free,
+        &fit_label("Libérer la RAM", btn_w - 8.0, 12.0),
+        UiAction::HibernateAllBackground,
+    );
+    if !stacked_actions {
+        let metric_w = (eco.x - col.x - 8.0).max(0.0);
+        p.label(
+            r(col.x, free.y, metric_w, free.height),
+            &fit_label(&format!("Mesure : {}", m.metric_name), metric_w, 12.5),
             12.5,
-            pal.text_secondary,
-            FontWeight::SemiBold,
+            pal.text_muted,
         );
     }
-    p.hit(eco, eco_action);
-    let free_action = UiAction::HibernateAllBackground;
-    let free_fill = if p.is_hovered(&free_action) {
-        pal.accent_bright
-    } else {
-        pal.accent
-    };
-    p.quad(free, free_fill, 15.0);
-    p.centered(
-        free,
-        "Libérer RAM",
-        12.5,
-        pal.on_accent,
-        FontWeight::SemiBold,
-    );
-    p.hit(free, free_action);
-    let m = &input.memory;
-    p.label(
-        r(col.x, free.y, eco.x - col.x - 8.0, free.height),
-        &format!("Mesure : {}", m.metric_name),
-        12.5,
-        pal.text_muted,
-    );
 
     let pressure = match m.pressure {
         MemoryPressure::Normal => "Normale",
@@ -673,60 +643,135 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         MemoryPressure::Critical => "Critique",
     };
     let kpis = [
-        ("RAM Totale", format_bytes(m.total_bytes)),
-        ("App", format_bytes(m.app_bytes)),
+        ("RAM totale", format_bytes(m.total_bytes)),
+        ("Imagine", format_bytes(m.app_bytes)),
         (
-            "Sous-processus Web",
+            "Processus Web",
             format!(
                 "{} ({})",
                 format_bytes(m.web_subprocesses_bytes),
                 m.subprocess_count
             ),
         ),
-        ("Pression OS", pressure.to_string()),
+        ("Pression mémoire", pressure.to_string()),
     ];
-    let gap = 12.0;
-    let kw = (col.width - 3.0 * gap) / 4.0;
-    let ky = col.y + 68.0;
-    for (i, (label, value)) in kpis.iter().enumerate() {
-        let c = r(col.x + i as f32 * (kw + gap), ky, kw, 78.0);
-        p.bordered(c, pal.surface, 12.0, pal.border);
-        p.label(
-            r(c.x + 16.0, c.y + 10.0, c.width - 32.0, 22.0),
-            label,
-            12.0,
-            pal.text_muted,
-        );
-        p.text_ex(
-            r(c.x + 16.0, c.y + 34.0, c.width - 32.0, 34.0),
-            value,
-            19.0,
-            pal.text_primary,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-        );
-    }
+    let ky = free.y + free.height + if short { 6.0 } else { 14.0 };
+    let two_cols = col.width < 560.0;
+    let ty = if two_cols {
+        let gap = 8.0;
+        let kw = ((col.width - gap) / 2.0).max(40.0);
+        let kh = if short { 40.0 } else { 62.0 };
+        for (i, (label, value)) in kpis.iter().enumerate() {
+            let cx = col.x + (i % 2) as f32 * (kw + gap);
+            let cy = ky + (i / 2) as f32 * (kh + 6.0);
+            let c = r(cx, cy, kw, kh);
+            p.bordered(c, pal.surface, 10.0, pal.border);
+            if short && c.width >= 150.0 {
+                let val_w = (approx_text_width(value, 13.5) + 8.0).min(c.width * 0.46);
+                let lbl_w = (c.width - 24.0 - val_w - 6.0).max(0.0);
+                p.label(
+                    r(c.x + 12.0, c.y, lbl_w, c.height),
+                    &fit_label(label, lbl_w, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                p.text_ex(
+                    r(c.x + c.width - 12.0 - val_w, c.y, val_w, c.height),
+                    &fit_label(value, val_w, 13.5),
+                    13.5,
+                    pal.text_primary,
+                    FontWeight::SemiBold,
+                    TextAlign::Right,
+                );
+            } else {
+                let inner_w = (c.width - 20.0).max(0.0);
+                p.label(
+                    r(c.x + 10.0, c.y + 4.0, inner_w, 18.0),
+                    &fit_label(label, inner_w, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                p.text_ex(
+                    r(c.x + 10.0, c.y + 21.0, inner_w, kh - 23.0),
+                    &fit_label(value, inner_w, 14.5),
+                    14.5,
+                    pal.text_primary,
+                    FontWeight::SemiBold,
+                    TextAlign::Left,
+                );
+            }
+        }
+        ky + 2.0 * kh + 6.0 + if short { 8.0 } else { 18.0 }
+    } else {
+        let gap = 12.0;
+        let kw = (col.width - 3.0 * gap) / 4.0;
+        for (i, (label, value)) in kpis.iter().enumerate() {
+            let c = r(col.x + i as f32 * (kw + gap), ky, kw, 78.0);
+            p.bordered(c, pal.surface, 12.0, pal.border);
+            let inner_w = (c.width - 32.0).max(0.0);
+            // Entre 560 et ~700 px, « 200.0 Mo (3) » en 19 pt dépasse la carte : on réduit
+            // la taille avant de tronquer pour garder le nombre de sous-processus lisible.
+            let value_size = [19.0_f32, 17.0, 15.0]
+                .into_iter()
+                .find(|s| value.chars().count() as f32 <= inner_w / (s * 0.53))
+                .unwrap_or(15.0);
+            p.label(
+                r(c.x + 16.0, c.y + 10.0, inner_w, 22.0),
+                &fit_label(label, inner_w, 12.0),
+                12.0,
+                pal.text_muted,
+            );
+            p.text_ex(
+                r(c.x + 16.0, c.y + 34.0, inner_w, 34.0),
+                &fit_label(value, inner_w, value_size),
+                value_size,
+                pal.text_primary,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+            );
+        }
+        ky + 78.0 + 24.0
+    };
 
     // Tableau des onglets.
-    let ty = ky + 78.0 + 24.0;
-    let hdr = r(col.x, ty, col.width, 32.0);
-    let cols = column_xs(col);
-    for (x, w, name) in [
-        (cols[0], cols[1] - cols[0], "Onglet"),
-        (cols[1], cols[2] - cols[1], "Moteur"),
-        (cols[2], cols[3] - cols[2], "État"),
-        (cols[3], cols[4] - cols[3], "Protection"),
-        (cols[4], cols[5] - cols[4], "RAM"),
-    ] {
-        p.label(r(x, hdr.y, w, hdr.height), name, 11.5, pal.text_muted);
+    // Sous 560 px, les colonnes seraient coupées : le détail passe sous le titre de l'onglet, et
+    // sous 340 px les actions passent aussi à la ligne.
+    let stacked_rows = col.width < 340.0;
+    let two_line_rows = !stacked_rows && col.width < 560.0;
+    let hdr_h = if short { 26.0 } else { 32.0 };
+    let hdr = r(col.x, ty, col.width, hdr_h);
+    let (cols, pin_w, hib_w) = memory_columns(col);
+    if stacked_rows || two_line_rows {
+        p.label(hdr, "Onglets", 11.5, pal.text_muted);
+    } else {
+        for (x, w, name) in [
+            (cols[0], cols[1] - cols[0], "Onglet"),
+            (cols[1], cols[2] - cols[1], "Moteur"),
+            (cols[2], cols[3] - cols[2], "État"),
+            (cols[3], cols[4] - cols[3], "Protection"),
+            (cols[4], cols[5] - cols[4], "RAM"),
+        ] {
+            p.label(
+                r(x, hdr.y, w, hdr.height),
+                &fit_label(name, w - 2.0, 11.5),
+                11.5,
+                pal.text_muted,
+            );
+        }
     }
     p.separator_h(col.x, hdr.y + hdr.height, col.width);
-    let mut y = hdr.y + hdr.height + 4.0;
-    for t in &input.browser.tabs {
-        if y + 48.0 > rc.y + rc.height {
-            break;
+    let rows_top = hdr.y + hdr.height + 4.0;
+    let row_h = if stacked_rows { 76.0 } else { 48.0 };
+    let avail_h = (rc.y + rc.height - rows_top).max(0.0);
+    let total_h = input.browser.tabs.len() as f32 * row_h;
+    let max_scroll = (total_h - avail_h).max(0.0);
+    let scroll = input.ui.page_scroll_y.clamp(0.0, max_scroll);
+    for (idx, t) in input.browser.tabs.iter().enumerate() {
+        let y = rows_top + idx as f32 * row_h - scroll;
+        if y < rows_top - 0.5 || y + row_h > rc.y + rc.height {
+            continue;
         }
-        let row = r(col.x, y, col.width, 48.0);
+        let row = r(col.x, y, col.width, row_h);
         let title = if t.title.is_empty() {
             t.url.as_str()
         } else {
@@ -736,80 +781,166 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         if active {
             p.quad(row, pal.surface, 8.0);
         }
-        let w0 = cols[1] - cols[0] - 8.0;
-        p.label(
-            r(cols[0] + 10.0, y, w0, 48.0),
-            &truncate(title, (w0 / 7.0) as usize),
-            13.0,
-            pal.text_primary,
-        );
-        p.label(
-            r(cols[1], y, cols[2] - cols[1], 48.0),
-            engine_label(t.engine),
-            12.5,
-            pal.text_secondary,
-        );
-        p.label(
-            r(cols[2], y, cols[3] - cols[2], 48.0),
-            lifecycle_label(t.lifecycle),
-            12.5,
-            pal.text_secondary,
-        );
         let sensitive = t.is_sensitive_page();
         let badges = protection_badges(t, sensitive);
-        for (b, slot) in badge_slots(&badges, cols[3], cols[4] - cols[3] - 4.0, y) {
-            p.badge(slot, b, 10.5);
-        }
-        p.label(
-            r(cols[4], y, cols[5] - cols[4], 48.0),
-            &format_bytes(t.approx_ram_bytes),
-            12.5,
-            pal.text_secondary,
-        );
-        // Actions.
-        let pin = r(cols[5], y + 9.0, 84.0, 30.0);
-        p.bordered(pin, pal.surface_alt, 8.0, pal.border);
         let pin_label = if t.protection.pinned {
             "Désépingler"
         } else {
             "Épingler"
         };
-        p.centered(pin, pin_label, 11.5, pal.text_secondary, FontWeight::Medium);
-        p.hit(pin, UiAction::TogglePinTab(t.id));
-        let hib = r(cols[5] + 90.0, y + 9.0, 78.0, 30.0);
-        // Une page sensible n'est jamais hibernée : action désactivée et libellé explicite.
         let can = t.engine != EngineKind::Native
             && !active
             && !sensitive
             && t.lifecycle != Lifecycle::Hibernated;
-        p.bordered(hib, pal.surface_alt, 8.0, pal.border);
-        let c = if can {
-            pal.text_secondary
-        } else {
-            pal.text_muted.with_alpha(0.5)
+        // Une page sensible n'est jamais mise en veille : action désactivée et libellé explicite.
+        let hib_action = can.then_some(UiAction::HibernateTab(t.id));
+        let hib_label = |w: f32| match sensitive {
+            true => "Protégée",
+            false if w >= 104.0 => "Mettre en veille",
+            false => "Veille",
         };
-        let hib_label = if sensitive { "Protégée" } else { "Hiberner" };
-        p.centered(hib, hib_label, 11.5, c, FontWeight::Medium);
-        if can {
-            p.hit(hib, UiAction::HibernateTab(t.id));
+
+        if stacked_rows {
+            let ram = format_bytes(t.approx_ram_bytes);
+            let ram_w = (approx_text_width(&ram, 11.5) + 8.0).min(col.width * 0.4);
+            let title_w = (col.width - 16.0 - ram_w - 6.0).max(0.0);
+            p.label(
+                r(col.x + 8.0, y + 4.0, title_w, 20.0),
+                &fit_label(title, title_w, 12.5),
+                12.5,
+                pal.text_primary,
+            );
+            p.text_ex(
+                r(col.x + col.width - 8.0 - ram_w, y + 4.0, ram_w, 20.0),
+                &fit_label(&ram, ram_w, 11.5),
+                11.5,
+                pal.text_secondary,
+                FontWeight::Regular,
+                TextAlign::Right,
+            );
+            let mut meta = format!(
+                "{} · {}",
+                engine_label(t.engine),
+                lifecycle_label(t.lifecycle)
+            );
+            for badge in &badges {
+                meta.push_str(" · ");
+                meta.push_str(badge);
+            }
+            p.label(
+                r(col.x + 8.0, y + 22.0, col.width - 16.0, 16.0),
+                &fit_label(&meta, col.width - 16.0, 11.0),
+                11.0,
+                pal.text_muted,
+            );
+            let bw = ((col.width - 22.0) * 0.48).clamp(32.0, 84.0);
+            let hib = r(col.x + col.width - 8.0 - bw, y + 42.0, bw, 28.0);
+            let pin = r(hib.x - 6.0 - bw, y + 42.0, bw, 28.0);
+            let pin_action = Some(UiAction::TogglePinTab(t.id));
+            button(p, pin, pin_label, 11.5, pin_action);
+            button(p, hib, hib_label(bw), 11.5, hib_action);
+        } else if two_line_rows {
+            let text_w = (cols[5] - cols[0] - 20.0).max(0.0);
+            p.label(
+                r(cols[0] + 8.0, y + 5.0, text_w, 20.0),
+                &fit_label(title, text_w, 12.5),
+                12.5,
+                pal.text_primary,
+            );
+            // Du plus utile au moins utile : seule la fin est coupée si la place manque.
+            let ram = format_bytes(t.approx_ram_bytes);
+            let mut details = vec![ram.as_str(), lifecycle_label(t.lifecycle)];
+            details.extend(&badges);
+            details.push(engine_label(t.engine));
+            p.label(
+                r(cols[0] + 8.0, y + 24.0, text_w, 16.0),
+                &fit_label(&details.join(" · "), text_w, 11.0),
+                11.0,
+                pal.text_muted,
+            );
+            let pin = r(cols[5], y + 9.0, pin_w, 30.0);
+            let pin_action = Some(UiAction::TogglePinTab(t.id));
+            button(p, pin, pin_label, 11.5, pin_action);
+            let hib = r(cols[5] + pin_w + 6.0, y + 9.0, hib_w, 30.0);
+            button(p, hib, hib_label(hib_w), 11.5, hib_action);
+        } else {
+            let w0 = (cols[1] - cols[0] - 12.0).max(0.0);
+            p.label(
+                r(cols[0] + 10.0, y, w0, 48.0),
+                &fit_label(title, w0, 13.0),
+                13.0,
+                pal.text_primary,
+            );
+            let w1 = (cols[2] - cols[1] - 4.0).max(0.0);
+            p.label(
+                r(cols[1], y, w1, 48.0),
+                &fit_label(engine_label(t.engine), w1, 12.5),
+                12.5,
+                pal.text_secondary,
+            );
+            let w2 = (cols[3] - cols[2] - 4.0).max(0.0);
+            p.label(
+                r(cols[2], y, w2, 48.0),
+                &fit_label(lifecycle_label(t.lifecycle), w2, 12.5),
+                12.5,
+                pal.text_secondary,
+            );
+            for (b, slot) in badge_slots(&badges, cols[3], (cols[4] - cols[3] - 4.0).max(0.0), y) {
+                p.badge(slot, b, 10.5);
+            }
+            let w4 = (cols[5] - cols[4] - 4.0).max(0.0);
+            p.label(
+                r(cols[4], y, w4, 48.0),
+                &fit_label(&format_bytes(t.approx_ram_bytes), w4, 12.5),
+                12.5,
+                pal.text_secondary,
+            );
+            // Actions.
+            let pin = r(cols[5], y + 9.0, pin_w, 30.0);
+            let pin_action = Some(UiAction::TogglePinTab(t.id));
+            button(p, pin, pin_label, 11.5, pin_action);
+            let hib = r(cols[5] + pin_w + 6.0, y + 9.0, hib_w, 30.0);
+            button(p, hib, hib_label(hib_w), 11.5, hib_action);
         }
-        p.separator_h(col.x, y + 47.0, col.width);
-        y += 48.0;
+        p.separator_h(col.x, y + row_h - 1.0, col.width);
     }
 }
 
-/// Positions x des colonnes du tableau (6 bornes).
-fn column_xs(col: Rect) -> [f32; 6] {
-    let actions = 176.0;
-    let rest = (col.width - actions).max(300.0);
-    [
-        col.x,
-        col.x + rest * 0.30,
-        col.x + rest * 0.42,
-        col.x + rest * 0.54,
-        col.x + rest * 0.88,
-        col.x + col.width - actions,
-    ]
+/// Positions x des colonnes du tableau (6 bornes) et largeurs des 2 boutons d'action.
+fn memory_columns(col: Rect) -> ([f32; 6], f32, f32) {
+    if col.width < 560.0 {
+        let (pin_w, hib_w) = (74.0, 68.0);
+        let actions = pin_w + 6.0 + hib_w;
+        let rest = (col.width - actions).max(0.0);
+        (
+            [
+                col.x,
+                col.x + rest * 0.25,
+                col.x + rest * 0.38,
+                col.x + rest * 0.50,
+                col.x + rest * 0.83,
+                col.x + col.width - actions,
+            ],
+            pin_w,
+            hib_w,
+        )
+    } else {
+        let (pin_w, hib_w) = (84.0, 108.0);
+        let actions = pin_w + 6.0 + hib_w;
+        let rest = (col.width - actions).max(300.0);
+        (
+            [
+                col.x,
+                col.x + rest * 0.30,
+                col.x + rest * 0.42,
+                col.x + rest * 0.54,
+                col.x + rest * 0.88,
+                col.x + col.width - actions,
+            ],
+            pin_w,
+            hib_w,
+        )
+    }
 }
 
 // ───────────────────────────── Pages à navigation latérale ─────────────────────────────
@@ -847,15 +978,44 @@ pub(crate) fn fit_label(label: &str, width: f32, size: f32) -> String {
     truncate(label, (width / (size * 0.53)) as usize)
 }
 
+/// État de saisie d'un champ : le curseur et la sélection se voient partout de la même façon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldFocus {
+    None,
+    Caret,
+    /// Tout le contenu est sélectionné : la prochaine frappe le remplace.
+    AllSelected,
+}
+
+impl FieldFocus {
+    pub(crate) fn new(focused: bool, ui: &crate::state::UiState) -> Self {
+        match (focused, ui.field_all_selected) {
+            (false, _) => Self::None,
+            (true, false) => Self::Caret,
+            (true, true) => Self::AllSelected,
+        }
+    }
+}
+
+const FIELD_TEXT: f32 = 12.5;
+
+/// Raccourci affiché dans les champs que « Rechercher dans la page » active.
+pub(crate) fn find_shortcut(platform: PlatformChrome) -> &'static str {
+    match platform {
+        PlatformChrome::MacOs => "⌘F",
+        PlatformChrome::Windows => "Ctrl+F",
+    }
+}
+
 pub(crate) fn text_field(
     p: &mut Painter,
     rc: Rect,
     value: &str,
     placeholder: &str,
-    focused: bool,
+    focus: FieldFocus,
     action: UiAction,
 ) {
-    draw_field(p, rc, value, placeholder, focused, None);
+    draw_field(p, rc, value, placeholder, focus, None);
     p.hit(rc, action);
 }
 
@@ -864,10 +1024,30 @@ pub(crate) fn search_field(
     rc: Rect,
     value: &str,
     placeholder: &str,
-    focused: bool,
+    focus: FieldFocus,
     shortcut: &str,
 ) {
-    draw_field(p, rc, value, placeholder, focused, Some(shortcut));
+    draw_field(p, rc, value, placeholder, focus, Some(shortcut));
+}
+
+/// Contenu visible d'un champ : en cours de saisie, la fin du texte et le curseur restent
+/// toujours affichés ; sinon on montre le début, avec « … » si la place manque.
+pub(crate) fn field_text(value: &str, width: f32, size: f32, focus: FieldFocus) -> String {
+    if focus == FieldFocus::None {
+        return fit_label(value, width, size);
+    }
+    let max = ((width / (size * 0.53)) as usize).max(2);
+    let len = value.chars().count();
+    let mut shown = if len < max {
+        value.to_string()
+    } else {
+        let tail: String = value.chars().skip(len + 2 - max).collect();
+        format!("…{tail}")
+    };
+    if focus == FieldFocus::Caret {
+        shown.push('|');
+    }
+    shown
 }
 
 fn draw_field(
@@ -875,11 +1055,15 @@ fn draw_field(
     rc: Rect,
     value: &str,
     placeholder: &str,
-    focused: bool,
+    focus: FieldFocus,
     search: Option<&str>,
 ) {
     let pal = p.pal;
-    let border = if focused { pal.accent } else { pal.border };
+    let border = if focus == FieldFocus::None {
+        pal.border
+    } else {
+        pal.accent_bright
+    };
     p.bordered(rc, pal.surface_alt, 8.0, border);
     let mut field = inset_x(rc, 12.0);
     if search.is_some() && field.width >= 24.0 && field.height >= 18.0 {
@@ -900,12 +1084,56 @@ fn draw_field(
         );
         field.width -= width + 9.0;
     }
-    let (text, color) = if value.is_empty() {
-        (placeholder, pal.text_secondary)
-    } else {
-        (value, pal.text_primary)
-    };
-    p.label(field, text, 12.0, color);
+    draw_field_text(p, field, value, placeholder, FIELD_TEXT, focus);
+}
+
+/// Texte, indication, curseur et sélection d'un champ (le cadre est à la charge de l'appelant).
+pub(crate) fn draw_field_text(
+    p: &mut Painter,
+    field: Rect,
+    value: &str,
+    placeholder: &str,
+    size: f32,
+    focus: FieldFocus,
+) {
+    let pal = p.pal;
+    let line = r(
+        field.x,
+        field.y + (field.height - (size + 5.0)) / 2.0,
+        field.width,
+        size + 5.0,
+    );
+    if value.is_empty() {
+        if focus != FieldFocus::None {
+            p.quad(
+                r(line.x - 3.0, line.y, 1.5, line.height),
+                pal.text_primary,
+                0.0,
+            );
+        }
+        // Le moteur de texte coupe une ligne trop longue au milieu d'un glyphe : on raccourcit
+        // l'indication (« … ») sur les fenêtres étroites.
+        p.label(
+            field,
+            &fit_label(placeholder, field.width, size),
+            size,
+            pal.text_muted,
+        );
+        return;
+    }
+    if focus == FieldFocus::AllSelected {
+        p.quad(
+            r(line.x - 3.0, line.y, line.width + 6.0, line.height),
+            pal.accent_soft,
+            4.0,
+        );
+    }
+    p.label(
+        field,
+        &field_text(value, field.width, size, focus),
+        size,
+        pal.text_primary,
+    );
 }
 
 /// Découpe la scène et ses zones de clic au rectangle de défilement.
@@ -1013,7 +1241,7 @@ pub(crate) fn bookmark_outline(p: &mut Painter, rc: Rect, color: Color) {
     }
 }
 
-pub(crate) fn search_key(value: &str) -> String {
+pub fn search_key(value: &str) -> String {
     value
         .to_lowercase()
         .chars()
@@ -1024,6 +1252,8 @@ pub(crate) fn search_key(value: &str) -> String {
             'î' | 'ï' => 'i',
             'ô' | 'ö' => 'o',
             'ù' | 'û' | 'ü' => 'u',
+            // Le clavier produit l'apostrophe droite, les libellés portent la typographique.
+            '’' => '\'',
             _ => c,
         })
         .collect()
@@ -1055,15 +1285,38 @@ fn page_header(p: &mut Painter, col: Rect, title: &str, subtitle: Option<&str>) 
     }
 }
 
-fn empty_message(p: &mut Painter, col: Rect, top: f32, msg: &str) {
-    let c = p.pal.text_muted;
+fn empty_state(p: &mut Painter, col: Rect, top: f32, bottom: f32, title: &str, detail: &str) {
+    let pal = p.pal;
+    let avail = (bottom - top).max(0.0);
+    if avail < 24.0 {
+        return;
+    }
+    let pad = (avail - 64.0).clamp(4.0, 36.0);
+    let title_y = top + pad;
     p.centered(
-        r(col.x, top + 40.0, col.width, 30.0),
-        msg,
-        13.5,
-        c,
-        FontWeight::Medium,
+        r(col.x, title_y, col.width, 24.0),
+        &fit_label(title, col.width, 14.5),
+        14.5,
+        pal.text_primary,
+        FontWeight::SemiBold,
     );
+    let detail_y = title_y + 26.0;
+    let detail_h = (bottom - detail_y).min(38.0);
+    if detail_h >= 16.0 && !detail.is_empty() {
+        p.list.push_text(
+            TextSpan::new(
+                col.x,
+                detail_y,
+                col.width,
+                detail_h,
+                detail,
+                12.5,
+                pal.text_secondary,
+            )
+            .with_align(TextAlign::Center)
+            .multiline(),
+        );
+    }
 }
 
 /// Cadre d'une ligne de liste (survol selon `hover_action`).
@@ -1079,15 +1332,28 @@ fn list_row(p: &mut Painter, row: Rect, hover_action: &UiAction) {
 
 /// Bouton texte compact (bordure fine, rayon 8).
 pub(crate) fn small_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
+    button(p, rc, label, 12.0, Some(action));
+}
+
+/// Bouton secondaire. Sans action, il est désactivé : libellé estompé, ni survol ni clic.
+pub(crate) fn button(p: &mut Painter, rc: Rect, label: &str, size: f32, action: Option<UiAction>) {
     let pal = p.pal;
-    let fill = if p.is_hovered(&action) {
+    let fill = if action.as_ref().is_some_and(|a| p.is_hovered(a)) {
         pal.surface_hover
     } else {
         pal.surface_alt
     };
+    let color = if action.is_some() {
+        pal.text_secondary
+    } else {
+        pal.text_muted.with_alpha(DISABLED_ALPHA)
+    };
     p.bordered(rc, fill, 8.0, pal.border);
-    p.centered(rc, label, 12.0, pal.text_secondary, FontWeight::Medium);
-    p.hit(rc, action);
+    let label = fit_label(label, rc.width - 4.0, size);
+    p.centered(rc, &label, size, color, FontWeight::Medium);
+    if let Some(action) = action {
+        p.hit(rc, action);
+    }
 }
 
 /// Itère les lignes visibles d'une liste scrollable ; `f(painter, index, row_rect)`.
@@ -1103,9 +1369,16 @@ fn scroll_rows(
     row_h: f32,
     mut f: impl FnMut(&mut Painter, usize, Rect),
 ) {
+    if n == 0 {
+        return;
+    }
     let bottom = rc.y + rc.height;
+    let avail = (bottom - top).max(0.0);
+    let content_h = (n.saturating_sub(1) as f32) * step + row_h;
+    let max_scroll = (content_h - avail).max(0.0);
+    let scroll = input.ui.page_scroll_y.clamp(0.0, max_scroll);
     for i in 0..n {
-        let y = top + i as f32 * step - input.ui.page_scroll_y;
+        let y = top + i as f32 * step - scroll;
         if y < top - 0.5 || y + row_h > bottom {
             continue;
         }
@@ -1117,49 +1390,76 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let ui = input.ui;
     let col = column(rc, 760.0);
-    page_header(p, col, "Historique", None);
-    small_button(
+    let stacked_header = col.width < 236.0;
+    let clear_w = 104.0_f32.min(col.width);
+    let title_w = if stacked_header {
+        col.width
+    } else {
+        (col.width - clear_w - 8.0).max(0.0)
+    };
+    p.text_ex(
+        r(col.x, col.y, title_w, 34.0),
+        &fit_label("Historique", title_w, 22.0),
+        22.0,
+        pal.text_primary,
+        FontWeight::Bold,
+        TextAlign::Left,
+    );
+    let clear_rc = if stacked_header {
+        r(col.x, col.y + 36.0, clear_w, 30.0)
+    } else {
+        r(col.x + col.width - clear_w, col.y + 2.0, clear_w, 30.0)
+    };
+    // Rien à effacer tant que l'historique est vide (une recherche sans résultat ne le dit pas).
+    let has_history = !input.data.history.is_empty() || !ui.history_search.trim().is_empty();
+    button(
         p,
-        r(col.x + col.width - 104.0, col.y + 2.0, 104.0, 30.0),
-        "Tout effacer",
-        UiAction::ClearHistory,
+        clear_rc,
+        "Tout effacer…",
+        12.0,
+        has_history.then_some(UiAction::ClearHistory),
     );
 
-    let field = r(col.x, col.y + 44.0, col.width, 36.0);
-    let bd = if ui.history_search_focused {
-        pal.accent_bright
+    let field_y = if stacked_header {
+        col.y + 74.0
     } else {
-        pal.border
+        col.y + 44.0
     };
-    p.bordered(field, pal.surface_alt, 18.0, bd);
-    p.magnifier(field.x + 16.0, field.y + 10.0, pal.text_muted);
-    let (text, color) = if ui.history_search.is_empty() {
-        ("Rechercher dans l'historique".to_string(), pal.text_muted)
-    } else if ui.history_search_focused {
-        (format!("{}|", ui.history_search), pal.text_primary)
-    } else {
-        (ui.history_search.clone(), pal.text_primary)
-    };
-    p.label(
-        r(field.x + 42.0, field.y, field.width - 58.0, field.height),
-        &text,
-        13.0,
-        color,
+    let field = r(col.x, field_y, col.width, 34.0);
+    search_field(
+        p,
+        field,
+        &ui.history_search,
+        "Rechercher dans l’historique",
+        FieldFocus::new(ui.history_search_focused, ui),
+        find_shortcut(input.platform),
     );
     p.hit(field, UiAction::FocusHistorySearch);
 
-    let q = ui.history_search.to_lowercase();
-    let entries: Vec<_> = input
-        .data
-        .history
-        .iter()
-        .filter(|e| {
-            q.is_empty() || e.title.to_lowercase().contains(&q) || e.url.to_lowercase().contains(&q)
-        })
-        .collect();
+    // `app.rs` fournit déjà soit `recent_history`, soit `search_history` (FTS5 multi-termes / accents).
+    let entries = input.data.history;
+    let query = ui.history_search.trim();
     let top = field.y + field.height + 16.0;
     if entries.is_empty() {
-        empty_message(p, col, top, "Aucun historique trouvé");
+        if query.is_empty() {
+            empty_state(
+                p,
+                col,
+                top,
+                rc.y + rc.height,
+                "Aucun historique de navigation",
+                "Les pages que vous consultez hors navigation privée s’afficheront ici.",
+            );
+        } else {
+            empty_state(
+                p,
+                col,
+                top,
+                rc.y + rc.height,
+                &format!("Aucun résultat pour « {query} »"),
+                "Vérifiez l’orthographe ou essayez d’autres mots-clés dans le champ ci-dessus.",
+            );
+        }
         return;
     }
     scroll_rows(
@@ -1172,7 +1472,7 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         LIST_ROW_STEP,
         LIST_ROW_H,
         |p, i, row| {
-            let e = entries[i];
+            let e = &entries[i];
             list_row(p, row, &UiAction::OpenUrl(e.url.clone()));
             p.hit(row, UiAction::OpenUrl(e.url.clone()));
             let title = if e.title.is_empty() {
@@ -1180,30 +1480,28 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             } else {
                 e.title.clone()
             };
-            let tw = row.width - 14.0 - 48.0;
+            let tw = (row.width - 14.0 - 48.0).max(0.0);
             p.label(
                 r(row.x + 14.0, row.y + 5.0, tw, 20.0),
-                &truncate(&title, (tw / 7.0) as usize),
+                &fit_label(&title, tw, 13.0),
                 13.0,
                 pal.text_primary,
             );
-            let visits = if e.visit_count == 1 {
-                "1 visite".to_string()
-            } else {
-                format!("{} visites", e.visit_count)
-            };
+            let visits = counted(e.visit_count as usize, "visite", "visites");
             p.label(
                 r(row.x + 14.0, row.y + 24.0, tw, 16.0),
-                &format!("{} · {}", short_host(&e.url), visits),
+                &fit_label(&format!("{} · {}", short_host(&e.url), visits), tw, 11.5),
                 11.5,
                 pal.text_muted,
             );
-            p.icon_button(
-                r(row.x + row.width - 38.0, row.y + 9.0, 28.0, 28.0),
-                "×",
-                pal.text_muted,
-                UiAction::DeleteHistoryEntry(e.id),
-            );
+            if row.width >= 44.0 {
+                p.icon_button(
+                    r(row.x + row.width - 38.0, row.y + 9.0, 28.0, 28.0),
+                    "×",
+                    pal.text_muted,
+                    UiAction::DeleteHistoryEntry(e.id),
+                );
+            }
         },
     );
 }
@@ -1211,47 +1509,120 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
 fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let ui = input.ui;
-    let col = column(rc, 780.0);
-    page_header(p, col, "Mots de passe", None);
-    let add = r(col.x + col.width - 104.0, col.y + 2.0, 104.0, 30.0);
-    p.quad(add, pal.accent, 8.0);
-    p.centered(add, "+ Ajouter", 12.5, pal.on_accent, FontWeight::SemiBold);
-    p.hit(add, UiAction::OpenAddPassword);
-    p.pill_badge(
-        r(add.x - 12.0 - 208.0, col.y + 6.0, 208.0, 22.0),
-        "Chiffrés · ChaCha20-Poly1305",
-        11.0,
+    let short = rc.height < 340.0;
+    let mut col = column(rc, 780.0);
+    if short {
+        let top = 12.0_f32.min(rc.height * 0.08);
+        col.y = rc.y + top;
+        col.height = (rc.height - top).max(0.0);
+    }
+    let inline_badge = col.width >= 500.0;
+    let stacked_add = col.width < 276.0;
+    let add_w = 104.0_f32.min(col.width);
+    let title_w = if stacked_add {
+        col.width
+    } else if inline_badge {
+        (col.width - add_w - 220.0 - 12.0).max(0.0)
+    } else {
+        (col.width - add_w - 10.0).max(0.0)
+    };
+    let title_h = if short { 28.0 } else { 34.0 };
+    let title_size = if short || col.width < 300.0 {
+        19.0
+    } else {
+        22.0
+    };
+    p.text_ex(
+        r(col.x, col.y, title_w, title_h),
+        &fit_label("Mots de passe", title_w, title_size),
+        title_size,
+        pal.text_primary,
+        FontWeight::Bold,
+        TextAlign::Left,
     );
+    let mut header_bottom = col.y + title_h;
+    if !inline_badge && !short {
+        p.label(
+            r(col.x, header_bottom, col.width, 18.0),
+            &fit_label("Chiffrés · ChaCha20-Poly1305", col.width, 11.5),
+            11.5,
+            pal.text_muted,
+        );
+        header_bottom += 18.0;
+    }
+    let add = if stacked_add {
+        let rc_add = r(col.x, header_bottom + 4.0, add_w, 30.0);
+        header_bottom = rc_add.y + rc_add.height;
+        rc_add
+    } else {
+        r(col.x + col.width - add_w, col.y + 2.0, add_w, 30.0)
+    };
+    accent_button(
+        p,
+        add,
+        &fit_label("+ Ajouter", add_w - 8.0, 12.5),
+        UiAction::OpenAddPassword,
+    );
+    if inline_badge {
+        p.pill_badge(
+            r(add.x - 12.0 - 208.0, col.y + 6.0, 208.0, 22.0),
+            "Chiffrés · ChaCha20-Poly1305",
+            11.0,
+        );
+    }
 
-    // Barre d'actions : import CSV, synchronisation et import du coffre du système.
-    let vault = input.data.os_vault_name;
+    // Barre d'actions : import CSV, synchronisation et import du coffre du système (retour à la ligne si étroit).
+    let vault = if input.data.os_vault_name.trim().is_empty() {
+        "Trousseau"
+    } else {
+        input.data.os_vault_name
+    };
     let sync_on = input.browser.settings.sync_os_keychain;
     let sync_label = format!(
-        "Sync {vault} : {}",
-        if sync_on { "Activée" } else { "Désactivée" }
+        "Synchro {vault} {}",
+        if sync_on { "activée" } else { "désactivée" }
     );
     let import_label = format!("Importer {vault}");
+    let btn_h = if short { 26.0 } else { 28.0 };
     let mut bx = col.x;
+    let mut by = header_bottom + if short { 4.0 } else { 6.0 };
     for (label, action) in [
-        ("Importer CSV".to_string(), UiAction::ImportPasswordsCsv),
+        ("Importer un CSV…".to_string(), UiAction::ImportPasswordsCsv),
         (sync_label, UiAction::ToggleOsKeychainSync),
         (import_label, UiAction::ImportFromOsKeychain),
     ] {
-        let bw = (approx_text_width(&label, 12.0) + 28.0).min((col.x + col.width - bx).max(60.0));
+        let bw = (approx_text_width(&label, 12.0) + 24.0).min(col.width);
+        if bx > col.x && bx + bw > col.x + col.width {
+            bx = col.x;
+            by += btn_h + if short { 4.0 } else { 6.0 };
+        }
         small_button(
             p,
-            r(bx, col.y + 40.0, bw, 28.0),
-            &truncate(&label, (bw / 6.5) as usize),
+            r(bx, by, bw, btn_h),
+            &fit_label(&label, (bw - 12.0).max(8.0), 12.0),
             action,
         );
         bx += bw + 8.0;
     }
 
     let items = input.data.passwords;
-    let top = col.y + 84.0;
+    let top = by + btn_h + if short { 8.0 } else { 14.0 };
     if items.is_empty() {
-        empty_message(p, col, top, "Aucun mot de passe enregistré");
+        empty_state(
+            p,
+            col,
+            top,
+            rc.y + rc.height,
+            "Aucun mot de passe enregistré",
+            "Ajoutez un identifiant avec « + Ajouter », importez un CSV ou synchronisez le coffre système.",
+        );
     }
+    let compact_rows = col.width < 560.0;
+    let (row_h, row_step) = if compact_rows {
+        (78.0, 84.0)
+    } else {
+        (LIST_ROW_H, LIST_ROW_STEP)
+    };
     scroll_rows(
         p,
         input,
@@ -1259,82 +1630,116 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         col,
         top,
         items.len(),
-        LIST_ROW_STEP,
-        LIST_ROW_H,
+        row_step,
+        row_h,
         |p, i, row| {
             let it = &items[i];
             p.bordered(row, pal.surface, 9.0, pal.border);
-            p.label(
-                r(row.x + 14.0, row.y + 5.0, 230.0, 20.0),
-                &truncate(&short_host(&it.origin), 30),
-                13.0,
-                pal.text_primary,
-            );
-            p.label(
-                r(row.x + 14.0, row.y + 24.0, 230.0, 16.0),
-                &truncate(&it.username, 32),
-                11.5,
-                pal.text_muted,
-            );
             let shown = match &ui.revealed_password {
                 Some((id, secret)) if *id == it.id => secret.clone(),
                 _ => "••••••••••••".to_string(),
             };
             let revealed = matches!(&ui.revealed_password, Some((id, _)) if *id == it.id);
-            p.label(
-                r(row.x + 260.0, row.y, 180.0, row.height),
-                &truncate(&shown, 24),
-                13.0,
-                pal.text_secondary,
-            );
-            let bx = row.x + row.width - 38.0;
-            p.icon_button(
-                r(bx, row.y + 9.0, 28.0, 28.0),
-                "×",
-                pal.text_muted,
-                UiAction::DeletePassword(it.id),
-            );
-            small_button(
-                p,
-                r(bx - 8.0 - 64.0, row.y + 8.0, 64.0, 30.0),
-                "Copier",
-                UiAction::CopyPassword(it.id),
-            );
-            small_button(
-                p,
-                r(bx - 16.0 - 64.0 - 76.0, row.y + 8.0, 76.0, 30.0),
-                if revealed { "Masquer" } else { "Afficher" },
-                UiAction::ToggleRevealPassword(it.id),
-            );
+            let reveal_text = if revealed { "Masquer" } else { "Afficher" };
+
+            if compact_rows {
+                let del_x = row.x + row.width - 38.0;
+                let info_w = (del_x - (row.x + 14.0) - 6.0).max(0.0);
+                p.label(
+                    r(row.x + 14.0, row.y + 5.0, info_w, 20.0),
+                    &fit_label(&short_host(&it.origin), info_w, 13.0),
+                    13.0,
+                    pal.text_primary,
+                );
+                p.label(
+                    r(row.x + 14.0, row.y + 23.0, info_w, 16.0),
+                    &fit_label(&it.username, info_w, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                if row.width >= 48.0 {
+                    p.icon_button(
+                        r(del_x, row.y + 7.0, 28.0, 28.0),
+                        "×",
+                        pal.text_muted,
+                        UiAction::DeletePassword(it.id),
+                    );
+                }
+                let copy_w = 64.0_f32.min(((row.width - 28.0) * 0.34).max(32.0));
+                let rev_w = 76.0_f32.min(((row.width - 28.0) * 0.40).max(36.0));
+                let copy_rc = r(
+                    row.x + row.width - 10.0 - copy_w,
+                    row.y + 44.0,
+                    copy_w,
+                    28.0,
+                );
+                let rev_rc = r(copy_rc.x - 6.0 - rev_w, row.y + 44.0, rev_w, 28.0);
+                let secret_w = (rev_rc.x - (row.x + 14.0) - 8.0).max(0.0);
+                if secret_w >= 24.0 {
+                    p.label(
+                        r(row.x + 14.0, row.y + 44.0, secret_w, 28.0),
+                        &fit_label(&shown, secret_w, 13.0),
+                        13.0,
+                        pal.text_secondary,
+                    );
+                }
+                small_button(
+                    p,
+                    rev_rc,
+                    &fit_label(reveal_text, rev_w - 8.0, 12.0),
+                    UiAction::ToggleRevealPassword(it.id),
+                );
+                small_button(
+                    p,
+                    copy_rc,
+                    &fit_label("Copier", copy_w - 8.0, 12.0),
+                    UiAction::CopyPassword(it.id),
+                );
+            } else {
+                let bx = row.x + row.width - 38.0;
+                let copy_rc = r(bx - 8.0 - 64.0, row.y + 8.0, 64.0, 30.0);
+                let rev_rc = r(copy_rc.x - 8.0 - 76.0, row.y + 8.0, 76.0, 30.0);
+                let avail_left = (rev_rc.x - (row.x + 14.0) - 12.0).max(0.0);
+                let info_w = (avail_left * 0.56).clamp(120.0, 230.0).min(avail_left);
+                let secret_x = row.x + 14.0 + info_w + 12.0;
+                let secret_w = (rev_rc.x - secret_x - 10.0).max(0.0);
+                p.label(
+                    r(row.x + 14.0, row.y + 5.0, info_w, 20.0),
+                    &fit_label(&short_host(&it.origin), info_w, 13.0),
+                    13.0,
+                    pal.text_primary,
+                );
+                p.label(
+                    r(row.x + 14.0, row.y + 24.0, info_w, 16.0),
+                    &fit_label(&it.username, info_w, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                p.label(
+                    r(secret_x, row.y, secret_w, row.height),
+                    &fit_label(&shown, secret_w, 13.0),
+                    13.0,
+                    pal.text_secondary,
+                );
+                p.icon_button(
+                    r(bx, row.y + 9.0, 28.0, 28.0),
+                    "×",
+                    pal.text_muted,
+                    UiAction::DeletePassword(it.id),
+                );
+                small_button(p, copy_rc, "Copier", UiAction::CopyPassword(it.id));
+                small_button(
+                    p,
+                    rev_rc,
+                    reveal_text,
+                    UiAction::ToggleRevealPassword(it.id),
+                );
+            }
         },
     );
 
     if ui.add_password_open {
-        let mut modal = Painter::new(
-            imagine_gpu::Color::TRANSPARENT,
-            pal,
-            ui.hovered_action.clone(),
-        );
-        let scrim = imagine_gpu::Color::from_hex_alpha(
-            0x000000,
-            if input.theme == ResolvedTheme::Dark {
-                0.30
-            } else {
-                0.08
-            },
-        );
-        modal.quad(rc, scrim, 0.0);
-        modal.hit(rc, UiAction::NoOp);
-        let fw = 420.0_f32.min(rc.width - 16.0);
-        let fh = 292.0;
-        let form = r(
-            rc.x + (rc.width - fw) / 2.0,
-            rc.y + ((rc.height - fh) / 2.0).max(8.0),
-            fw,
-            fh,
-        );
-        draw_add_password_form(&mut modal, input, form);
-        p.append_as_overlay(modal);
+        draw_add_password_form(p, input, rc);
     }
 }
 
@@ -1361,13 +1766,27 @@ pub(crate) fn accent_button(p: &mut Painter, rc: Rect, label: &str, action: UiAc
 fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let col = column(rc, 780.0);
-    let mut y = col.y - input.ui.page_scroll_y;
+    let compact = col.width < 360.0;
+    let card_h = if compact { 86.0 } else { 60.0 };
+    let padding = if compact { 8.0 } else { 16.0 };
+    let detected = input.data.detected_browsers;
+    let report_h = input.data.last_import_report.map_or(0.0, |rep| {
+        46.0 + if rep.warnings.is_empty() { 0.0 } else { 20.0 } + 18.0
+    });
+    let detected_h = if detected.is_empty() {
+        56.0 + 12.0
+    } else {
+        detected.len() as f32 * (card_h + 8.0)
+    };
+    let total_h = 70.0 + report_h + 32.0 + detected_h + 6.0 + 32.0 + 5.0 * (card_h + 8.0);
+    let max_scroll = (total_h - col.height).max(0.0);
+    let mut y = col.y - input.ui.page_scroll_y.clamp(0.0, max_scroll);
 
     let head = r(col.x, y, col.width, 34.0);
     if fits(rc, head) {
         p.text_ex(
             head,
-            "Importer dans Imagine",
+            &fit_label("Importer dans Imagine", col.width, 22.0),
             22.0,
             pal.text_primary,
             FontWeight::Bold,
@@ -1375,7 +1794,11 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         );
         p.label(
             r(col.x, y + 34.0, col.width, 20.0),
-            "Navigateurs · Favoris HTML · Mots de passe CSV · Cookies",
+            &fit_label(
+                "Navigateurs · Favoris HTML · Mots de passe CSV · Cookies",
+                col.width,
+                12.5,
+            ),
             12.5,
             pal.text_muted,
         );
@@ -1388,14 +1811,18 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         if fits(rc, banner) {
             p.bordered(banner, pal.surface, 12.0, pal.accent_bright);
             let msg = format!(
-                "Import {} : {} historiques, {} favoris, {} mots de passe, {} cookies",
+                "Import {} : {}, {}, {}, {}",
                 rep.source_label,
-                rep.history_imported,
-                rep.bookmarks_imported,
-                rep.passwords_imported,
-                rep.cookies_imported
+                counted(
+                    rep.history_imported,
+                    "page d’historique",
+                    "pages d’historique"
+                ),
+                counted(rep.bookmarks_imported, "favori", "favoris"),
+                counted(rep.passwords_imported, "mot de passe", "mots de passe"),
+                counted(rep.cookies_imported, "cookie", "cookies"),
             );
-            let tw = banner.width - 32.0;
+            let tw = (banner.width - 32.0).max(0.0);
             p.text_ex(
                 r(banner.x + 16.0, banner.y + 4.0, tw, 36.0),
                 &truncate(&msg, (tw / 7.0) as usize),
@@ -1422,7 +1849,7 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     if fits(rc, title) {
         p.text_ex(
             title,
-            "Navigateurs détectés",
+            &fit_label("Navigateurs détectés", col.width, 14.0),
             14.0,
             pal.text_primary,
             FontWeight::SemiBold,
@@ -1430,14 +1857,17 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         );
     }
     y += 32.0;
-    let detected = input.data.detected_browsers;
     if detected.is_empty() {
         let card = r(col.x, y, col.width, 56.0);
         if fits(rc, card) {
             p.bordered(card, pal.surface, 12.0, pal.border);
             p.centered(
                 card,
-                "Aucun profil de navigateur détecté automatiquement",
+                &fit_label(
+                    "Aucun profil de navigateur détecté automatiquement",
+                    (card.width - 16.0).max(0.0),
+                    13.0,
+                ),
                 13.0,
                 pal.text_muted,
                 FontWeight::Medium,
@@ -1446,9 +1876,9 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         y += 56.0 + 12.0;
     }
     for (i, b) in detected.iter().enumerate() {
-        let card = r(col.x, y, col.width, 60.0);
-        y += 68.0;
-        if !fits(rc, card) {
+        let card = r(col.x, y, col.width, card_h);
+        y += card.height + 8.0;
+        if !fits(rc, card) || card.width <= 2.0 * padding {
             continue;
         }
         p.bordered(card, pal.surface, 12.0, pal.border);
@@ -1472,23 +1902,26 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 }
             }
         };
-        let tw = card.width - 32.0 - 110.0;
+        let inner_w = (card.width - 2.0 * padding).max(0.0);
+        let tw = (inner_w - if compact { 0.0 } else { 110.0 }).max(0.0);
         p.label(
-            r(card.x + 16.0, card.y + 8.0, tw, 22.0),
+            r(card.x + padding, card.y + 8.0, tw, 22.0),
             &truncate(&name, (tw / 7.5) as usize),
             13.5,
             pal.text_primary,
         );
         p.label(
-            r(card.x + 16.0, card.y + 31.0, tw, 20.0),
+            r(card.x + padding, card.y + 31.0, tw, 20.0),
             &truncate(&status, (tw / 6.5) as usize),
             11.5,
             pal.text_muted,
         );
+        let bw = 90.0_f32.min(inner_w);
+        let btn_y = card.y + if compact { 51.0 } else { 15.0 };
         accent_button(
             p,
-            r(card.x + card.width - 16.0 - 90.0, card.y + 15.0, 90.0, 30.0),
-            "Importer",
+            r(card.x + card.width - padding - bw, btn_y, bw, 30.0),
+            &fit_label("Importer", (bw - 8.0).max(0.0), 12.5),
             UiAction::ImportBrowserProfile(i),
         );
     }
@@ -1499,7 +1932,7 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     if fits(rc, title) {
         p.text_ex(
             title,
-            "Fichiers & Trousseau système",
+            &fit_label("Fichiers & Trousseau système", col.width, 14.0),
             14.0,
             pal.text_primary,
             FontWeight::SemiBold,
@@ -1509,20 +1942,24 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     y += 32.0;
     let vault = input.data.os_vault_name;
     let cookies_desc = format!(
-        "cookies.txt / .json · {} cookies stockés chiffrés",
-        input.data.imported_cookies_count
+        "cookies.txt / .json · {}",
+        counted(
+            input.data.imported_cookies_count,
+            "cookie stocké chiffré",
+            "cookies stockés chiffrés"
+        )
     );
     let cards = [
         (
             "Google Password Manager".to_string(),
-            "Ouvrir la page d'export officielle de votre compte Google".to_string(),
+            "Ouvrir la page d’export officielle de votre compte Google".to_string(),
             "Ouvrir Google",
             UiAction::OpenGooglePasswordManager,
         ),
         (
             "Mots de passe (.csv)".to_string(),
             "Chrome, Safari, Arc, Edge, 1Password, Bitwarden".to_string(),
-            "Choisir un CSV…",
+            "Choisir un fichier…",
             UiAction::ImportPasswordsCsv,
         ),
         (
@@ -1544,9 +1981,6 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             UiAction::ImportFromOsKeychain,
         ),
     ];
-    let compact = col.width < 360.0;
-    let card_h = if compact { 86.0 } else { 60.0 };
-    let padding = if compact { 8.0 } else { 16.0 };
     for (title, desc, button, action) in cards {
         let card = r(col.x, y, col.width, card_h);
         y += card.height + 8.0;
@@ -1600,100 +2034,56 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     }
 }
 
-fn draw_add_password_form(p: &mut Painter, input: &RenderInput<'_>, form: Rect) {
-    let pal = p.pal;
+fn draw_add_password_form(p: &mut Painter, input: &RenderInput<'_>, area: Rect) {
     let ui = input.ui;
-    p.push_quad(
-        Quad::rounded(
-            form.x,
-            form.y,
-            form.width,
-            form.height,
-            pal.overlay_bg,
-            14.0,
-        )
-        .with_border(pal.border_strong, 1.0)
-        .with_shadow(pal.shadow, 24.0, 8.0),
-    );
-    p.hit(form, UiAction::NoOp);
-    p.label(
-        r(form.x + 20.0, form.y + 8.0, form.width - 40.0, 34.0),
-        "+ Ajouter un mot de passe",
-        14.0,
-        pal.text_primary,
-    );
     let masked = "•".repeat(ui.add_password_secret.chars().count());
-    let fields = [
-        ("Site https://...", ui.add_password_origin.clone()),
-        ("Identifiant", ui.add_password_user.clone()),
-        ("Mot de passe", masked),
-    ];
-    for (i, (placeholder, value)) in fields.into_iter().enumerate() {
-        let f = r(
-            form.x + 20.0,
-            form.y + 46.0 + i as f32 * 48.0,
-            form.width - 40.0,
-            38.0,
-        );
-        let focused = ui.add_password_field as usize == i;
-        let bd = if focused {
-            pal.accent_bright
-        } else {
-            pal.border
-        };
-        p.bordered(f, pal.surface_alt, 9.0, bd);
-        let shown = if value.is_empty() {
-            placeholder.to_string()
-        } else if focused {
-            format!("{value}|")
-        } else {
-            value.clone()
-        };
-        let c = if value.is_empty() {
-            pal.text_muted
-        } else {
-            pal.text_primary
-        };
-        p.label(
-            r(f.x + 12.0, f.y, f.width - 24.0, f.height),
-            &truncate(&shown, ((f.width - 24.0) / 7.5) as usize),
-            13.0,
-            c,
-        );
-        p.hit(f, UiAction::FocusAddPasswordField(i as u8));
-    }
-    let by = form.y + form.height - 50.0;
-    let cancel = r(
-        form.x + form.width - 20.0 - 110.0 - 8.0 - 84.0,
-        by,
-        84.0,
-        34.0,
+    let field = |i: u8, label, placeholder, value| dialog::FormField {
+        label,
+        placeholder,
+        value,
+        focus: FieldFocus::new(ui.add_password_field == i, ui),
+        action: UiAction::FocusAddPasswordField(i),
+    };
+    dialog::draw_form(
+        p,
+        area,
+        dialog::Form {
+            title: "Ajouter un mot de passe",
+            fields: vec![
+                field(0, "Site", "https://", &ui.add_password_origin),
+                field(
+                    1,
+                    "Identifiant",
+                    "Nom ou adresse e-mail",
+                    &ui.add_password_user,
+                ),
+                field(2, "Mot de passe", "Mot de passe du compte", &masked),
+            ],
+            cancel: UiAction::CancelAddPassword,
+            submit: ("Enregistrer", UiAction::SubmitAddPassword),
+        },
     );
-    let ok = r(form.x + form.width - 20.0 - 110.0, by, 110.0, 34.0);
-    p.bordered(cancel, pal.surface_alt, 9.0, pal.border);
-    p.centered(
-        cancel,
-        "Annuler",
-        13.0,
-        pal.text_secondary,
-        FontWeight::Medium,
-    );
-    p.hit(cancel, UiAction::CancelAddPassword);
-    p.quad(ok, pal.accent, 9.0);
-    p.centered(ok, "Enregistrer", 13.0, pal.on_accent, FontWeight::SemiBold);
-    p.hit(ok, UiAction::SubmitAddPassword);
 }
 
 fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let col = column(rc, 760.0);
     let items = input.data.downloads;
-    page_header(p, col, "Téléchargements", None);
+    page_header(p, col, &fit_label("Téléchargements", col.width, 22.0), None);
     let top = col.y + 52.0;
     if items.is_empty() {
-        empty_message(p, col, top, "Aucun téléchargement dans cette session");
+        empty_state(
+            p,
+            col,
+            top,
+            rc.y + rc.height,
+            "Aucun téléchargement dans cette session",
+            "Les fichiers que vous téléchargez depuis le Web s’affichent ici avec leur état.",
+        );
         return;
     }
+    let stacked = col.width < 340.0;
+    let (step, row_h) = if stacked { (78.0, 72.0) } else { (60.0, 54.0) };
     scroll_rows(
         p,
         input,
@@ -1701,43 +2091,69 @@ fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         col,
         top,
         items.len(),
-        60.0,
-        54.0,
+        step,
+        row_h,
         |p, i, row| {
             let d = &items[i];
             p.bordered(row, pal.surface, 9.0, pal.border);
-            let tw = row.width - 28.0 - 170.0;
-            p.label(
-                r(row.x + 14.0, row.y + 6.0, tw, 20.0),
-                &truncate(&d.filename, (tw / 7.0) as usize),
-                13.0,
-                pal.text_primary,
-            );
-            p.label(
-                r(row.x + 14.0, row.y + 28.0, tw, 16.0),
-                &truncate(&d.path, (tw / 6.0) as usize),
-                11.5,
-                pal.text_muted,
-            );
             let (label, color) = match &d.status {
-                DownloadStatus::InProgress => (
-                    "En cours…".to_string(),
-                    imagine_gpu::Color::from_hex(0xF59E0B),
-                ),
+                DownloadStatus::InProgress => ("En cours…".to_string(), pal.warning),
                 DownloadStatus::Completed => ("Terminé".to_string(), pal.text_secondary),
-                DownloadStatus::Failed(e) => (
-                    truncate(&format!("Échec : {e}"), 24),
-                    imagine_gpu::Color::from_hex(0xEF4444),
-                ),
+                DownloadStatus::Failed(e) => (truncate(&format!("Échec : {e}"), 24), pal.danger),
             };
-            p.text_ex(
-                r(row.x + row.width - 14.0 - 160.0, row.y, 160.0, row.height),
-                &label,
-                12.5,
-                color,
-                FontWeight::Medium,
-                TextAlign::Right,
-            );
+            if stacked {
+                let tw = (row.width - 28.0).max(0.0);
+                p.label(
+                    r(row.x + 14.0, row.y + 5.0, tw, 19.0),
+                    &fit_label(&d.filename, tw, 13.0),
+                    13.0,
+                    pal.text_primary,
+                );
+                p.label(
+                    r(row.x + 14.0, row.y + 25.0, tw, 16.0),
+                    &fit_label(&d.path, tw, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                p.text_ex(
+                    r(row.x + 14.0, row.y + 46.0, tw, 20.0),
+                    &fit_label(&label, tw, 12.0),
+                    12.0,
+                    color,
+                    FontWeight::Medium,
+                    TextAlign::Left,
+                );
+            } else {
+                let status_w = (approx_text_width(&label, 12.5) + 12.0)
+                    .max(76.0)
+                    .min(row.width * 0.44);
+                let tw = (row.width - 28.0 - status_w - 10.0).max(0.0);
+                p.label(
+                    r(row.x + 14.0, row.y + 6.0, tw, 20.0),
+                    &fit_label(&d.filename, tw, 13.0),
+                    13.0,
+                    pal.text_primary,
+                );
+                p.label(
+                    r(row.x + 14.0, row.y + 28.0, tw, 16.0),
+                    &fit_label(&d.path, tw, 11.5),
+                    11.5,
+                    pal.text_muted,
+                );
+                p.text_ex(
+                    r(
+                        row.x + row.width - 14.0 - status_w,
+                        row.y,
+                        status_w,
+                        row.height,
+                    ),
+                    &fit_label(&label, status_w, 12.5),
+                    12.5,
+                    color,
+                    FontWeight::Medium,
+                    TextAlign::Right,
+                );
+            }
         },
     );
 }
@@ -1751,7 +2167,7 @@ fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: R
     let Some(doc) = doc else {
         p.centered(
             rc,
-            "Chargement en Mode Lecture...",
+            "Chargement en Mode Lecture…",
             15.0,
             pal.text_secondary,
             FontWeight::Medium,
@@ -1807,26 +2223,25 @@ fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: R
     p.quad(banner, pal.content_bg, 0.0);
     p.separator_h(rc.x, rc.y + READER_BANNER_H - 1.0, rc.width);
     let info = format!(
-        "Mode Lecture · Rust pur · {} mots · {}",
-        doc.word_count,
+        "Mode Lecture · {} · {}",
+        counted(doc.word_count, "mot", "mots"),
         format_bytes(doc.estimated_bytes as u64)
     );
+    let btn_w = 164.0_f32.min((rc.width - 32.0).max(48.0) * 0.48);
+    let btn = r(rc.x + rc.width - 20.0 - btn_w, rc.y + 8.0, btn_w, 28.0);
+    let info_w = (btn.x - (rc.x + 20.0) - 12.0).max(0.0);
     p.label(
-        r(rc.x + 20.0, rc.y, rc.width - 220.0, READER_BANNER_H),
-        &info,
+        r(rc.x + 20.0, rc.y, info_w, READER_BANNER_H),
+        &fit_label(&info, info_w, 12.5),
         12.5,
         pal.text_secondary,
     );
-    let btn = r(rc.x + rc.width - 176.0, rc.y + 8.0, 156.0, 28.0);
-    p.bordered(btn, pal.surface_alt, 8.0, pal.border);
-    p.centered(
+    small_button(
+        p,
         btn,
-        "Ouvrir en WebView",
-        12.0,
-        pal.text_primary,
-        FontWeight::Medium,
+        "Quitter le Mode Lecture",
+        UiAction::ToggleReaderMode,
     );
-    p.hit(btn, UiAction::ToggleReaderMode);
 }
 
 fn text_height(text: &str, size: f32, line_h: f32, width: f32) -> f32 {
@@ -2001,5 +2416,554 @@ fn draw_block(
             );
             *y += 8.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod mission_c_tests {
+    use imagine_core::{
+        Bookmark, BookmarksBarMode, BrowserState, DownloadItem, DownloadStatus, InternalPage,
+        LayoutMode, MemoryPressure, PasswordMeta, ResolvedTheme, SplitLayout,
+        BOOKMARKS_BAR_FOLDER_ID,
+    };
+    use imagine_engine::Rect;
+    use imagine_platform::MemorySnapshot;
+    use imagine_search::HistoryEntry;
+
+    use crate::draw::contains;
+    use crate::layout::{build_frame, FrameOutput, PageData, RenderInput};
+    use crate::state::{PlatformChrome, UiAction, UiState};
+
+    fn mem() -> MemorySnapshot {
+        MemorySnapshot {
+            app_bytes: 40 << 20,
+            web_subprocesses_bytes: 200 << 20,
+            total_bytes: 240 << 20,
+            subprocess_count: 3,
+            pressure: MemoryPressure::Normal,
+            metric_name: "resident",
+        }
+    }
+
+    fn browser(layout: LayoutMode) -> BrowserState {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.settings.layout = layout;
+        b.settings.classic_tabs_autohide = false;
+        b
+    }
+
+    fn render(
+        b: &BrowserState,
+        ui: &UiState,
+        data: PageData<'_>,
+        width: f32,
+        height: f32,
+    ) -> FrameOutput {
+        build_frame(&RenderInput {
+            browser: b,
+            ui,
+            theme: ResolvedTheme::Light,
+            chrome_translucent_effective: b.settings.chrome_translucent,
+            platform: PlatformChrome::MacOs,
+            memory: mem(),
+            reader_doc: None,
+            pane_reader_docs: &[],
+            pane_reader_scrolls: &[],
+            width,
+            height,
+            resize_inset: 0.0,
+            inline_overlay: true,
+            overlay_opaque: false,
+            floating_separate_layer: false,
+            native_glass_active: false,
+            data,
+        })
+    }
+
+    fn center(rc: Rect) -> (f32, f32) {
+        (rc.x + rc.width * 0.5, rc.y + rc.height * 0.5)
+    }
+
+    fn rects_overlap(a: Rect, b: Rect) -> bool {
+        a.x < b.x + b.width - 0.5
+            && b.x < a.x + a.width - 0.5
+            && a.y < b.y + b.height - 0.5
+            && b.y < a.y + a.height - 0.5
+    }
+
+    fn hit_rect(f: &FrameOutput, action: &UiAction) -> Rect {
+        f.hit_boxes
+            .iter()
+            .find(|h| &h.action == action)
+            .unwrap_or_else(|| panic!("action absente : {action:?}"))
+            .rect
+    }
+
+    #[test]
+    fn history_distinguishes_empty_collection_failed_search_and_preserves_fts_matches() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::History.url(), 1);
+
+        for (w, h) in [(480.0, 400.0), (1280.0, 800.0)] {
+            // 1. Collection vide (aucune visite, aucune recherche).
+            let empty_frame = render(&b, &UiState::default(), PageData::default(), w, h);
+            let texts: Vec<&str> = empty_frame
+                .main_list
+                .texts
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("Aucun historique") && !t.contains("trouvé")),
+                "collection vide à {w}x{h}: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t.contains("navigation privée")),
+                "indication absente à {w}x{h}: {texts:?}"
+            );
+
+            // 2. Recherche infructueuse.
+            let search_ui = UiState {
+                history_search: "introuvable".into(),
+                history_search_focused: true,
+                ..UiState::default()
+            };
+            let miss_frame = render(&b, &search_ui, PageData::default(), w, h);
+            let miss_texts: Vec<&str> = miss_frame
+                .main_list
+                .texts
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            assert!(
+                miss_texts.iter().any(|t| t.contains("Aucun résultat")),
+                "recherche infructueuse à {w}x{h}: {miss_texts:?}"
+            );
+            assert!(
+                !miss_texts
+                    .iter()
+                    .any(|t| t.contains("Aucun historique de navigation")),
+                "confusion état vide / recherche à {w}x{h}"
+            );
+            let search_rect = hit_rect(&miss_frame, &UiAction::FocusHistorySearch);
+            let (sx, sy) = center(search_rect);
+            assert_eq!(
+                miss_frame.hit_test_main(sx, sy),
+                Some(UiAction::FocusHistorySearch)
+            );
+
+            // 3. Correspondance FTS multi-termes / accents déjà filtrée par le stockage (app.rs:704).
+            let entries = [HistoryEntry {
+                id: 42,
+                url: "https://doc.rust-lang.org/book/".into(),
+                title: "Écosystème et guide".into(),
+                visit_count: 5,
+                last_visited_ms: 100,
+            }];
+            let fts_ui = UiState {
+                history_search: "  ecosysteme book  ".into(),
+                ..UiState::default()
+            };
+            let fts_frame = render(
+                &b,
+                &fts_ui,
+                PageData {
+                    history: &entries,
+                    ..PageData::default()
+                },
+                w,
+                h,
+            );
+            let open = UiAction::OpenUrl("https://doc.rust-lang.org/book/".into());
+            let row = hit_rect(&fts_frame, &open);
+            let (rx, ry) = center(row);
+            assert_eq!(fts_frame.hit_test_main(rx, ry), Some(open));
+        }
+    }
+
+    #[test]
+    fn passwords_controls_and_rows_fit_without_overlap_at_480x400_and_1280x800() {
+        let pws = [PasswordMeta {
+            id: 9,
+            origin: "https://comptes.exemple.fr/connexion".into(),
+            username: "alice@exemple.fr".into(),
+            updated_at_ms: 1,
+        }];
+        let data = PageData {
+            passwords: &pws,
+            os_vault_name: "Trousseau macOS",
+            ..PageData::default()
+        };
+
+        for layout in [LayoutMode::Horizontal, LayoutMode::Compact] {
+            let mut b = browser(layout);
+            b.settings.bookmarks_bar_mode = BookmarksBarMode::Always;
+            b.navigate_active(InternalPage::Passwords.url(), 1);
+
+            for (w, h) in [(480.0, 400.0), (1280.0, 800.0)] {
+                let f = render(&b, &UiState::default(), data, w, h);
+                let rc = f.content_rect;
+                let actions = [
+                    UiAction::OpenAddPassword,
+                    UiAction::ImportPasswordsCsv,
+                    UiAction::ToggleOsKeychainSync,
+                    UiAction::ImportFromOsKeychain,
+                    UiAction::ToggleRevealPassword(9),
+                    UiAction::CopyPassword(9),
+                    UiAction::DeletePassword(9),
+                ];
+                let mut rects = Vec::new();
+                for action in &actions {
+                    let rect = hit_rect(&f, action);
+                    assert!(
+                        rect.x >= rc.x - 0.5
+                            && rect.x + rect.width <= rc.x + rc.width + 0.5
+                            && rect.y >= rc.y - 0.5
+                            && rect.y + rect.height <= rc.y + rc.height + 0.5,
+                        "{action:?} hors content_rect à {w}x{h} ({layout:?}): {rect:?} vs {rc:?}"
+                    );
+                    let (cx, cy) = center(rect);
+                    assert_eq!(
+                        f.hit_test_main(cx, cy).as_ref(),
+                        Some(action),
+                        "clic {action:?} à {w}x{h}"
+                    );
+                    for prev in &rects {
+                        assert!(
+                            !rects_overlap(*prev, rect),
+                            "chevauchement de boutons à {w}x{h}: {prev:?} vs {rect:?}"
+                        );
+                    }
+                    rects.push(rect);
+                }
+                let secret = f
+                    .main_list
+                    .texts
+                    .iter()
+                    .find(|t| t.text.contains("••••"))
+                    .expect("secret masqué affiché");
+                let secret_rc = Rect {
+                    x: secret.x,
+                    y: secret.y,
+                    width: secret.max_width,
+                    height: secret.max_height,
+                };
+                let reveal_rc = hit_rect(&f, &UiAction::ToggleRevealPassword(9));
+                assert!(
+                    !rects_overlap(secret_rc, reveal_rc),
+                    "le secret chevauche Afficher à {w}x{h}: {secret_rc:?} vs {reveal_rc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newtab_keeps_add_shortcut_accessible_at_480x400_and_when_many_bookmarks_exist() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.settings.bookmarks_bar_mode = BookmarksBarMode::default();
+        let bookmarks: Vec<Bookmark> = (1..=12)
+            .map(|id| Bookmark {
+                id,
+                url: format!("https://fav-{id}.exemple.fr/"),
+                title: format!("Favori {id}"),
+                folder: String::new(),
+                folder_id: BOOKMARKS_BAR_FOLDER_ID,
+                created_at_ms: 1,
+                position: id,
+            })
+            .collect();
+        let data = PageData {
+            bookmarks: &bookmarks,
+            ..PageData::default()
+        };
+        for (w, h) in [(480.0, 400.0), (1280.0, 800.0)] {
+            let f = render(&b, &UiState::default(), data, w, h);
+            let rc = f.content_rect;
+            let add = hit_rect(&f, &UiAction::OpenAddShortcut);
+            assert!(
+                contains(&rc, add.x + 1.0, add.y + 1.0)
+                    && add.x + add.width <= rc.x + rc.width + 0.5
+                    && add.y + add.height <= rc.y + rc.height + 0.5,
+                "tuile Ajouter hors écran à {w}x{h}: {add:?} vs {rc:?}"
+            );
+            let (ax, ay) = center(add);
+            assert_eq!(f.hit_test_main(ax, ay), Some(UiAction::OpenAddShortcut));
+        }
+    }
+
+    #[test]
+    fn memory_and_split_picker_avoid_overlap_and_blank_empty_state_at_480x400() {
+        let mut b = browser(LayoutMode::Horizontal);
+        let pinned = b.open_url_in_new_tab("https://shop.test/checkout", 1);
+        b.toggle_pin(pinned);
+        b.open_url_in_new_tab("https://site.test/article", 2);
+        b.navigate_active(InternalPage::Memory.url(), 3);
+
+        let f = render(&b, &UiState::default(), PageData::default(), 480.0, 400.0);
+        let pin_rc = hit_rect(&f, &UiAction::TogglePinTab(pinned));
+        for label in ["Sensible", "Épinglé"] {
+            if let Some(span) = f.main_list.texts.iter().find(|t| t.text == label) {
+                assert!(
+                    span.x + span.max_width <= pin_rc.x + 0.5,
+                    "badge {label} chevauche Épingler à 480x400: {} > {}",
+                    span.x + span.max_width,
+                    pin_rc.x
+                );
+            }
+        }
+
+        // SplitPicker sans onglet candidat disponible.
+        let mut sb = browser(LayoutMode::Compact);
+        sb.navigate_active("https://unique.exemple.fr", 1);
+        sb.set_active_split_layout(SplitLayout::TwoColumns, 2);
+        let sf = render(&sb, &UiState::default(), PageData::default(), 480.0, 400.0);
+        assert!(
+            sf.main_list
+                .texts
+                .iter()
+                .any(|t| t.text.contains("Aucun autre onglet")),
+            "état vide du sélecteur Split View absent"
+        );
+
+        // Downloads : indication d'état vide et absence de chevauchement en largeur étroite.
+        let mut db = browser(LayoutMode::Vertical);
+        db.navigate_active(InternalPage::Downloads.url(), 1);
+        let df_empty = render(&db, &UiState::default(), PageData::default(), 480.0, 400.0);
+        assert!(
+            df_empty
+                .main_list
+                .texts
+                .iter()
+                .any(|t| t.text.contains("téléchargez")),
+            "indication utile absente de l’état vide des téléchargements"
+        );
+        let dls = [DownloadItem {
+            id: 1,
+            url: "https://exemple.fr/archive.tar.gz".into(),
+            filename: "archive-longue-2026.tar.gz".into(),
+            path: "/Users/test/Downloads/archive-longue-2026.tar.gz".into(),
+            status: DownloadStatus::InProgress,
+            started_at_ms: 1,
+        }];
+        let df = render(
+            &db,
+            &UiState::default(),
+            PageData {
+                downloads: &dls,
+                ..PageData::default()
+            },
+            480.0,
+            400.0,
+        );
+        let name_span = df
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text.contains("archive"))
+            .expect("nom du fichier affiché");
+        let status_span = df
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text.contains("En cours"))
+            .expect("statut affiché");
+        assert!(
+            !rects_overlap(
+                Rect {
+                    x: name_span.x,
+                    y: name_span.y,
+                    width: name_span.max_width,
+                    height: name_span.max_height,
+                },
+                Rect {
+                    x: status_span.x,
+                    y: status_span.y,
+                    width: status_span.max_width,
+                    height: status_span.max_height,
+                }
+            ),
+            "nom et statut du téléchargement se chevauchent à 480x400 Vertical"
+        );
+    }
+
+    #[test]
+    /// Balayage des pages internes (vides, remplies, recherche infructueuse) : aucune action
+    /// rognée ou masquée par un autre élément, aucun texte hors du contenu ni coupé sans « … ».
+    /// Les lignes partiellement visibles d'une liste défilante restent permises.
+    fn internal_pages_have_no_cut_text_or_hidden_actions_from_480x400_to_1280x800() {
+        use crate::draw::approx_text_width;
+        let hist: Vec<HistoryEntry> = (0..30)
+            .map(|i| HistoryEntry {
+                id: i,
+                url: format!("https://www.site-tres-long-numero-{i}.exemple.fr/chemin/article?x=1"),
+                title: format!("Un titre de page relativement long pour l’entrée numéro {i}"),
+                visit_count: 3,
+                last_visited_ms: 1,
+            })
+            .collect();
+        let pws: Vec<PasswordMeta> = (0..6)
+            .map(|i| PasswordMeta {
+                id: i,
+                origin: format!("https://comptes-{i}.exemple.fr/connexion"),
+                username: format!("utilisateur.{i}@exemple.fr"),
+                updated_at_ms: 1,
+            })
+            .collect();
+        let dls: Vec<DownloadItem> = (0..4)
+            .map(|i| DownloadItem {
+                id: i,
+                url: "https://exemple.fr/a".into(),
+                filename: format!("rapport-annuel-tres-long-{i}.pdf"),
+                path: format!("/Users/test/Downloads/rapport-annuel-tres-long-{i}.pdf"),
+                status: if i == 0 {
+                    DownloadStatus::Failed("réseau interrompu".into())
+                } else {
+                    DownloadStatus::Completed
+                },
+                started_at_ms: 1,
+            })
+            .collect();
+        let bms: Vec<Bookmark> = (1..=14)
+            .map(|id| Bookmark {
+                id,
+                url: format!("https://fav-{id}.exemple.fr/"),
+                title: format!("Favori numéro {id} au titre long"),
+                folder: String::new(),
+                folder_id: BOOKMARKS_BAR_FOLDER_ID,
+                created_at_ms: 1,
+                position: id,
+            })
+            .collect();
+        let full = PageData {
+            history: &hist,
+            passwords: &pws,
+            downloads: &dls,
+            bookmarks: &bms,
+            os_vault_name: "Trousseau macOS",
+            ..PageData::default()
+        };
+        let pages = [
+            InternalPage::NewTab,
+            InternalPage::Memory,
+            InternalPage::Settings,
+            InternalPage::History,
+            InternalPage::Bookmarks,
+            InternalPage::Passwords,
+            InternalPage::Downloads,
+            InternalPage::Import,
+            InternalPage::Extensions,
+            InternalPage::Welcome,
+        ];
+        let mut report = Vec::new();
+        for page in pages {
+            for layout in LayoutMode::ALL {
+                for (w, h) in [
+                    (480.0, 400.0),
+                    (640.0, 480.0),
+                    (800.0, 600.0),
+                    (1280.0, 800.0),
+                ] {
+                    let search_ui = UiState {
+                        history_search: "introuvable".into(),
+                        bookmarks_search: "introuvable".into(),
+                        settings_search: "introuvable".into(),
+                        ..UiState::default()
+                    };
+                    for (dname, data, ui) in [
+                        ("vide", PageData::default(), UiState::default()),
+                        ("plein", full, UiState::default()),
+                        ("recherche", PageData::default(), search_ui),
+                    ] {
+                        let mut b = browser(layout);
+                        b.settings.compact_hint_dismissed = true;
+                        b.navigate_active(page.url(), 1);
+                        let f = render(&b, &ui, data, w, h);
+                        let rc = f.content_rect;
+                        let tag = format!("{page:?} {layout:?} {w}x{h} {dname}");
+                        for t in &f.main_list.texts {
+                            let inside = t.x >= rc.x - 1.0 && t.y >= rc.y - 1.0;
+                            if !inside || t.text.trim().is_empty() {
+                                continue;
+                            }
+                            if t.x + t.max_width > rc.x + rc.width + 1.0
+                                || (t.y + t.max_height > rc.y + rc.height + 1.0
+                                    && t.y < rc.y + rc.height)
+                            {
+                                report.push(format!(
+                                    "{tag}: TEXTE DEBORDE {:?} x={} w={} y={} h={} rc={:?}",
+                                    t.text, t.x, t.max_width, t.y, t.max_height, rc
+                                ));
+                            }
+                            if t.single_line
+                                && !t.text.ends_with('…')
+                                && approx_text_width(&t.text, t.size) * 0.9 > t.max_width + 2.0
+                            {
+                                report.push(format!(
+                                    "{tag}: TEXTE COUPE {:?} natural~{:.0} max_w={:.0}",
+                                    t.text,
+                                    approx_text_width(&t.text, t.size),
+                                    t.max_width
+                                ));
+                            }
+                        }
+                        let mut seen = Vec::new();
+                        for hb in &f.hit_boxes {
+                            let r0 = hb.rect;
+                            let inter = r0.x < rc.x + rc.width
+                                && r0.x + r0.width > rc.x
+                                && r0.y < rc.y + rc.height
+                                && r0.y + r0.height > rc.y;
+                            if !inter
+                                || matches!(hb.action, UiAction::NoOp)
+                                || seen.contains(&hb.action)
+                            {
+                                continue;
+                            }
+                            seen.push(hb.action.clone());
+                            if r0.x < rc.x - 0.5
+                                || r0.x + r0.width > rc.x + rc.width + 0.5
+                                || r0.y + r0.height > rc.y + rc.height + 0.5
+                            {
+                                report
+                                    .push(format!("{tag}: ACTION ROGNEE {:?} {:?}", hb.action, r0));
+                            }
+                            let (cx, cy) = center(r0);
+                            if contains(&rc, cx, cy) {
+                                let got = f.hit_test_main(cx, cy);
+                                if got.as_ref() != Some(&hb.action) {
+                                    // une cible plus petite au-dessus (ex. ×) est normale si elle est contenue
+                                    let cover = got.as_ref().and_then(|g| {
+                                        f.hit_boxes
+                                            .iter()
+                                            .rev()
+                                            .find(|o| &o.action == g && contains(&o.rect, cx, cy))
+                                            .map(|o| o.rect)
+                                    });
+                                    let nested = cover.is_some_and(|c| {
+                                        c.width * c.height < r0.width * r0.height * 0.5
+                                    });
+                                    if !nested {
+                                        report.push(format!(
+                                            "{tag}: ACTION MASQUEE {:?} par {:?} {:?}",
+                                            hb.action, got, r0
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        report.sort();
+        report.dedup();
+        assert!(
+            report.is_empty(),
+            "{} défaut(s) :\n{}",
+            report.len(),
+            report.join("\n")
+        );
     }
 }

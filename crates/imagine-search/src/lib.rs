@@ -166,7 +166,7 @@ pub fn rank_suggestions(
                 kind: SuggestionKind::DirectUrl,
                 recent_search: false,
                 primary: shorten_display_url(&url),
-                secondary: Some("Aller à l'adresse".into()),
+                secondary: Some("Aller à l’adresse".into()),
                 completion_text: shorten_display_url(&url),
                 target_url: url,
             },
@@ -180,7 +180,7 @@ pub fn rank_suggestions(
                     kind: SuggestionKind::DirectUrl,
                     recent_search: false,
                     primary: q.to_owned(),
-                    secondary: Some("Aller à l'adresse".into()),
+                    secondary: Some("Aller à l’adresse".into()),
                     completion_text: url.clone(),
                     target_url: url,
                 }
@@ -524,7 +524,7 @@ mod tests {
         let r = rank_suggestions("doc.rust-lang.org/book", &[], &[], &[], 5);
         assert_eq!(r[0].kind, SuggestionKind::DirectUrl);
         assert_eq!(r[0].target_url, "https://doc.rust-lang.org/book");
-        assert_eq!(r[0].secondary.as_deref(), Some("Aller à l'adresse"));
+        assert_eq!(r[0].secondary.as_deref(), Some("Aller à l’adresse"));
         let r = rank_suggestions("imagine://memory", &[], &[], &[], 5);
         assert_eq!(r[0].target_url, "imagine://memory");
         let hist = vec![h("https://a.com", "A"), h("https://b.com", "B")];

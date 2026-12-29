@@ -152,15 +152,22 @@ pub(crate) fn draw(input: &RenderInput<'_>, state: &OnboardingState) -> Painter 
             "Imagine",
             13.0 * scale,
         );
-        if w >= 460.0 {
+        let free_left = left + 106.0 * scale + 8.0;
+        let free_right = right - 8.0;
+        if free_right - free_left >= 164.0 {
+            let center_x = if w * 0.5 - 86.0 >= free_left && w * 0.5 + 86.0 <= free_right {
+                w * 0.5
+            } else {
+                (free_left + free_right) * 0.5
+            };
             let bar_w = 34.0;
-            let x = w / 2.0 - 2.0 * (bar_w + 6.0) + 3.0;
+            let x = center_x - 2.0 * (bar_w + 6.0) + 3.0;
             for i in 0..4 {
                 let fill = if i < number { pal.accent } else { pal.border };
                 p.quad(r(x + i as f32 * (bar_w + 6.0), 13.0, bar_w, 4.0), fill, 2.0);
             }
             p.centered(
-                r(w / 2.0 - 100.0, 21.0, 200.0, 19.0),
+                r(center_x - 82.0, 21.0, 164.0, 19.0),
                 &format!("Étape {number} sur 4"),
                 11.0,
                 pal.text_secondary,
@@ -170,31 +177,52 @@ pub(crate) fn draw(input: &RenderInput<'_>, state: &OnboardingState) -> Painter 
         draw_footer(&mut p, w, h, footer, step);
     } else if step == OnboardingStep::Welcome {
         let y = h - footer / 2.0 - 1.0;
-        p.badge(r(24.0, y - 12.0, 66.0, 24.0), "Français", 11.5);
-        let (x, y) = if w >= 460.0 {
-            (115.0, y - 12.0)
+        if footer >= 48.0 || w >= 460.0 {
+            p.badge(
+                r(
+                    24.0,
+                    (y - 12.0).max(0.0),
+                    66.0_f32.min((w - 48.0).max(0.0)),
+                    24.0,
+                ),
+                "Français",
+                11.5,
+            );
+        }
+        let (x, ty) = if w >= 460.0 {
+            (102.0, (y - 12.0).max(0.0))
         } else {
-            (24.0, y + 13.0)
+            (24.0, (y + 13.0).min((h - 22.0).max(0.0)))
         };
-        p.text_ex(
-            r(x, y, w - x - 24.0, 22.0),
-            "100 % local · Vos données restent sur votre appareil.",
-            11.5,
-            pal.text_secondary,
-            FontWeight::Regular,
-            TextAlign::Right,
-        );
+        let avail_w = (w - x - 24.0).max(0.0);
+        if avail_w >= 24.0 {
+            let privacy = "100 % local · Vos données restent sur votre appareil.";
+            let fitted = if avail_w >= 330.0 {
+                privacy.to_string()
+            } else {
+                crate::pages::fit_label(privacy, avail_w, 11.5)
+            };
+            p.text_ex(
+                r(x, ty, avail_w, 22.0_f32.min(h - ty)),
+                &fitted,
+                11.5,
+                pal.text_secondary,
+                FontWeight::Regular,
+                TextAlign::Right,
+            );
+        }
     }
 
+    let show_preview = w >= 720.0;
     let (body_w, body_h): (f32, f32) = match step {
         OnboardingStep::Welcome => (600.0, 316.0),
         OnboardingStep::Import => (640.0, 520.0),
-        OnboardingStep::Personalization => (980.0, 500.0),
+        OnboardingStep::Personalization => (if show_preview { 980.0 } else { 440.0 }, 500.0),
         OnboardingStep::SearchEngine => (564.0, 448.0),
         OnboardingStep::FinalSettings => (600.0, 451.0),
         OnboardingStep::Ready => (556.0, 550.0),
     };
-    let available_h = h - header - footer;
+    let available_h = (h - header - footer).max(0.0);
     let scale = 1.0_f32
         .min((w - 36.0).max(1.0) / body_w)
         .min((available_h - 24.0).max(1.0) / body_h);
@@ -203,13 +231,15 @@ pub(crate) fn draw(input: &RenderInput<'_>, state: &OnboardingState) -> Painter 
         + match step {
             OnboardingStep::Welcome => slack * 0.30,
             OnboardingStep::Ready => slack * 0.50,
-            _ => (slack * 0.50).clamp(12.0, 40.0),
+            _ => (slack * 0.50).clamp(12.0, 40.0).min(slack),
         };
     let mut body = Painter::new(pal.content_bg, pal, input.ui.hovered_action.clone());
     match step {
         OnboardingStep::Welcome => draw_welcome(&mut body, body_w),
         OnboardingStep::Import => draw_import(&mut body, body_w, input, state),
-        OnboardingStep::Personalization => draw_personalization(&mut body, body_w, input),
+        OnboardingStep::Personalization => {
+            draw_personalization(&mut body, body_w, input, show_preview)
+        }
         OnboardingStep::SearchEngine => {
             draw_search(&mut body, body_w, input.browser.settings.search_engine)
         }
@@ -306,7 +336,7 @@ fn button(p: &mut Painter, rc: Rect, label: &str, action: UiAction, primary: boo
     let hover = p.is_hovered(&action);
     let pal = p.pal;
     let fg = if primary {
-        p.quad(rc, if hover { pal.accent_bright } else { pal.accent }, 9.0);
+        p.quad(rc, if hover { pal.accent_bright } else { pal.accent }, 8.0);
         pal.on_accent
     } else {
         p.bordered(
@@ -316,7 +346,7 @@ fn button(p: &mut Painter, rc: Rect, label: &str, action: UiAction, primary: boo
             } else {
                 pal.surface
             },
-            9.0,
+            8.0,
             pal.border,
         );
         pal.text_primary
@@ -426,7 +456,7 @@ fn radio(p: &mut Painter, x: f32, y: f32, selected: bool) {
 }
 
 fn draw_import(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &OnboardingState) {
-    heading(p, w, "Importer vos données", "Retrouvez vos favoris, votre historique et vos mots de passe. L'import se fait sur votre appareil : rien n'est envoyé en ligne.");
+    heading(p, w, "Importer vos données", "Retrouvez vos favoris, votre historique et vos mots de passe. L’import se fait sur votre appareil : rien n’est envoyé en ligne.");
     strong(p, r(0.0, 105.0, w, 22.0), "Depuis", 14.0);
     let cw = (w - 12.0) / 2.0;
     for (i, source) in OnboardingImportSource::ALL.into_iter().enumerate() {
@@ -488,7 +518,7 @@ fn draw_import(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboard
         ),
         (
             "Mots de passe (CSV)",
-            "Chiffrés sur l'appareil",
+            "Chiffrés sur l’appareil",
             state.import_passwords_csv,
             Some(UiAction::OnboardingToggleImportPasswords),
         ),
@@ -549,14 +579,14 @@ fn draw_import(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboard
     }
 }
 
-fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
+fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>, show_preview: bool) {
     let settings = &input.browser.settings;
     let column = 440.0;
     heading(
         p,
         column,
         "Faites-le à votre image",
-        "Tout reste modifiable ensuite depuis le menu … > Personnaliser Imagine.",
+        "Tout reste modifiable ensuite depuis le menu ⋯ > Personnaliser Imagine.",
     );
     strong(p, r(0.0, 100.0, column, 22.0), "Thème", 14.0);
     let cw = (column - 24.0) / 3.0;
@@ -606,7 +636,7 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
         p.hit(rc, action);
     }
 
-    strong(p, r(0.0, 244.0, column, 22.0), "Couleur d'accent", 14.0);
+    strong(p, r(0.0, 244.0, column, 22.0), "Couleur d’accent", 14.0);
     for (i, accent) in AccentColor::ALL.into_iter().enumerate() {
         let x = i as f32 * 50.0;
         let rc = r(x, 275.0, 36.0, 36.0);
@@ -630,7 +660,7 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
     }
     p.label(
         r(0.0, 315.0, column, 22.0),
-        &format!("Couleur choisie : {}", settings.accent.label()),
+        &format!("Couleur actuelle : {}", settings.accent.label()),
         12.0,
         p.pal.text_secondary,
     );
@@ -694,17 +724,19 @@ fn draw_personalization(p: &mut Painter, w: f32, input: &RenderInput<'_>) {
         p.hit(rc, action);
     }
 
-    let x = column + 56.0;
-    let remaining = w - x;
-    strong(p, r(x, 0.0, remaining, 25.0), "Aperçu", 14.0);
-    let palette = ThemePalette::for_theme_and_accent(input.theme, settings.accent);
-    draw_preview(p, r(x, 30.0, remaining, 330.0), settings.layout, palette);
-    p.label(
-        r(x, 368.0, remaining, 22.0),
-        "L'aperçu suit vos choix en direct.",
-        12.0,
-        p.pal.text_secondary,
-    );
+    if show_preview {
+        let x = column + 56.0;
+        let remaining = w - x;
+        strong(p, r(x, 0.0, remaining, 25.0), "Aperçu", 14.0);
+        let palette = ThemePalette::for_theme_and_accent(input.theme, settings.accent);
+        draw_preview(p, r(x, 30.0, remaining, 330.0), settings.layout, palette);
+        p.label(
+            r(x, 368.0, remaining, 22.0),
+            "L’aperçu suit vos choix en direct.",
+            12.0,
+            p.pal.text_secondary,
+        );
+    }
 }
 
 fn preview_theme(p: &mut Painter, rc: Rect, palette: ThemePalette) {
@@ -815,7 +847,7 @@ fn draw_preview(p: &mut Painter, rc: Rect, layout: LayoutMode, pal: ThemePalette
 }
 
 fn draw_search(p: &mut Painter, w: f32, selected: SearchEngineId) {
-    heading(p, w, "Choisissez votre moteur de recherche", "Il sera utilisé dans la barre d'adresse et sur la page Nouvel onglet. Google est sélectionné par défaut.");
+    heading(p, w, "Choisissez votre moteur de recherche", "Il sera utilisé dans la barre d’adresse et sur la page Nouvel onglet. Google est sélectionné par défaut.");
     let top = 108.0;
     let rh = 62.0;
     card(p, r(0.0, top, w, rh * SearchEngineId::ALL.len() as f32));
@@ -839,11 +871,11 @@ fn draw_search(p: &mut Painter, w: f32, selected: SearchEngineId) {
         p.monogram(r(48.0, y + 16.0, 30.0, 30.0), engine.monogram(), 13.0);
         strong(p, r(94.0, y + 9.0, w - 202.0, 22.0), engine.label(), 14.0);
         let desc = match engine {
-            SearchEngineId::Google => "Moteur par défaut d'Imagine",
+            SearchEngineId::Google => "Moteur par défaut d’Imagine",
             SearchEngineId::Bing => "Le moteur de Microsoft",
-            SearchEngineId::DuckDuckGo => "Ne conserve pas d'historique de vos recherches",
+            SearchEngineId::DuckDuckGo => "Ne conserve pas d’historique de vos recherches",
             SearchEngineId::Qwant => "Moteur de recherche européen",
-            SearchEngineId::Ecosia => "Finance des projets de plantation d'arbres",
+            SearchEngineId::Ecosia => "Finance des projets de plantation d’arbres",
         };
         p.label(
             r(94.0, y + 32.0, w - 202.0, 19.0),
@@ -877,20 +909,20 @@ fn draw_final_settings(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: 
             UiAction::RequestDefaultBrowser,
         ),
         (
-            "Restaurer les onglets à l'ouverture",
+            "Restaurer les onglets à l’ouverture",
             "Reprenez là où vous vous êtes arrêté",
             Some(settings.startup_behavior == StartupBehavior::RestoreSession),
             UiAction::ToggleRestoreTabs,
         ),
         (
-            "Ouvrir au démarrage de l'ordinateur",
+            "Ouvrir au démarrage de l’ordinateur",
             "Imagine se lance avec votre session",
             Some(settings.launch_at_login),
             UiAction::ToggleLaunchAtLogin,
         ),
         (
-            "Bloquer les traceurs",
-            "Empêche les sites de vous suivre d'un site à l'autre",
+            "Bloqueur de traqueurs",
+            "Bloque les domaines publicitaires et les traqueurs réseau",
             Some(settings.adblock_enabled),
             UiAction::ToggleAdblock,
         ),
@@ -901,6 +933,9 @@ fn draw_final_settings(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: 
         let y = top + rh * i as f32;
         if i > 0 {
             p.separator_h(0.0, y, w);
+        }
+        if value.is_some() && p.is_hovered(&action) {
+            p.quad(r(1.0, y + 1.0, w - 2.0, rh - 2.0), p.pal.surface_hover, 8.0);
         }
         strong(p, r(18.0, y + 10.0, w - 196.0, 24.0), title, 14.0);
         p.label(
@@ -961,22 +996,17 @@ fn draw_ready(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboardi
     } else {
         theme.to_owned()
     };
-    let layout = match settings.layout {
-        LayoutMode::Compact => "Compacte",
-        LayoutMode::Horizontal => "Classique",
-        LayoutMode::Vertical => "Barre latérale verticale",
-    };
     let protection = if settings.adblock_enabled {
-        "Activée"
+        "Activé"
     } else {
-        "Désactivée"
+        "Désactivé"
     };
     let rows = [
         ("Thème", theme.as_str()),
-        ("Couleur d'accent", settings.accent.label()),
-        ("Onglets", layout),
+        ("Couleur d’accent", settings.accent.label()),
+        ("Onglets", settings.layout.label()),
         ("Moteur de recherche", settings.search_engine.label()),
-        ("Protection traceurs", protection),
+        ("Bloqueur de traqueurs", protection),
         (
             "Import",
             state
@@ -1025,8 +1055,8 @@ fn draw_ready(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboardi
         true,
     );
     let tip = match input.platform {
-        PlatformChrome::MacOs => "Astuce : ⌘L place le curseur dans la barre d'adresse.",
-        PlatformChrome::Windows => "Astuce : Ctrl+L place le curseur dans la barre d'adresse.",
+        PlatformChrome::MacOs => "Astuce : ⌘L place le curseur dans la barre d’adresse.",
+        PlatformChrome::Windows => "Astuce : Ctrl+L place le curseur dans la barre d’adresse.",
     };
     p.centered(
         r(0.0, 525.0, w, 25.0),
@@ -1035,4 +1065,152 @@ fn draw_ready(p: &mut Painter, w: f32, input: &RenderInput<'_>, state: &Onboardi
         p.pal.text_secondary,
         FontWeight::Regular,
     );
+}
+
+#[cfg(test)]
+mod mission_c_tests {
+    use imagine_core::{
+        AccentColor, BrowserState, LayoutMode, MemoryPressure, ResolvedTheme, SearchEngineId,
+        ThemeMode,
+    };
+    use imagine_platform::MemorySnapshot;
+
+    use super::{OnboardingImportSource, OnboardingState, OnboardingStep};
+    use crate::layout::{build_frame, PageData, RenderInput};
+    use crate::state::{PlatformChrome, UiAction, UiState};
+
+    #[test]
+    fn onboarding_all_steps_fit_and_remain_clickable_from_480x400_to_1280x800() {
+        const SIZES: [(f32, f32); 4] = [
+            (480.0, 400.0),
+            (640.0, 480.0),
+            (800.0, 600.0),
+            (1280.0, 800.0),
+        ];
+        let b = BrowserState::new_with_defaults(0);
+        let steps: &[(OnboardingStep, &[UiAction])] = &[
+            (OnboardingStep::Welcome, &[UiAction::OnboardingNext]),
+            (
+                OnboardingStep::Import,
+                &[
+                    UiAction::OnboardingBack,
+                    UiAction::OnboardingSkip,
+                    UiAction::OnboardingRunImport,
+                    UiAction::OnboardingSelectImportSource(OnboardingImportSource::Chrome),
+                    UiAction::OnboardingToggleImportBookmarks,
+                ],
+            ),
+            (
+                OnboardingStep::Personalization,
+                &[
+                    UiAction::OnboardingBack,
+                    UiAction::OnboardingNext,
+                    UiAction::SetTheme(ThemeMode::Dark),
+                    UiAction::SetAccent(AccentColor::Blue),
+                    UiAction::SetLayout(LayoutMode::Compact),
+                ],
+            ),
+            (
+                OnboardingStep::SearchEngine,
+                &[
+                    UiAction::OnboardingBack,
+                    UiAction::OnboardingNext,
+                    UiAction::SetSearchEngine(SearchEngineId::DuckDuckGo),
+                ],
+            ),
+            (
+                OnboardingStep::FinalSettings,
+                &[
+                    UiAction::OnboardingBack,
+                    UiAction::OnboardingNext,
+                    UiAction::RequestDefaultBrowser,
+                    UiAction::ToggleAdblock,
+                ],
+            ),
+            (OnboardingStep::Ready, &[UiAction::OnboardingFinish]),
+        ];
+
+        for (step, actions) in steps {
+            let ui = UiState {
+                onboarding: Some(OnboardingState {
+                    step: *step,
+                    ..OnboardingState::default()
+                }),
+                ..UiState::default()
+            };
+            for (platform, (w, h)) in [PlatformChrome::MacOs, PlatformChrome::Windows]
+                .into_iter()
+                .flat_map(|pl| SIZES.into_iter().map(move |s| (pl, s)))
+            {
+                let f = build_frame(&RenderInput {
+                    browser: &b,
+                    ui: &ui,
+                    theme: ResolvedTheme::Light,
+                    chrome_translucent_effective: false,
+                    platform,
+                    memory: MemorySnapshot {
+                        app_bytes: 0,
+                        web_subprocesses_bytes: 0,
+                        total_bytes: 0,
+                        subprocess_count: 0,
+                        pressure: MemoryPressure::Normal,
+                        metric_name: "test",
+                    },
+                    reader_doc: None,
+                    pane_reader_docs: &[],
+                    pane_reader_scrolls: &[],
+                    width: w,
+                    height: h,
+                    resize_inset: 0.0,
+                    inline_overlay: true,
+                    overlay_opaque: false,
+                    floating_separate_layer: false,
+                    native_glass_active: false,
+                    data: PageData::default(),
+                });
+
+                for text in &f.main_list.texts {
+                    assert!(
+                        text.x >= -0.01 && text.x + text.max_width <= w + 0.01,
+                        "{step:?} {platform:?} {w}x{h}: débordement X pour {}",
+                        text.text
+                    );
+                    assert!(
+                        text.y >= -0.01 && text.y + text.max_height <= h + 0.01,
+                        "{step:?} {platform:?} {w}x{h}: débordement Y pour {}",
+                        text.text
+                    );
+                }
+                if let (Some(brand), Some(step_label)) = (
+                    f.main_list.texts.iter().find(|t| t.text == "Imagine"),
+                    f.main_list
+                        .texts
+                        .iter()
+                        .find(|t| t.text.starts_with("Étape ")),
+                ) {
+                    assert!(
+                        brand.x + brand.max_width <= step_label.x + 0.01,
+                        "{step:?} {platform:?}: Imagine chevauche {}",
+                        step_label.text
+                    );
+                }
+                for action in *actions {
+                    let hit = f
+                        .hit_boxes
+                        .iter()
+                        .find(|hb| &hb.action == action)
+                        .unwrap_or_else(|| panic!("{action:?} absent dans {step:?}"));
+                    assert!(hit.rect.x >= -0.01 && hit.rect.x + hit.rect.width <= w + 0.01);
+                    assert!(hit.rect.y >= -0.01 && hit.rect.y + hit.rect.height <= h + 0.01);
+                    let cx = hit.rect.x + hit.rect.width * 0.5;
+                    let cy = hit.rect.y + hit.rect.height * 0.5;
+                    assert_eq!(
+                        f.hit_test_main(cx, cy).as_ref(),
+                        Some(action),
+                        "{step:?} {platform:?} {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
 }

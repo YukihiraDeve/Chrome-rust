@@ -7,7 +7,7 @@ use imagine_core::{
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, Quad, QuadIcon, TextAlign, TextSpan};
 
-use crate::draw::{approx_text_width, r, truncate, Painter};
+use crate::draw::{approx_text_width, r, safe_text_width, truncate, Painter, DISABLED_ALPHA};
 use crate::layout::{
     clamp_safe, compact_glass_border, compact_glass_fill, draw_padlock, glass_quad, tab_icon,
     tab_icon_alpha, tab_title, FrameOutput, RenderInput, SPLIT_PANE_HEADER_H, SPLIT_PANE_PAD,
@@ -230,10 +230,11 @@ pub(crate) fn draw_group_tab(
             close_space - 3.0,
             rect.height - 8.0,
         );
-        p.icon_button(
+        p.icon_button_alpha(
             close,
             "×",
-            pal.text_muted.with_alpha(alpha),
+            pal.text_muted,
+            alpha,
             UiAction::CloseSplitGroup(group.id),
         );
     }
@@ -443,7 +444,7 @@ fn draw_pane_controls(
     let color = if tab.can_go_back {
         pal.text_secondary
     } else {
-        pal.text_muted.with_alpha(0.42)
+        pal.text_muted.with_alpha(DISABLED_ALPHA)
     };
     pane_bubble(p, input, back, Some(QuadIcon::Back), color, action, out);
     let (icon, action) = if tab.is_loading {
@@ -715,10 +716,10 @@ pub(crate) fn draw_popover(
         PlatformChrome::MacOs => "⌥⌘D",
         PlatformChrome::Windows => "Ctrl+Alt+D",
     };
-    let shortcut_w = approx_text_width(shortcut, 11.0) + 4.0;
+    let shortcut_w = safe_text_width(shortcut, 11.0) + 4.0;
     p.text_ex(
         r(x, y + 7.0 * scale, width - shortcut_w - 8.0, 30.0 * scale),
-        "Diviser l'écran",
+        "Diviser l’écran",
         13.0,
         pal.text_primary,
         FontWeight::SemiBold,
@@ -802,7 +803,7 @@ pub(crate) fn draw_popover(
             hint.y,
             hint.width,
             hint.height,
-            "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l'ouvrir à côté.",
+            "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l’ouvrir à côté.",
             11.0,
             pal.text_secondary,
         )
@@ -918,7 +919,7 @@ pub(crate) fn draw_pane_menu(
         let sc_w = if shortcut.is_empty() {
             0.0
         } else {
-            approx_text_width(shortcut, 11.0) + 6.0
+            safe_text_width(shortcut, 11.0) + 6.0
         };
         let label_rect = r(row.x + 10.0, y, row.width - 20.0 - sc_w, row.height);
         if index == 0 {
@@ -997,7 +998,7 @@ pub(crate) fn draw_drop_preview(p: &mut Painter, target: Rect, edge: SplitEdge) 
         );
         p.centered(
             r(zone.x + 8.0, cy + 22.0, zone.width - 16.0, 16.0),
-            "Relâchez pour diviser l'écran · Échap pour annuler",
+            "Relâchez pour diviser l’écran · Échap pour annuler",
             11.5,
             pal.text_secondary,
             FontWeight::Regular,

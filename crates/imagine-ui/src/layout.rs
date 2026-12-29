@@ -15,10 +15,14 @@ use imagine_gpu::{Color, DrawList, FontWeight, Quad, QuadIcon, TextAlign, TextSp
 use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
-use crate::draw::{approx_text_width, contains, r, short_host, truncate, Painter};
+use crate::dialog;
+use crate::draw::{
+    approx_text_width, contains, r, safe_text_width, short_host, truncate, Painter, DISABLED_ALPHA,
+};
+use crate::pages::{accent_button, small_button, text_field, FieldFocus};
 use crate::state::{
-    BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, PlatformChrome, UiAction,
-    UiState, DEFAULT_PIP_ASPECT,
+    BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, MainSubmenu,
+    PlatformChrome, UiAction, UiState, DEFAULT_PIP_ASPECT,
 };
 use crate::theme::ThemePalette;
 use crate::{customize, menu, omnibox, pages, split_ui};
@@ -93,6 +97,13 @@ pub struct BookmarkDropdownPanel {
     pub scroll_limit: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MainMenuScrollPanel {
+    pub submenu: Option<MainSubmenu>,
+    pub rect: Rect,
+    pub scroll_limit: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct FrameOutput {
     pub main_list: DrawList,
@@ -104,6 +115,8 @@ pub struct FrameOutput {
     pub overlay_panel_rect: Option<Rect>,
     /// Panneau principal du menu ⋯, en coordonnées fenêtre.
     pub main_menu_rect: Option<Rect>,
+    /// Panneaux défilants du menu principal et de son sous-menu ouvert, en coordonnées fenêtre.
+    pub main_menu_panels: Vec<MainMenuScrollPanel>,
     /// Rectangles et rayons des panneaux, en coordonnées fenêtre en mode inline
     /// ou dans le repère local de la fenêtre d’overlay séparée.
     pub overlay_panels: Vec<(Rect, f32)>,
@@ -520,23 +533,52 @@ pub fn classic_tabs_autohide_active(browser: &BrowserState, ui: &UiState) -> boo
         && !ui.content_fullscreen
 }
 
-fn classic_toolbar_frame(input: &RenderInput<'_>, w: f32) -> ToolbarFrame {
-    if !classic_tabs_autohide_active(input.browser, input.ui) {
+fn classic_toolbar_frame_for(
+    browser: &BrowserState,
+    ui: &UiState,
+    platform: PlatformChrome,
+    w: f32,
+) -> ToolbarFrame {
+    if !classic_tabs_autohide_active(browser, ui) {
         return ToolbarFrame {
             top: TAB_BAR_H,
             width: w,
             autohide: false,
         };
     }
-    let controls = if input.platform == PlatformChrome::Windows {
+    let controls = if platform == PlatformChrome::Windows {
         3.0 * WIN_BTN_H.min(w / 3.0)
     } else {
         0.0
     };
     ToolbarFrame {
-        top: TAB_BAR_H * input.ui.compact_tabs_anim.clamp(0.0, 1.0),
+        top: TAB_BAR_H * ui.compact_tabs_anim.clamp(0.0, 1.0),
         width: (w - controls).max(0.0),
         autohide: true,
+    }
+}
+
+fn classic_toolbar_frame(input: &RenderInput<'_>, w: f32) -> ToolbarFrame {
+    classic_toolbar_frame_for(input.browser, input.ui, input.platform, w)
+}
+
+pub(crate) fn main_menu_anchor_rect(
+    browser: &BrowserState,
+    ui: &UiState,
+    platform: PlatformChrome,
+    w: f32,
+    h: f32,
+) -> (bool, Rect) {
+    let compact = browser.settings.layout == LayoutMode::Compact && !ui.compact_force_classic;
+    let vertical =
+        !compact && browser.settings.layout == LayoutMode::Vertical && w >= 640.0 && h >= 360.0;
+    if vertical {
+        (true, sidebar_menu_rect(h))
+    } else if compact {
+        (false, CompactMetrics::compute_for(browser, ui, w).dots_rect)
+    } else {
+        let toolbar = classic_toolbar_frame_for(browser, ui, platform, w);
+        (false, toolbar_menu_rect(toolbar.width, toolbar.top))
     }
 }
 
@@ -661,8 +703,8 @@ fn chrome_layout(
     let password = dock(input.ui.pending_password.is_some(), PASSWORD_BAR_H, compact);
 
     let toast_dock_h = if content.width < 450.0 { 54.0 } else { 38.0 };
-    let toast_dock = (input.ui.dock_toast
-        && input.ui.toast.is_some()
+    // Une WebView native couvrirait le message : il a sa propre bande au-dessus d'elle.
+    let toast_dock = (input.ui.toast.is_some()
         && content.height >= toast_dock_h
         && active_tab.is_some_and(|t| t.engine == EngineKind::WebView))
     .then(|| {
@@ -810,6 +852,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         overlay_pointer_passthrough: false,
         overlay_panel_rect: None,
         main_menu_rect: None,
+        main_menu_panels: Vec::new(),
         overlay_panels: Vec::new(),
         bookmark_dropdown_panels: Vec::new(),
         password_picker_scroll: None,
@@ -1469,6 +1512,28 @@ fn build_overlay(
     };
     let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
     let mut panels = Vec::new();
+    if let Some(pending) = &input.ui.pending_confirmation {
+        // Prioritaire sur tout autre panneau. Sans transparence, seule la carte est affichée.
+        if !input.overlay_opaque {
+            // Dans sa propre fenêtre, le voile suit les coins arrondis de la fenêtre principale.
+            let radius = match (input.inline_overlay, input.platform) {
+                (true, _) => 0.0,
+                (false, PlatformChrome::MacOs) => 16.0,
+                (false, PlatformChrome::Windows) => 8.0,
+            };
+            dialog::scrim(&mut op, viewport, radius, UiAction::CancelConfirmation);
+        }
+        let card =
+            dialog::draw_pending(&mut op, viewport, pending, input.ui.dialog_confirm_focused);
+        panels.push((card, 14.0));
+        return Some(Overlay {
+            rect: if input.overlay_opaque { card } else { viewport },
+            panel: card,
+            panels,
+            painter: op,
+            dismiss: UiAction::CancelConfirmation,
+        });
+    }
     let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
         draw_context_menu(&mut op, menu, panel);
@@ -1512,13 +1577,15 @@ fn build_overlay(
                     h
                 };
                 let height = omnibox::panel_height(input.ui).min(available_height);
+                // Fenêtre étroite : le panneau garde la même marge des deux côtés.
+                let margin = ((w - width) / 2.0).clamp(0.0, 20.0);
                 let panel = r(
-                    clamp_safe(x, 0.0, w - width),
+                    clamp_safe(x, margin, w - width - margin),
                     clamp_safe(y, 0.0, h - height),
                     width,
                     height,
                 );
-                draw_omnibox_suggestions(&mut op, input, panel);
+                omnibox::draw_omnibox(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
@@ -1533,7 +1600,7 @@ fn build_overlay(
                     width,
                     height,
                 );
-                draw_omnibox_suggestions(&mut op, input, panel);
+                omnibox::draw_omnibox(&mut op, input, panel);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
@@ -1602,8 +1669,15 @@ fn build_overlay(
                 (false, toolbar_menu_rect(toolbar.width, toolbar.top))
             }
         };
-        let (panel, bounds) =
-            menu::draw_menu(&mut op, input, dots, vertical, viewport, &mut panels);
+        let (panel, bounds) = menu::draw_menu(
+            &mut op,
+            input,
+            dots,
+            vertical,
+            viewport,
+            &mut panels,
+            &mut out.main_menu_panels,
+        );
         out.main_menu_rect = panels.first().map(|(rect, _)| *rect);
         (panel, bounds, UiAction::ToggleMenu)
     } else if let Some(drag) = input.ui.split_dragging_divider.filter(|_| out.split_active) {
@@ -1679,57 +1753,6 @@ fn build_overlay(
     })
 }
 
-fn draw_omnibox_suggestions(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
-    let ui = input.ui;
-    let selected = ui
-        .omnibox_selected
-        .min(ui.omnibox_suggestions.len().saturating_sub(1));
-    let first = selected.saturating_sub(omnibox::MAX_SUGGESTIONS - 1);
-    if first == 0 {
-        omnibox::draw_omnibox(p, input, panel);
-    } else {
-        // Fait défiler les résultats au clavier lorsque la sélection dépasse les lignes visibles.
-        let local = UiState {
-            omnibox_input: ui.omnibox_input.clone(),
-            omnibox_all_selected: ui.omnibox_all_selected,
-            omnibox_cursor_x_px: ui.omnibox_cursor_x_px,
-            omnibox_selected: selected - first,
-            omnibox_suggestions: ui.omnibox_suggestions[first..].to_vec(),
-            ..Default::default()
-        };
-        let hovered = ui.hovered_action.as_ref().and_then(|action| match action {
-            UiAction::SelectSuggestion(index) => {
-                index.checked_sub(first).map(UiAction::SelectSuggestion)
-            }
-            _ => None,
-        });
-        *p = Painter::new(p.list.clear_color, p.pal, hovered);
-        omnibox::draw_omnibox(
-            p,
-            &RenderInput {
-                ui: &local,
-                ..*input
-            },
-            panel,
-        );
-    }
-    for hit in &mut p.hits {
-        if let UiAction::SelectSuggestion(index) = &mut hit.action {
-            *index += first;
-            if ui.omnibox_suggestions[*index].recent_search {
-                // Remplace le pictogramme d'historique de cette ligne locale.
-                if let Some(icon) = p.list.texts.iter_mut().find(|text| {
-                    text.text == "◷"
-                        && text.align == TextAlign::Center
-                        && contains(&hit.rect, text.x, text.y)
-                }) {
-                    icon.text = "↺".into();
-                }
-            }
-        }
-    }
-}
-
 fn rect_union(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -1763,9 +1786,12 @@ struct CompactMetrics {
 
 impl CompactMetrics {
     fn compute(input: &RenderInput<'_>, w: f32) -> Self {
-        let settings = &input.browser.settings;
-        let ui = input.ui;
-        let tab = input.browser.active_tab_meta();
+        Self::compute_for(input.browser, input.ui, w)
+    }
+
+    fn compute_for(browser: &BrowserState, ui: &UiState, w: f32) -> Self {
+        let settings = &browser.settings;
+        let tab = browser.active_tab_meta();
         let is_newtab = active_tab_is_newtab(tab);
         let tabs_anim = if settings.compact_tabs_pinned || ui.split_popover_open {
             1.0
@@ -2016,7 +2042,7 @@ fn draw_compact_chrome(
         let back_color = if can_back {
             pal.text_secondary
         } else {
-            pal.text_muted.with_alpha(0.42)
+            pal.text_muted.with_alpha(DISABLED_ALPHA)
         };
         draw_compact_bubble(
             p,
@@ -2104,25 +2130,7 @@ fn draw_compact_chrome(
                 26.0,
                 26.0,
             );
-            let star_action = UiAction::ToggleBookmark;
-            if m.bubbles_interactive && p.is_hovered(&star_action) {
-                p.quad(star, pal.surface_hover.with_alpha(m.detail_alpha), 7.0);
-            }
-            let (glyph, color) = if input.data.active_bookmarked {
-                ("★", pal.accent)
-            } else {
-                ("☆", pal.text_muted)
-            };
-            p.centered(
-                star,
-                glyph,
-                14.5,
-                color.with_alpha(m.detail_alpha),
-                FontWeight::Regular,
-            );
-            if m.bubbles_interactive {
-                p.hit(star, star_action);
-            }
+            draw_bookmark_star(p, input, star, m.detail_alpha, m.bubbles_interactive);
         }
 
         // Contenu central de la pilule : marges symétriques (réserve l'étoile à droite tout en gardant le texte centré).
@@ -2136,8 +2144,7 @@ fn draw_compact_chrome(
         let font = lerp(13.0, 12.5, m.pill_anim);
 
         if m.is_newtab {
-            let engine = settings.search_engine.label();
-            let placeholder = format!("Rechercher avec {engine} ou saisir une adresse");
+            let placeholder = omnibox::address_placeholder(input);
             let icon_w = if avail_w >= 80.0 { 20.0 } else { 0.0 };
             let text_max_w = (avail_w - icon_w).max(0.0);
             let shown = truncate(&placeholder, (text_max_w / (font * 0.56)).max(1.0) as usize);
@@ -2344,7 +2351,7 @@ fn draw_compact_tab_bar(
     let tabs_end = button.map_or(pin_x - 8.0, |button| button.x - 4.0);
     let bar = r(left.min(w), y0, tabs_end - left, TAB_BAR_H);
     out.tab_bar_rect = bar;
-    draw_horizontal_tabs(p, input, bar, Some(alpha), out);
+    draw_horizontal_tabs(p, input, bar, alpha, out);
     if let Some(button) = button {
         split_ui::draw_split_button(p, input, button, alpha, out);
     }
@@ -2372,8 +2379,9 @@ fn draw_compact_tab_bar(
     }
 }
 
+/// Onglet simple, identique dans les trois dispositions ; `alpha` suit la barre compacte.
 #[allow(clippy::too_many_arguments)]
-fn draw_compact_tab(
+fn draw_tab(
     p: &mut Painter,
     input: &RenderInput<'_>,
     tab: &TabMeta,
@@ -2483,18 +2491,13 @@ fn draw_compact_tab(
             20.0,
             20.0,
         );
-        let close_action = UiAction::CloseTab(tab.id);
-        if p.is_hovered(&close_action) {
-            p.quad(close_rc, pal.surface_hover.with_alpha(alpha), 6.0);
-        }
-        p.centered(
+        p.icon_button_alpha(
             close_rc,
             "×",
-            14.0,
-            pal.text_muted.with_alpha(alpha),
-            FontWeight::Regular,
+            pal.text_muted,
+            alpha,
+            UiAction::CloseTab(tab.id),
         );
-        p.hit(close_rc, close_action);
     }
 }
 
@@ -2506,8 +2509,15 @@ fn draw_compact_hint(
     out: &mut FrameOutput,
 ) {
     let sc = menu::compact_tabs_shortcut(input.platform);
-    let msg = format!("↑  Approchez la souris du haut de la fenêtre pour voir vos onglets · {sc}");
     let ok_w = 34.0;
+    // Phrase la plus complète qui tient dans la fenêtre.
+    let msg = [
+        format!("↑  Approchez la souris du haut de la fenêtre pour voir vos onglets · {sc}"),
+        format!("↑  Souris en haut de la fenêtre : voir vos onglets · {sc}"),
+    ]
+    .into_iter()
+    .find(|msg| approx_text_width(msg, 12.5) + ok_w + 42.0 <= w - 24.0)
+    .unwrap_or_else(|| "↑  Souris en haut : voir vos onglets".to_string());
     let total_w = (approx_text_width(&msg, 12.5) + ok_w + 42.0)
         .min(w - 24.0)
         .max(160.0);
@@ -2535,7 +2545,7 @@ fn draw_compact_hint(
     if text_w >= 20.0 {
         p.label(
             r(hint.x + 14.0, hint.y, text_w, hint.height),
-            &truncate(&msg, (text_w / 6.9) as usize),
+            &truncate(&msg, (text_w / 6.9).ceil() as usize),
             12.5,
             fg,
         );
@@ -2593,40 +2603,13 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     let counter_width = counter.as_ref().map_or(0.0, |(_, width, _)| *width);
     let field_width = (panel.width - 38.0 - counter_width - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0);
     let field = r(panel.x + 38.0, panel.y + 5.0, field_width, 28.0);
-    p.push_quad(
-        Quad::rounded(
-            field.x,
-            field.y,
-            field.width,
-            field.height,
-            pal.surface_alt,
-            8.0,
-        )
-        .with_border(pal.accent_bright, 1.5),
-    );
-    p.hit(field, UiAction::OpenFindInPage);
-    let (text, color) = if q.is_empty() {
-        ("Rechercher dans la page…".to_string(), pal.text_muted)
-    } else {
-        (q.clone(), pal.text_primary)
-    };
-    let shown = truncate(&text, (field.width / 7.5) as usize);
-    p.label(
-        r(field.x + 8.0, field.y, field.width - 16.0, field.height),
-        &shown,
-        13.0,
-        color,
-    );
-    // Curseur de saisie : au début du champ vide, sinon à la fin du texte.
-    let cx = if q.is_empty() {
-        field.x + 6.0
-    } else {
-        (field.x + 10.0 + approx_text_width(&shown, 13.0)).min(field.x + field.width - 6.0)
-    };
-    p.quad(
-        r(cx, field.y + (field.height - 16.0) / 2.0, 2.0, 16.0),
-        pal.accent_bright,
-        1.0,
+    text_field(
+        p,
+        field,
+        q,
+        "Rechercher dans la page",
+        FieldFocus::new(true, input.ui),
+        UiAction::OpenFindInPage,
     );
     if let Some((label, width, color)) = counter {
         let rect = r(field.x + field.width + 4.0, field.y, width, field.height);
@@ -2655,7 +2638,7 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     );
     p.icon_button(
         r(bx + 56.0, by, 28.0, 28.0),
-        "✕",
+        "×",
         pal.text_secondary,
         UiAction::CloseFindInPage,
     );
@@ -2685,24 +2668,8 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
         FontWeight::Medium,
         imagine_gpu::TextAlign::Left,
     );
-    p.bordered(later, pal.surface_alt, 8.0, pal.border);
-    p.centered(
-        later,
-        "Plus tard",
-        12.5,
-        pal.text_secondary,
-        FontWeight::Medium,
-    );
-    p.hit(later, UiAction::DismissPendingPassword);
-    p.quad(ok, Color::from_hex(0xC84B11), 8.0);
-    p.centered(
-        ok,
-        "Enregistrer",
-        12.5,
-        Color::from_hex(0xFFFFFF),
-        FontWeight::SemiBold,
-    );
-    p.hit(ok, UiAction::SavePendingPassword);
+    small_button(p, later, "Plus tard", UiAction::DismissPendingPassword);
+    accent_button(p, ok, "Enregistrer", UiAction::SavePendingPassword);
 }
 
 fn draw_toast(p: &mut Painter, msg: &str, area: Rect) {
@@ -2856,15 +2823,15 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
         if enabled && p.is_hovered(&item.action) {
             p.quad(row, pal.overlay_selected, 7.0);
         }
-        let color = if enabled {
-            pal.text_primary
-        } else {
-            pal.text_muted
+        let color = match (enabled, item.action.is_deletion()) {
+            (false, _) => pal.text_muted,
+            (true, true) => pal.danger,
+            (true, false) => pal.text_primary,
         };
         let sc_w = item
             .shortcut
             .as_ref()
-            .map_or(0.0, |s| approx_text_width(s, 12.0) + 8.0);
+            .map_or(0.0, |s| safe_text_width(s, 12.0) + 8.0);
         if font_size >= 8.0 {
             let mut indent = 10.0;
             if let UiAction::SplitTabWithActive { edge, .. } = item.action {
@@ -2895,7 +2862,7 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
                 );
             }
         }
-        if enabled {
+        if enabled && font_size >= 8.0 {
             p.hit(row, item.action.clone());
         }
         y += row.height;
@@ -3030,103 +2997,6 @@ fn active_tab_index(browser: &BrowserState) -> usize {
         .unwrap_or(0)
 }
 
-fn draw_tab(
-    p: &mut Painter,
-    input: &RenderInput<'_>,
-    tab: &TabMeta,
-    rc: Rect,
-    hit_rc: Rect,
-    compact: bool,
-    show_close: bool,
-) {
-    let pal = p.pal;
-    let active = input.browser.active_tab == Some(tab.id);
-    let action = UiAction::ActivateTab(tab.id);
-    if input.ui.split_selected_tabs.contains(&tab.id) {
-        split_ui::draw_selected_tab(p, rc, 8.0, 1.0);
-    } else if input.ui.dragging_tab == Some(tab.id) {
-        p.bordered(
-            rc,
-            pal.surface_hover.with_alpha(0.65),
-            8.0,
-            pal.accent_bright,
-        );
-    } else if active {
-        p.bordered(rc, pal.surface, 8.0, pal.border);
-    } else if p.is_hovered(&action) {
-        p.quad(rc, pal.surface_hover, 8.0);
-    }
-    p.hit(hit_rc, action);
-
-    let is_pip = input.ui.pip_tab == Some(tab.id);
-    if compact && is_pip && rc.width >= 14.0 {
-        let icon_x = if show_close {
-            4.0
-        } else {
-            (rc.width - 14.0) / 2.0
-        };
-        draw_pip_icon(
-            p,
-            rc.x + icon_x,
-            rc.y + (rc.height - 10.0) / 2.0,
-            14.0,
-            10.0,
-            pal.accent,
-        );
-    } else if rc.width >= 22.0 {
-        let icon_x = if !compact {
-            10.0
-        } else if show_close {
-            4.0
-        } else {
-            (rc.width - 16.0) / 2.0
-        };
-        tab_icon(
-            p,
-            tab,
-            r(rc.x + icon_x, rc.y + (rc.height - 16.0) / 2.0, 16.0, 16.0),
-        );
-    }
-    if !compact {
-        let title_w = (rc.width - if is_pip { 78.0 } else { 60.0 }).max(0.0);
-        let color = if active {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        p.label(
-            r(rc.x + 34.0, rc.y, title_w, rc.height),
-            &truncate(&tab_title(tab), (title_w / 7.0) as usize),
-            12.5,
-            color,
-        );
-        if is_pip {
-            draw_pip_icon(
-                p,
-                rc.x + rc.width - 41.0,
-                rc.y + (rc.height - 10.0) / 2.0,
-                14.0,
-                10.0,
-                pal.accent,
-            );
-        }
-    }
-    if show_close {
-        let right = if compact { 22.0 } else { 24.0 };
-        p.icon_button(
-            r(
-                rc.x + rc.width - right,
-                rc.y + (rc.height - 20.0) / 2.0,
-                20.0,
-                20.0,
-            ),
-            "×",
-            pal.text_muted,
-            UiAction::CloseTab(tab.id),
-        );
-    }
-}
-
 fn draw_tab_drop_indicator(
     p: &mut Painter,
     index: Option<usize>,
@@ -3175,7 +3045,7 @@ fn draw_horizontal_tabs(
     p: &mut Painter,
     input: &RenderInput<'_>,
     bar: Rect,
-    compact_alpha: Option<f32>,
+    alpha: f32,
     out: &mut FrameOutput,
 ) {
     if bar.height < 28.0 {
@@ -3200,7 +3070,6 @@ fn draw_horizontal_tabs(
     let y = bar.y + (bar.height - 28.0) / 2.0;
     let right = bar.x + bar.width;
     let mut x = bar.x;
-    let alpha = compact_alpha.unwrap_or(1.0);
     for run in runs {
         let tabs = &browser.tabs[run.indexes.clone()];
         let step = run
@@ -3214,11 +3083,7 @@ fn draw_horizontal_tabs(
             let compact_tab = tab_w < 72.0;
             let show_close =
                 !compact_tab || (tab_w >= 46.0 && count > 1 && browser.active_tab == Some(tab.id));
-            if compact_alpha.is_some() {
-                draw_compact_tab(p, input, tab, rc, hit_rc, compact_tab, show_close, alpha);
-            } else {
-                draw_tab(p, input, tab, rc, hit_rc, compact_tab, show_close);
-            }
+            draw_tab(p, input, tab, rc, hit_rc, compact_tab, show_close, alpha);
             out.tab_rects.push((tab.id, rc));
         }
         x += step;
@@ -3281,7 +3146,7 @@ fn draw_tab_bar(
     let button = split_button_rect(left, controls_end - left - 4.0, top, height);
     let tabs_end = button.map_or(controls_end, |button| button.x - 4.0);
     let bar = r(left.min(w), top, tabs_end - left, height);
-    draw_horizontal_tabs(p, input, bar, None, out);
+    draw_horizontal_tabs(p, input, bar, 1.0, out);
     if let Some(button) = button {
         split_ui::draw_split_button(p, input, button, 1.0, out);
     }
@@ -3314,7 +3179,7 @@ fn nav_buttons(
         if on {
             pal.text_secondary
         } else {
-            pal.text_muted.with_alpha(0.45)
+            pal.text_muted.with_alpha(DISABLED_ALPHA)
         }
     };
     let mk = |p: &mut Painter, i: f32, icon: QuadIcon, c: Color, a: UiAction, enabled: bool| {
@@ -3372,6 +3237,42 @@ fn bookmark_star_rect(bar: Rect) -> Rect {
     )
 }
 
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+/// Étoile « favori » : même action partout, estompée et inerte hors des pages web.
+pub(crate) fn draw_bookmark_star(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    rc: Rect,
+    alpha: f32,
+    interactive: bool,
+) {
+    let pal = p.pal;
+    let web = input
+        .browser
+        .active_tab_meta()
+        .is_some_and(|t| is_web_url(&t.url));
+    let (glyph, color) = if input.data.active_bookmarked {
+        ("★", pal.accent)
+    } else {
+        ("☆", pal.text_muted)
+    };
+    if web && interactive {
+        p.icon_button_alpha(rc, glyph, color, alpha, UiAction::OpenBookmarkPopover);
+    } else {
+        let alpha = if web { alpha } else { alpha * DISABLED_ALPHA };
+        p.centered(
+            rc,
+            glyph,
+            15.0,
+            color.with_alpha(color.a * alpha),
+            FontWeight::Regular,
+        );
+    }
+}
+
 fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     if bar.width <= 0.0 {
         return;
@@ -3383,7 +3284,7 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
         return;
     }
     let tab = input.browser.active_tab_meta();
-    let is_web = tab.is_some_and(|t| t.url.starts_with("http://") || t.url.starts_with("https://"));
+    let is_web = tab.is_some_and(|t| is_web_url(&t.url));
     if is_web && bar.width >= 120.0 {
         let badge = r(bar.x + 6.0, bar.y + 3.0, 26.0, bar.height - 6.0);
         p.icon_button(badge, "↗", pal.text_muted, UiAction::DragCurrentUrl);
@@ -3395,7 +3296,7 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
         );
     }
 
-    let show_star = is_web && bar.width >= 96.0;
+    let show_star = bar.width >= 96.0;
     let fill_button = match input.data.matching_passwords {
         [] => None,
         [password] => Some((
@@ -3427,8 +3328,7 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     let text_x = bar.x + 38.0;
     let tw = (text_right - text_x).max(0.0);
     if tw >= 7.5 {
-        let engine = input.browser.settings.search_engine.label();
-        let placeholder = format!("Rechercher sur {engine} ou saisir une URL");
+        let placeholder = omnibox::address_placeholder(input);
         let (text, color) = match tab {
             Some(t) if t.url != InternalPage::NewTab.url() && !t.url.is_empty() => {
                 (t.url.as_str(), pal.text_primary)
@@ -3445,12 +3345,7 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
 
     let star = bookmark_star_rect(bar);
     if show_star {
-        let (glyph, c) = if input.data.active_bookmarked {
-            ("★", pal.accent)
-        } else {
-            ("☆", pal.text_muted)
-        };
-        p.icon_button(star, glyph, c, UiAction::OpenBookmarkPopover);
+        draw_bookmark_star(p, input, star, 1.0, true);
     }
     if show_password_actions {
         if show_key {
@@ -3558,7 +3453,7 @@ fn draw_autohide_tab_bar(
     let button = split_button_rect(left, end - left - 4.0, top, TAB_BAR_H);
     let tabs_end = button.map_or(end, |button| button.x - 4.0);
     let bar = r(left.min(w), top, tabs_end - left, TAB_BAR_H);
-    draw_horizontal_tabs(p, input, bar, None, out);
+    draw_horizontal_tabs(p, input, bar, 1.0, out);
     if let Some(button) = button {
         split_ui::draw_split_button(p, input, button, 1.0, out);
     }
@@ -3664,7 +3559,7 @@ fn draw_toolbar(
         p.bordered(rc, fill, 12.0, pal.border);
         p.centered(
             rc,
-            &format!("{}%", (t.zoom_factor * 100.0).round()),
+            &format!("{} %", (t.zoom_factor * 100.0).round()),
             11.0,
             pal.text_secondary,
             FontWeight::Medium,
@@ -3679,7 +3574,13 @@ fn draw_toolbar(
             READER_W,
             26.0,
         );
-        p.bordered(rc, pal.surface_alt, 8.0, pal.border);
+        let action = UiAction::ToggleReaderMode;
+        let fill = if p.is_hovered(&action) {
+            pal.surface_hover
+        } else {
+            pal.surface_alt
+        };
+        p.bordered(rc, fill, 8.0, pal.border);
         let active = tab.is_some_and(|t| t.engine == EngineKind::Reader);
         let c = if active {
             pal.accent_bright
@@ -3687,7 +3588,7 @@ fn draw_toolbar(
             pal.text_secondary
         };
         p.centered(rc, "Lecture", 12.0, c, FontWeight::Medium);
-        p.hit(rc, UiAction::ToggleReaderMode);
+        p.hit(rc, action);
         left_edge = rc.x;
     }
     if show_pip {
@@ -3812,7 +3713,7 @@ fn draw_sidebar(p: &mut Painter, input: &RenderInput<'_>, h: f32, out: &mut Fram
         if let Some(group) = run.group {
             split_ui::draw_group_tab(p, input, group, tabs, rc, rc, 1.0, out);
         } else if let Some(tab) = tabs.first() {
-            draw_tab(p, input, tab, rc, rc, false, true);
+            draw_tab(p, input, tab, rc, rc, false, true, 1.0);
             out.tab_rects.push((tab.id, rc));
         }
         y += 38.0;
@@ -4009,7 +3910,7 @@ fn draw_content(
             let msg = if host.is_empty() {
                 "Chargement…".to_string()
             } else {
-                format!("Chargement de {host}…")
+                format!("Chargement de la page {host}…")
             };
             p.centered(rc, &msg, 14.0, pal.text_muted, FontWeight::Medium);
         }

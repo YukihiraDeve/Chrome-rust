@@ -39,6 +39,16 @@ pub enum MainSubmenu {
     Help,
 }
 
+/// Focus clavier courant dans le menu principal ⋯ ou l'un de ses sous-menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainMenuFocus {
+    /// Index 0-based dans les entrées focalisables du menu principal.
+    /// Pour la ligne Zoom, `zoom_slot` vaut `0..=3` (−, 100 %, +, ⛶).
+    Main { index: usize, zoom_slot: u8 },
+    /// Sous-menu ouvert et index 0-based dans ses entrées focalisables.
+    Submenu { submenu: MainSubmenu, index: usize },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsSection {
     General,
@@ -361,6 +371,53 @@ pub enum UiAction {
     SetExtensionsView(ExtensionsView),
     /// Demande l'installation ou la mise à jour vérifiée de l'extension du catalogue `id`.
     InstallCatalogExtension(String),
+    /// Exécute l'action destructive décrite par `UiState::pending_confirmation`.
+    ConfirmPendingAction,
+    /// Referme la confirmation sans rien effacer.
+    CancelConfirmation,
+}
+
+impl UiAction {
+    /// Commande qui supprime une donnée : elle porte la couleur `danger` partout où elle apparaît
+    /// (menus, barres d'actions), qu'elle demande ou non une confirmation.
+    pub fn is_deletion(&self) -> bool {
+        matches!(
+            self,
+            Self::DeleteBookmark(_)
+                | Self::DeleteSelectedBookmarks
+                | Self::DeleteBookmarkFolder(_)
+                | Self::RemovePopoverBookmark
+                | Self::RemoveShortcut(_)
+                | Self::DeletePassword(_)
+                | Self::DeleteHistoryEntry(_)
+                | Self::ClearHistory
+                | Self::ClearBrowsingData
+        )
+    }
+}
+
+/// Action destructive suspendue jusqu'à une confirmation explicite.
+///
+/// Règle : tout effacement irréversible portant sur plusieurs éléments, ou sur une donnée qui ne
+/// se retrouve pas ailleurs (un mot de passe), passe par cette étape. Retirer une seule entrée
+/// d'historique ou un seul favori reste direct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingConfirmation {
+    ClearHistory,
+    ClearBrowsingData,
+    DeletePassword {
+        id: i64,
+        site: String,
+        username: String,
+    },
+    DeleteBookmarks(Vec<i64>),
+    DeleteBookmarkFolder {
+        id: i64,
+        name: String,
+        /// Favoris contenus, sous-dossiers compris.
+        bookmarks: usize,
+        subfolders: usize,
+    },
 }
 
 /// Ligne d'un menu contextuel.
@@ -442,6 +499,9 @@ pub struct UiState {
     pub password_picker_open: bool,
     pub password_picker_scroll_y: f32,
     pub active_submenu: Option<MainSubmenu>,
+    pub main_menu_focus: Option<MainMenuFocus>,
+    pub main_menu_scroll_y: f32,
+    pub main_submenu_scroll_y: f32,
     pub open_bookmark_folder: Option<(i64, f32)>,
     pub open_bookmark_subfolder: Option<i64>,
     pub bookmark_dropdown_scroll_y: f32,
@@ -491,8 +551,6 @@ pub struct UiState {
     pub add_password_field: u8,
     pub pending_password: Option<PendingPassword>,
     pub toast: Option<String>,
-    /// Réserve de l'espace pour afficher le toast au-dessus de la WebView native.
-    pub dock_toast: bool,
     pub context_menu: Option<ContextMenuState>,
     /// Rangée d'onglets temporairement révélée (Compact, ou Classique à onglets masqués).
     pub compact_tabs_revealed: bool,
@@ -530,6 +588,12 @@ pub struct UiState {
     pub extensions_page: usize,
     /// Page courante (0-based) des droits du consentement ; bornée au rendu.
     pub extension_consent_page: usize,
+    /// Effacement en attente ; sa boîte de dialogue passe au-dessus de toute l'interface.
+    pub pending_confirmation: Option<PendingConfirmation>,
+    /// Bouton visé par le clavier dans une confirmation : `false` = « Annuler » (par défaut).
+    pub dialog_confirm_focused: bool,
+    /// Tout le contenu du champ en cours de saisie est sélectionné (Cmd/Ctrl+A).
+    pub field_all_selected: bool,
 }
 
 impl Default for UiState {
@@ -565,6 +629,9 @@ impl Default for UiState {
             password_picker_open: false,
             password_picker_scroll_y: 0.0,
             active_submenu: None,
+            main_menu_focus: None,
+            main_menu_scroll_y: 0.0,
+            main_submenu_scroll_y: 0.0,
             open_bookmark_folder: None,
             open_bookmark_subfolder: None,
             bookmark_dropdown_scroll_y: 0.0,
@@ -611,7 +678,6 @@ impl Default for UiState {
             add_password_field: 0,
             pending_password: None,
             toast: None,
-            dock_toast: false,
             context_menu: None,
             compact_tabs_revealed: false,
             compact_tabs_anim: 0.0,
@@ -632,6 +698,9 @@ impl Default for UiState {
             extension_private: false,
             extensions_page: 0,
             extension_consent_page: 0,
+            pending_confirmation: None,
+            dialog_confirm_focused: false,
+            field_all_selected: false,
         }
     }
 }
@@ -663,17 +732,59 @@ fn clean(s: &str) -> String {
 }
 
 impl UiState {
+    pub fn close_main_menu(&mut self) {
+        self.menu_open = false;
+        self.active_submenu = None;
+        self.main_menu_focus = None;
+        self.main_menu_scroll_y = 0.0;
+        self.main_submenu_scroll_y = 0.0;
+    }
+
     pub fn close_all_menus(&mut self) {
         self.omnibox_from_newtab = false;
         self.split_popover_open = false;
         self.split_pane_menu = None;
-        self.menu_open = false;
+        self.close_main_menu();
         self.password_picker_open = false;
         self.password_picker_scroll_y = 0.0;
-        self.active_submenu = None;
         self.close_bookmark_dropdown();
         self.bookmark_popover = None;
         self.context_menu = None;
+        self.close_confirmation();
+    }
+
+    /// Suspend un effacement : rien n'est supprimé tant que `ConfirmPendingAction` n'arrive pas.
+    pub fn request_confirmation(&mut self, pending: PendingConfirmation) {
+        self.close_omnibox();
+        self.close_all_menus();
+        self.move_bookmarks_menu_open = false;
+        self.pending_confirmation = Some(pending);
+        self.hovered_action = None;
+    }
+
+    pub fn close_confirmation(&mut self) {
+        self.pending_confirmation = None;
+        self.dialog_confirm_focused = false;
+    }
+
+    /// Actions `(annuler, confirmer)` de la boîte de confirmation ouverte, s'il y en a une.
+    /// Les boîtes des extensions suivent les mêmes touches que les effacements.
+    pub fn confirmation_actions(&self) -> Option<(UiAction, UiAction)> {
+        if self.pending_confirmation.is_some() {
+            Some((UiAction::CancelConfirmation, UiAction::ConfirmPendingAction))
+        } else if self.extension_pending.is_some() || self.webextension_pending.is_some() {
+            Some((
+                UiAction::CancelExtensionInstall,
+                UiAction::ConfirmExtensionInstall,
+            ))
+        } else if self.extension_pending_remove.is_some() {
+            Some((
+                UiAction::CancelRemoveExtension,
+                UiAction::ConfirmRemoveExtension,
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn close_bookmark_dropdown(&mut self) {
@@ -686,6 +797,7 @@ impl UiState {
     /// Enregistre le survol d'une ligne ouvrante et garde les sous-menus
     /// accessibles pendant le déplacement du pointeur dans leurs panneaux.
     pub fn set_hovered_action(&mut self, action: Option<UiAction>) {
+        let previous_submenu = self.active_submenu;
         match action {
             Some(UiAction::HoverMainSubmenu(submenu)) if self.menu_open => {
                 self.active_submenu = Some(submenu);
@@ -696,6 +808,7 @@ impl UiState {
             Some(
                 UiAction::NoOp
                 | UiAction::ToggleMenu
+                | UiAction::InstallUpdate
                 | UiAction::NewTab
                 | UiAction::NewWindow
                 | UiAction::NewPrivateWindow
@@ -709,6 +822,7 @@ impl UiState {
                 | UiAction::PrintPage
                 | UiAction::OpenFindInPage
                 | UiAction::OpenCustomize
+                | UiAction::ToggleClassicTabsAutohide
                 | UiAction::ToggleCompactTabsPinned
                 | UiAction::QuitApp,
             ) if self.menu_open => {
@@ -720,6 +834,17 @@ impl UiState {
                 self.open_bookmark_subfolder = None;
             }
             _ => {}
+        }
+        if self.menu_open {
+            if self.active_submenu != previous_submenu {
+                self.main_submenu_scroll_y = 0.0;
+            }
+            if action != self.hovered_action
+                && action.is_some()
+                && !matches!(action, Some(UiAction::NoOp | UiAction::KeepSubmenuOpen))
+            {
+                self.main_menu_focus = None;
+            }
         }
         self.hovered_action = action;
     }
@@ -918,21 +1043,62 @@ impl UiState {
         self.add_shortcut_focus_url = false;
     }
 
-    fn add_shortcut_field(&mut self) -> &mut String {
-        if self.add_shortcut_focus_url {
-            &mut self.add_shortcut_url
-        } else {
-            &mut self.add_shortcut_title
+    /// Champ simple en cours de saisie. L'Omnibox, qui gère son propre curseur, est à part.
+    pub fn active_text_field(&mut self) -> Option<&mut String> {
+        if let Some(popover) = self.bookmark_popover.as_mut() {
+            return Some(&mut popover.title);
         }
+        Some(if self.add_bookmark_modal_open {
+            match self.add_bookmark_field {
+                0 => &mut self.add_bookmark_title,
+                _ => &mut self.add_bookmark_url,
+            }
+        } else if self.new_folder_modal_open {
+            &mut self.new_folder_name
+        } else if self.add_password_open {
+            match self.add_password_field {
+                0 => &mut self.add_password_origin,
+                1 => &mut self.add_password_user,
+                _ => &mut self.add_password_secret,
+            }
+        } else if self.add_shortcut_open {
+            if self.add_shortcut_focus_url {
+                &mut self.add_shortcut_url
+            } else {
+                &mut self.add_shortcut_title
+            }
+        } else if self.find_open {
+            &mut self.find_query
+        } else if self.history_search_focused {
+            &mut self.history_search
+        } else if self.settings_search_focused {
+            &mut self.settings_search
+        } else if self.bookmarks_search_focused {
+            &mut self.bookmarks_search
+        } else {
+            return None;
+        })
     }
 
-    pub fn add_shortcut_insert(&mut self, s: &str) {
-        let s = clean(s);
-        self.add_shortcut_field().push_str(&s);
+    /// Un formulaire (ou le popover de favori) est ouvert : il reçoit la saisie en priorité.
+    pub fn form_open(&self) -> bool {
+        self.bookmark_popover.is_some()
+            || self.add_bookmark_modal_open
+            || self.new_folder_modal_open
+            || self.add_password_open
+            || self.add_shortcut_open
     }
 
-    pub fn add_shortcut_backspace(&mut self) {
-        self.add_shortcut_field().pop();
+    /// Passe au champ suivant, ou précédent, du formulaire ouvert.
+    pub fn move_form_focus(&mut self, back: bool) {
+        self.field_all_selected = false;
+        if self.add_bookmark_modal_open {
+            self.add_bookmark_field = 1 - self.add_bookmark_field.min(1);
+        } else if self.add_password_open {
+            self.add_password_field = (self.add_password_field + if back { 2 } else { 1 }) % 3;
+        } else if self.add_shortcut_open {
+            self.add_shortcut_focus_url = !self.add_shortcut_focus_url;
+        }
     }
 
     pub fn open_find(&mut self) {
@@ -950,31 +1116,9 @@ impl UiState {
         self.find_clear();
     }
 
-    pub fn find_insert(&mut self, s: &str) {
-        self.find_query.push_str(&clean(s));
-    }
-
-    pub fn find_backspace(&mut self) {
-        self.find_query.pop();
-    }
-
     pub fn find_clear(&mut self) {
         self.find_query.clear();
         self.find_results = None;
-    }
-
-    pub fn find_delete_word_backward(&mut self) {
-        let chars: Vec<char> = self.find_query.chars().collect();
-        let start = word_start(&chars);
-        self.find_query = chars[..start].iter().collect();
-    }
-
-    pub fn history_search_insert(&mut self, s: &str) {
-        self.history_search.push_str(&clean(s));
-    }
-
-    pub fn history_search_backspace(&mut self) {
-        self.history_search.pop();
     }
 
     pub fn open_add_password(&mut self, default_origin: &str) {
@@ -995,27 +1139,6 @@ impl UiState {
         self.add_password_user.clear();
         self.add_password_secret.clear();
         self.add_password_field = 0;
-    }
-
-    fn add_password_current(&mut self) -> &mut String {
-        match self.add_password_field {
-            0 => &mut self.add_password_origin,
-            1 => &mut self.add_password_user,
-            _ => &mut self.add_password_secret,
-        }
-    }
-
-    pub fn add_password_insert(&mut self, s: &str) {
-        let s = clean(s);
-        self.add_password_current().push_str(&s);
-    }
-
-    pub fn add_password_backspace(&mut self) {
-        self.add_password_current().pop();
-    }
-
-    pub fn add_password_next_field(&mut self) {
-        self.add_password_field = (self.add_password_field + 1) % 3;
     }
 
     /// Efface les secrets conservés en mémoire.

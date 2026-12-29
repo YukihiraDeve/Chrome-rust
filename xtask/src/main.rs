@@ -106,7 +106,8 @@ fn format_csv(rows: &[Measure]) -> String {
             csv_field(&r.target),
             r.processes,
             r.bytes,
-            csv_field(&format_bytes(r.bytes))
+            // Format destiné aux outils : point décimal, contrairement à l'interface.
+            csv_field(&format_bytes(r.bytes).replace(',', "."))
         ));
     }
     out

@@ -15,6 +15,13 @@ fn key(letter: &str) -> String {
     }
 }
 
+/// Touche de suppression, telle qu'elle est gravée sur les claviers de la plateforme.
+const DELETE_KEY: &str = if cfg!(target_os = "macos") {
+    "⌫"
+} else {
+    "Suppr"
+};
+
 fn item(label: impl Into<String>, shortcut: Option<String>, action: UiAction) -> ContextMenuItem {
     ContextMenuItem {
         label: label.into(),
@@ -77,7 +84,7 @@ fn layout_label(b: &BrowserState) -> &'static str {
 
 fn pip_item(active: bool, action: UiAction) -> ContextMenuItem {
     let label = if active {
-        "Fermer l'incrustation vidéo"
+        "Fermer l’incrustation vidéo"
     } else {
         "Incrustation vidéo (PiP)"
     };
@@ -97,7 +104,7 @@ pub fn tab_menu(
     let active = b.active_tab == Some(id);
     let mut v = vec![
         item("Nouvel onglet", Some(key("T")), UiAction::NewTab),
-        item("Dupliquer l'onglet", None, UiAction::DuplicateTab(id)),
+        item("Dupliquer l’onglet", None, UiAction::DuplicateTab(id)),
         item(
             if t.protection.pinned {
                 "Désépingler"
@@ -110,7 +117,7 @@ pub fn tab_menu(
     ];
     // « Mode Lecture » agit sur l'onglet actif : désactivé pour les autres.
     let reader_label = if t.engine == EngineKind::Reader {
-        "Ouvrir en WebView"
+        "Quitter le Mode Lecture"
     } else {
         "Mode Lecture"
     };
@@ -160,7 +167,7 @@ pub fn tab_menu(
         }
     }
     v.push(sep(item(
-        "Fermer l'onglet",
+        "Fermer l’onglet",
         Some(key("W")),
         UiAction::CloseTab(id),
     )));
@@ -189,7 +196,7 @@ pub fn bookmark_item_menu(id: i64, url: &str) -> Vec<ContextMenuItem> {
             None,
             UiAction::OpenEditBookmarkPopover(id),
         ),
-        item("Copier l'adresse", None, UiAction::CopyText(url.into())),
+        item("Copier l’adresse", None, UiAction::CopyText(url.into())),
         sep(item(
             "Supprimer le favori",
             None,
@@ -209,7 +216,7 @@ pub fn bookmark_folder_menu(id: i64, can_delete: bool) -> Vec<ContextMenuItem> {
     ];
     if can_delete {
         items.push(sep(item(
-            "Supprimer le dossier",
+            "Supprimer le dossier…",
             None,
             UiAction::DeleteBookmarkFolder(id),
         )));
@@ -245,8 +252,8 @@ pub fn bookmarks_selection_menu(count: usize) -> Vec<ContextMenuItem> {
         )),
         item("Déplacer vers…", None, UiAction::ToggleMoveBookmarksMenu),
         sep(item(
-            "Supprimer",
-            Some("Suppr".into()),
+            "Supprimer…",
+            Some(DELETE_KEY.into()),
             UiAction::DeleteSelectedBookmarks,
         )),
     ]
@@ -264,14 +271,14 @@ pub fn omnibox_menu(b: &BrowserState) -> Vec<ContextMenuItem> {
         item("Coller et ouvrir", None, UiAction::PasteAndGo),
         disabled_if(
             sep(item(
-                "Copier l'URL",
+                "Copier l’adresse",
                 Some(key("C")),
                 UiAction::CopyText(url),
             )),
             no_url,
         ),
         item(
-            "Ouvrir la barre d'adresse",
+            "Ouvrir la barre d’adresse",
             Some(key("L")),
             UiAction::OpenOmnibox,
         ),
@@ -292,7 +299,7 @@ pub fn link_menu(b: &BrowserState, url: &str) -> Vec<ContextMenuItem> {
             UiAction::OpenUrlInNewWindow(url.to_string()),
         ),
         item(
-            "Copier l'adresse",
+            "Copier l’adresse",
             None,
             UiAction::CopyText(url.to_string()),
         ),
@@ -359,7 +366,7 @@ pub fn web_menu(
     if let Some(words) = target.spelling.filter(|_| target.editable) {
         if words.is_empty() {
             v.push(disabled_if(
-                item("Aucune suggestion d'orthographe", None, UiAction::NoOp),
+                item("Aucune suggestion d’orthographe", None, UiAction::NoOp),
                 true,
             ));
         } else {
@@ -385,7 +392,7 @@ pub fn web_menu(
                     UiAction::OpenUrlInNewWindow(l.to_string()),
                 ),
                 item(
-                    "Copier l'adresse du lien",
+                    "Copier l’adresse du lien",
                     None,
                     UiAction::CopyText(l.to_string()),
                 ),
@@ -410,12 +417,12 @@ pub fn web_menu(
             &mut v,
             vec![
                 item(
-                    "Ouvrir l'image dans un nouvel onglet",
+                    "Ouvrir l’image dans un nouvel onglet",
                     None,
                     UiAction::OpenUrlInNewTab(i.to_string()),
                 ),
                 item(
-                    "Copier l'adresse de l'image",
+                    "Copier l’adresse de l’image",
                     None,
                     UiAction::CopyText(i.to_string()),
                 ),
@@ -455,7 +462,7 @@ pub fn web_menu(
             UiAction::ToggleBookmark,
         ),
         item("Mode Lecture", None, UiAction::ToggleReaderMode),
-        item("Copier l'URL", None, UiAction::CopyText(url)),
+        item("Copier l’adresse", None, UiAction::CopyText(url)),
     ];
     if let Some(t) = tab.filter(|t| t.engine == EngineKind::WebView) {
         if t.protection.pip || active_tab_has_video || t.protection.audio_playing {
@@ -464,7 +471,7 @@ pub fn web_menu(
     }
     push_group(&mut v, page_tools);
     v.push(sep(item(
-        "Inspecter l'élément",
+        "Inspecter l’élément",
         Some("F12".into()),
         UiAction::OpenDevTools,
     )));
@@ -649,7 +656,7 @@ mod tests {
         assert!(m.iter().any(|i| i.label == "Ajouter aux favoris"));
         let inspect = m.last().unwrap();
         assert_eq!(inspect.action, UiAction::OpenDevTools);
-        assert_eq!(inspect.label, "Inspecter l'élément");
+        assert_eq!(inspect.label, "Inspecter l’élément");
         assert_eq!(inspect.shortcut.as_deref(), Some("F12"));
         assert!(inspect.separator_before);
     }
@@ -690,7 +697,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(menu[0].label, "Aucune suggestion d'orthographe");
+        assert_eq!(menu[0].label, "Aucune suggestion d’orthographe");
         assert!(menu[0].disabled && menu[1].separator_before);
     }
 
@@ -740,12 +747,12 @@ mod tests {
         };
         assert_eq!(
             web_label(&b, false).as_deref(),
-            Some("Fermer l'incrustation vidéo")
+            Some("Fermer l’incrustation vidéo")
         );
         b.activate_tab(native, 2);
         assert_eq!(
             tab_label(&b, tab, &empty).as_deref(),
-            Some("Fermer l'incrustation vidéo")
+            Some("Fermer l’incrustation vidéo")
         );
         assert!(!actions(&tab_menu(&b, tab, &[], &empty)).contains(&UiAction::HibernateTab(tab)));
     }
@@ -795,7 +802,7 @@ mod tests {
         );
         assert!(menu.iter().all(|item| !item.disabled));
         assert_eq!(menu[3].shortcut.as_deref(), Some(key("C").as_str()));
-        assert_eq!(menu[5].shortcut.as_deref(), Some("Suppr"));
+        assert_eq!(menu[5].shortcut.as_deref(), Some(DELETE_KEY));
     }
 
     #[test]

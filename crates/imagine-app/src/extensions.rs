@@ -28,8 +28,8 @@ pub const PICKER_TITLE: &str = "Ajouter un fichier .imagine-ext ou un manifest.j
 /// Extensions de fichier proposées par le sélecteur.
 pub const PICKER_EXTENSIONS: &[&str] = &["imagine-ext", "json"];
 pub const PRIVATE_MESSAGE: &str =
-    "Les extensions ne sont pas disponibles en navigation privée : rien n'a été modifié.";
-const UNKNOWN_MESSAGE: &str = "Cette extension n'est plus installée.";
+    "Les extensions ne sont pas disponibles en navigation privée : rien n’a été modifié.";
+const UNKNOWN_MESSAGE: &str = "Cette extension n’est plus installée.";
 
 /// Modification de la liste installée.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,7 +190,7 @@ impl ExtensionRegistry {
     pub fn load_status(&self) -> Option<String> {
         self.load_error.as_ref().map(|error| {
             format!(
-                "Impossible de charger les extensions ({error}). Le fichier existant n'a pas été \
+                "Impossible de charger les extensions ({error}). Le fichier existant n’a pas été \
                  modifié ; corrigez-le ou retirez-le puis relancez Imagine pour gérer vos extensions."
             )
         })
@@ -208,7 +208,7 @@ impl ExtensionRegistry {
         }
         let (items, status) = plan(&self.items, change)?;
         storage.save_extensions(&items).map_err(|error| {
-            format!("Enregistrement des extensions impossible : {error}. Rien n'a été modifié.")
+            format!("Enregistrement des extensions impossible : {error}. Rien n’a été modifié.")
         })?;
         self.items = items;
         Ok(status)
@@ -219,8 +219,8 @@ impl ExtensionRegistry {
 fn local_conflict_message(local: &ExtensionManifest) -> String {
     format!(
         "Conflit local : « {} » (identifiant {}, version {}) est un import local, pas une \
-         installation vérifiée du catalogue. Aucune installation ni mise à jour n'est faite ; \
-         supprimez l'import local pour installer la version du catalogue.",
+         installation vérifiée du catalogue. Aucune installation ni mise à jour n’est faite ; \
+         supprimez l’import local pour installer la version du catalogue.",
         local.name, local.id, local.version
     )
 }
@@ -235,7 +235,7 @@ pub fn plan(
         ExtensionChange::Install(manifest) | ExtensionChange::InstallCatalog { manifest, .. } => {
             if next.iter().any(|item| item.manifest.id == manifest.id) {
                 return Err(format!(
-                    "« {} » est déjà installée (identifiant {}). Supprimez-la d'abord pour la remplacer.",
+                    "« {} » est déjà installée (identifiant {}). Supprimez-la d’abord pour la remplacer.",
                     manifest.name, manifest.id
                 ));
             }
@@ -424,8 +424,8 @@ pub fn handle(
                         ui.extension_pending_catalog = None;
                         ui.extension_consent_page = 0;
                         ui.extension_status = Some(
-                            "Vérification d'intégrité échouée : le paquet vérifié ne correspond \
-                             plus au manifeste approuvé. Rien n'a été modifié."
+                            "Vérification d’intégrité échouée : le paquet vérifié ne correspond \
+                             plus au manifeste approuvé. Rien n’a été modifié."
                                 .to_string(),
                         );
                         return false;
@@ -435,7 +435,7 @@ pub fn handle(
                         ui.extension_pending_catalog = None;
                         ui.extension_consent_page = 0;
                         ui.extension_status = Some(format!(
-                            "Vérification d'intégrité échouée : {error}. Rien n'a été modifié."
+                            "Vérification d’intégrité échouée : {error}. Rien n’a été modifié."
                         ));
                         return false;
                     }
@@ -572,7 +572,7 @@ pub fn handle(
                 .cloned()
             else {
                 ui.extension_status = Some(registry.catalog_status().unwrap_or_else(|| {
-                    "Cette extension n'est pas présente dans le catalogue intégré.".to_string()
+                    "Cette extension n’est pas présente dans le catalogue intégré.".to_string()
                 }));
                 return false;
             };
@@ -585,7 +585,7 @@ pub fn handle(
                 Ok(_) => {
                     ui.extension_status = Some(
                         "Installation impossible : le paquet vérifié ne correspond pas à \
-                         l'entrée du catalogue."
+                         l’entrée du catalogue."
                             .to_string(),
                     );
                     return false;
@@ -1019,7 +1019,7 @@ mod tests {
         assert_eq!(ui.extension_pending.as_ref(), Some(&shown));
         assert!(
             reg.items().is_empty(),
-            "rien n'est installé avant consentement"
+            "rien n’est installé avant consentement"
         );
         assert_eq!(s.load_extensions().unwrap(), vec![]);
 
@@ -1247,7 +1247,7 @@ mod tests {
         );
         assert!(
             ui.extension_pending.is_some(),
-            "l'utilisateur peut réessayer ou annuler"
+            "l’utilisateur peut réessayer ou annuler"
         );
         assert!(ui
             .extension_status
@@ -1431,7 +1431,7 @@ mod tests {
         assert_eq!(
             theme_override(&items[3..]),
             None,
-            "désactivée : préférence de l'utilisateur"
+            "désactivée : préférence de l’utilisateur"
         );
     }
 
@@ -1772,7 +1772,7 @@ mod tests {
             .extension_status
             .as_deref()
             .unwrap()
-            .contains("Vérification d'intégrité échouée"));
+            .contains("Vérification d’intégrité échouée"));
         assert_eq!(reg.items()[0].manifest.version, "1.0.0");
         assert_eq!(s.load_extensions().unwrap()[0].manifest.version, "1.0.0");
 
@@ -1792,7 +1792,7 @@ mod tests {
             .extension_status
             .as_deref()
             .unwrap()
-            .contains("Vérification d'intégrité échouée"));
+            .contains("Vérification d’intégrité échouée"));
         assert_eq!(reg.items()[0].manifest, v1);
         assert_eq!(s.load_extensions().unwrap()[0].manifest, v1);
 
@@ -2468,7 +2468,7 @@ mod tests {
         assert!(pending.is_none() && private_probe.webextension_pending.is_none());
         let status = private_probe.extension_status.clone().unwrap();
         assert!(
-            status.contains("Retirez d'abord l'ancienne version"),
+            status.contains("Retirez d’abord l’ancienne version"),
             "{status}"
         );
         assert!(status.contains("Exemple Imagine MV3"), "{status}");
@@ -2486,7 +2486,7 @@ mod tests {
             .extension_status
             .as_deref()
             .unwrap()
-            .contains("Retirez d'abord"));
+            .contains("Retirez d’abord"));
 
         // Après retrait explicite de l'ancienne version, le nouvel import est accepté.
         act(
@@ -2530,14 +2530,14 @@ mod tests {
             .extension_status
             .as_deref()
             .unwrap()
-            .contains("Retirez d'abord"));
+            .contains("Retirez d’abord"));
         // ... et, même sans resynchronisation, par la confirmation elle-même.
         assert!(!web_confirm(&mut b, &mut reg, &s, pending_b));
         assert!(b
             .extension_status
             .as_deref()
             .unwrap()
-            .contains("Retirez d'abord"));
+            .contains("Retirez d’abord"));
         assert_eq!(s.load_webextensions().unwrap().len(), 1);
         assert_eq!(package_dirs(&d.join("profile")).len(), 1);
         let _ = fs::remove_dir_all(&d);
@@ -2729,7 +2729,7 @@ mod tests {
         assert!(act(&mut ui, &mut reg, &s, ExtensionAction::ConfirmRemove));
         let status = ui.extension_status.clone().unwrap();
         assert!(
-            status.contains("Avertissement") && status.contains("n'a pas été supprimée"),
+            status.contains("Avertissement") && status.contains("n’a pas été supprimée"),
             "{status}"
         );
         assert!(s.load_webextensions().unwrap().is_empty() && reg.web.items.is_empty());
