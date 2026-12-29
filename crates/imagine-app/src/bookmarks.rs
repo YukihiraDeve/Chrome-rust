@@ -31,7 +31,7 @@ impl WindowContext<'_> {
             }
             Err(e) => {
                 tracing::warn!("modification des favoris : {e}");
-                self.show_toast("Impossible de modifier les favoris");
+                self.show_error_toast("Impossible de modifier les favoris");
                 false
             }
         }
@@ -105,7 +105,7 @@ impl WindowContext<'_> {
             let result = self.shared.storage.remove_bookmark(id);
             if self.bookmark_result(result) {
                 self.win.close_popups();
-                self.show_toast("Favori supprimé");
+                self.show_success_toast("Favori supprimé");
             }
         }
     }
@@ -125,10 +125,10 @@ impl WindowContext<'_> {
             }
         }
         self.shared.reload_bookmarks();
-        self.show_toast(match added {
-            0 => "Aucun nouvel onglet à ajouter aux favoris".into(),
-            n => counted(n, "favori ajouté", "favoris ajoutés"),
-        });
+        match added {
+            0 => self.show_toast("Aucun nouvel onglet à ajouter aux favoris"),
+            n => self.show_success_toast(counted(n, "favori ajouté", "favoris ajoutés")),
+        }
     }
 
     pub(super) fn open_folder_urls(&mut self, folder: i64, new_window: bool, now: u64) {
@@ -221,11 +221,11 @@ impl WindowContext<'_> {
     pub(super) fn submit_add_bookmark(&mut self, now: u64) {
         let InputIntent::DirectUrl(url) = classify_input(self.win.ui.add_bookmark_url.trim())
         else {
-            self.show_toast("Saisissez une adresse Web valide");
+            self.show_warning_toast("Saisissez une adresse Web valide");
             return;
         };
         let Ok(url) = imagine_engine_webview::normalize_url(&url) else {
-            self.show_toast("Saisissez une adresse Web valide");
+            self.show_warning_toast("Saisissez une adresse Web valide");
             return;
         };
         let result = self.shared.storage.add_bookmark_in_folder(
@@ -236,7 +236,7 @@ impl WindowContext<'_> {
         );
         if self.bookmark_result(result) {
             self.win.ui.add_bookmark_modal_open = false;
-            self.show_toast("Favori ajouté");
+            self.show_success_toast("Favori ajouté");
         }
     }
 
@@ -255,7 +255,7 @@ impl WindowContext<'_> {
                 self.move_selected_bookmarks(id);
             } else {
                 self.select_bookmark_folder(id);
-                self.show_toast("Dossier créé");
+                self.show_success_toast("Dossier créé");
             }
         }
         self.bookmark_result(result);
@@ -269,7 +269,7 @@ impl WindowContext<'_> {
         if self.bookmark_result(result) {
             let moved = self.win.ui.bookmarks_selected_ids.len();
             self.select_bookmark_folder(folder);
-            self.show_toast(counted(moved, "favori déplacé", "favoris déplacés"));
+            self.show_success_toast(counted(moved, "favori déplacé", "favoris déplacés"));
         }
     }
 }

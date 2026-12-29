@@ -22,11 +22,13 @@ use imagine_platform::{
 };
 use imagine_search::OmniboxWorker;
 use imagine_storage::{HistoryEntry, SavedSession, SavedWindows, Storage};
+use imagine_ui::tokens::{ease_out_cubic, MotionDuration};
 use imagine_ui::{
-    build_frame, counted, handle_context_menu_key, handle_main_menu_key, main_menu_keyboard_active,
-    BookmarkDragSurface, ContextMenuState, FrameOutput, MainMenuContext, MainMenuFocus,
-    MainMenuScrollPanel, MenuKeyOutcome, MenuNavKey, PlatformChrome, RenderInput,
-    SplitDividerDragVisual, UiAction, UiState, SPLIT_PANE_PAD,
+    action_tooltip_label, build_frame, counted, handle_context_menu_key, handle_main_menu_key,
+    handle_onboarding_key, main_menu_keyboard_active, reveal_scroll, BookmarkDragSurface,
+    ContextMenuState, FrameOutput, HitBox, MainMenuContext, MainMenuFocus, MainMenuScrollPanel,
+    MenuKeyOutcome, MenuNavKey, OnboardingKeyOutcome, OnboardingNavKey, PlatformChrome,
+    RenderInput, SplitDividerDragVisual, ToastTone, UiAction, UiState, SPLIT_PANE_PAD,
 };
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -37,6 +39,7 @@ use winit::window::{CursorIcon, Window};
 use crate::compact::{CompactController, CompactPointerInput, CompactTickOutput};
 use crate::ctxmenu;
 use crate::extensions::{ExtensionAction, ExtensionRegistry};
+use crate::motion::{AnimKey, MotionEngine};
 use crate::shortcuts::{
     map_edit_event, map_menu_nav_event, map_shortcut_event, map_webview_shortcut, primary_modifier,
     EditCmd, ShortcutCmd,
@@ -67,7 +70,14 @@ const TICK_ACTIVE: Duration = Duration::from_millis(100);
 const TICK_LOADING: Duration = Duration::from_millis(33);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const TICK_IDLE: Duration = Duration::from_millis(500);
-const TOAST_DURATION: Duration = Duration::from_millis(2400);
+const TOAST_INFO_DURATION: Duration = Duration::from_millis(2400);
+const TOAST_ALERT_DURATION: Duration = Duration::from_millis(4000);
+const TOOLTIP_HOVER_DELAY: Duration = Duration::from_millis(500);
+const LOAD_BAR_THRESHOLD: Duration = Duration::from_millis(300);
+const LOAD_BAR_COMPLETE_DURATION: Duration = Duration::from_millis(120);
+const LOAD_BAR_FADE_DURATION: Duration = MotionDuration::FAST;
+const LOAD_BAR_CAP: f32 = 0.92;
+const LOAD_BAR_TAU_SECS: f32 = 1.4;
 const ZOOM_STEP: f64 = 0.10;
 const MASCOT_PNG: &[u8] = include_bytes!("../../../assets/mascot-256.png");
 
@@ -173,6 +183,905 @@ fn update_hover(
     hover_changed
         || previous != (ui.active_submenu, ui.open_bookmark_subfolder)
         || previous_focus != ui.main_menu_focus
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAnimKind {
+    MainMenu,
+    ContextMenu,
+    SplitPopover,
+    SplitPaneMenu(TabId),
+    BookmarkPopover,
+    PasswordPicker,
+    BookmarkFolder(i64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActivePageKey {
+    tab: TabId,
+    engine: EngineKind,
+    internal: Option<InternalPage>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct MotionChannels {
+    menu_state: Option<MenuAnimKind>,
+    omnibox_open: bool,
+    dialog_open: bool,
+    toast_open: bool,
+    find_open: bool,
+    password_bar_open: bool,
+    active_tab: Option<TabId>,
+    active_page: Option<ActivePageKey>,
+    toggle_bits: u16,
+}
+
+impl MotionChannels {
+    pub(super) fn from_state(browser: &BrowserState, ui: &UiState) -> Self {
+        let menu_state = if ui.context_menu.is_some() {
+            Some(MenuAnimKind::ContextMenu)
+        } else if ui.split_popover_open {
+            Some(MenuAnimKind::SplitPopover)
+        } else if let Some((tab, _)) = ui.split_pane_menu {
+            Some(MenuAnimKind::SplitPaneMenu(tab))
+        } else if ui.bookmark_popover.is_some() {
+            Some(MenuAnimKind::BookmarkPopover)
+        } else if ui.password_picker_open {
+            Some(MenuAnimKind::PasswordPicker)
+        } else if let Some((id, _)) = ui.open_bookmark_folder {
+            Some(MenuAnimKind::BookmarkFolder(id))
+        } else if ui.menu_open {
+            Some(MenuAnimKind::MainMenu)
+        } else {
+            None
+        };
+        let active_page = browser.active_tab_meta().map(|t| ActivePageKey {
+            tab: t.id,
+            engine: t.engine,
+            internal: (t.engine == EngineKind::Native)
+                .then(|| InternalPage::from_url(&t.url))
+                .flatten(),
+        });
+        Self {
+            menu_state,
+            omnibox_open: ui.omnibox_open,
+            dialog_open: dialog_open(ui),
+            toast_open: ui.toast.is_some(),
+            find_open: ui.find_open,
+            password_bar_open: ui.pending_password.is_some(),
+            active_tab: browser.active_tab,
+            active_page,
+            toggle_bits: toggle_bits_from(browser),
+        }
+    }
+}
+
+fn dialog_open(ui: &UiState) -> bool {
+    ui.pending_confirmation.is_some()
+        || ui.extension_pending.is_some()
+        || ui.webextension_pending.is_some()
+        || ui.extension_pending_remove.is_some()
+        || ui.add_bookmark_modal_open
+        || ui.new_folder_modal_open
+        || ui.add_password_open
+        || ui.add_shortcut_open
+}
+
+fn toggle_states(browser: &BrowserState) -> [(bool, UiAction); 15] {
+    let s = &browser.settings;
+    [
+        (s.classic_tabs_autohide, UiAction::ToggleClassicTabsAutohide),
+        (s.compact_tabs_pinned, UiAction::ToggleCompactTabsPinned),
+        (s.show_home_button, UiAction::ToggleHomeButton),
+        (s.show_downloads_button, UiAction::ToggleDownloadsButton),
+        (s.chrome_translucent, UiAction::ToggleChromeTranslucency),
+        (s.show_newtab_shortcuts, UiAction::ToggleNewTabShortcuts),
+        (s.newtab_tinted_bg, UiAction::ToggleNewTabTintedBg),
+        (s.autocomplete_urls, UiAction::ToggleAutocompleteUrls),
+        (s.adblock_enabled, UiAction::ToggleAdblock),
+        (
+            s.google_suggestions_enabled,
+            UiAction::ToggleGoogleSuggestions,
+        ),
+        (s.always_https, UiAction::ToggleAlwaysHttps),
+        (s.do_not_track, UiAction::ToggleDoNotTrack),
+        (
+            s.startup_behavior == StartupBehavior::RestoreSession,
+            UiAction::ToggleRestoreTabs,
+        ),
+        (s.launch_at_login, UiAction::ToggleLaunchAtLogin),
+        (
+            s.memory_policy.max_live_webviews <= 1,
+            UiAction::ToggleEcoMode,
+        ),
+    ]
+}
+
+fn toggle_bits_from(browser: &BrowserState) -> u16 {
+    toggle_states(browser)
+        .into_iter()
+        .enumerate()
+        .fold(
+            0_u16,
+            |acc, (bit, (on, _))| {
+                if on {
+                    acc | (1_u16 << bit)
+                } else {
+                    acc
+                }
+            },
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressDisposition {
+    Immediate,
+    Deferred,
+}
+
+fn classify_press_action(
+    action: &UiAction,
+    on_tab_bar: bool,
+    has_tab: bool,
+    has_bookmark_preview: bool,
+) -> PressDisposition {
+    match action {
+        UiAction::StartWindowDrag
+        | UiAction::StartSplitDividerDrag(_)
+        | UiAction::DragChromeOpacitySlider
+        | UiAction::DragCurrentUrl
+        | UiAction::NoOp
+        | UiAction::KeepSubmenuOpen
+        | UiAction::HoverMainSubmenu(_)
+        | UiAction::HoverBookmarkSubfolder(_) => PressDisposition::Immediate,
+        UiAction::ActivateTab(_) | UiAction::ActivateSplitPane(_) if on_tab_bar && has_tab => {
+            PressDisposition::Immediate
+        }
+        UiAction::OpenBookmark { .. } if has_bookmark_preview => PressDisposition::Immediate,
+        _ => PressDisposition::Deferred,
+    }
+}
+
+/// Événements qui renseignent la présence du pointeur dans la fenêtre.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerSignal {
+    Moved,
+    Left,
+    Pressed,
+}
+
+/// Un appui prouve la présence du pointeur : l'apparition d'un overlay peut émettre un
+/// `CursorLeft` sans qu'aucun `CursorMoved` ne suive avant le clic.
+fn pointer_in_window(signal: PointerSignal) -> bool {
+    signal != PointerSignal::Left
+}
+
+/// Contrôle visé par un relâchement ; aucun si le pointeur a quitté la fenêtre.
+fn release_hit(cursor_in_window: bool, hit: impl FnOnce() -> Option<UiAction>) -> Option<UiAction> {
+    cursor_in_window.then(hit).flatten()
+}
+
+fn handle_deferred_release(
+    ui: &mut UiState,
+    hit: Option<UiAction>,
+    absorbed: bool,
+) -> (bool, Option<UiAction>) {
+    if absorbed {
+        return (ui.cancel_press(), None);
+    }
+    if ui.pressed_action.is_none() {
+        return (false, None);
+    }
+    (true, ui.release_press(hit.as_ref()))
+}
+
+/// Nom affiché d'un téléchargement : celui du fichier, sinon celui de l'adresse. Jamais vide.
+fn download_name(path: &str, url: &str) -> String {
+    let file = std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned());
+    let address = url.split(['?', '#']).next().unwrap_or_default();
+    file.as_deref()
+        .into_iter()
+        .chain(address.trim_end_matches('/').rsplit('/').next())
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .unwrap_or("fichier")
+        .to_owned()
+}
+
+/// `true` si l'événement de fin concerne `item`. WebKit (macOS) ne transmet jamais le chemin :
+/// l'adresse suffit alors.
+fn completes_download(item: &DownloadItem, url: &str, path: &str) -> bool {
+    item.status == DownloadStatus::InProgress
+        && item.url == url
+        && (path.is_empty() || item.path == path)
+}
+
+fn bookmark_offsets_pending(
+    offsets: &HashMap<i64, (f32, f32)>,
+    targets: &HashMap<i64, (f32, f32)>,
+) -> bool {
+    targets.iter().any(|(id, target)| {
+        *target != (0.0, 0.0) && offsets.get(id).copied().unwrap_or_default() != *target
+    }) || offsets.iter().any(|(id, offset)| {
+        *offset != (0.0, 0.0) && targets.get(id).copied().unwrap_or_default() != *offset
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum FocusOrigin {
+    Control {
+        action: UiAction,
+        keyboard_visible: bool,
+    },
+    WebView,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum FocusRestoreDecision {
+    RestoreControl {
+        action: UiAction,
+        keyboard_visible: bool,
+    },
+    RestoreWebView,
+    NoOp,
+}
+
+fn decide_focus_restore(
+    origin: FocusOrigin,
+    frame: Option<&FrameOutput>,
+    ui: &UiState,
+    active_is_webview: bool,
+) -> FocusRestoreDecision {
+    match origin {
+        FocusOrigin::Control {
+            action,
+            keyboard_visible,
+        } => {
+            let still_present =
+                frame.is_some_and(|f| f.keyboard_targets(ui).iter().any(|hb| hb.action == action));
+            if still_present {
+                FocusRestoreDecision::RestoreControl {
+                    action,
+                    keyboard_visible,
+                }
+            } else if active_is_webview {
+                FocusRestoreDecision::RestoreWebView
+            } else {
+                FocusRestoreDecision::NoOp
+            }
+        }
+        FocusOrigin::WebView => {
+            if active_is_webview {
+                FocusRestoreDecision::RestoreWebView
+            } else {
+                FocusRestoreDecision::NoOp
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum LoadTrackerPhase {
+    #[default]
+    Idle,
+    /// Chargement < 300 ms : barre masquée pour éviter le flash sur pages locales/cache.
+    Pending { started_at: Instant },
+    /// Chargement >= 300 ms : progression asymptotique pilotée uniquement par le temps écoulé.
+    Active { started_at: Instant, progress: f32 },
+    /// Chargement terminé : interpolation vers 1,0 puis fondu de sortie (140 ms).
+    Completing { from: f32, started_at: Instant },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LoadProgressStep {
+    progress: f32,
+    alpha: f32,
+    dirty: bool,
+    loading_active: bool,
+    animating: bool,
+    next_deadline: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LoadProgressTracker {
+    phase: LoadTrackerPhase,
+}
+
+impl LoadProgressTracker {
+    pub(super) fn start(&mut self, now: Instant) {
+        self.phase = LoadTrackerPhase::Pending { started_at: now };
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.phase = LoadTrackerPhase::Idle;
+    }
+
+    fn asymptotic_progress(elapsed: Duration) -> f32 {
+        let past = elapsed.saturating_sub(LOAD_BAR_THRESHOLD).as_secs_f32();
+        let raw = 0.04 + (LOAD_BAR_CAP - 0.04) * (1.0 - (-past / LOAD_BAR_TAU_SECS).exp());
+        raw.clamp(0.04, LOAD_BAR_CAP)
+    }
+
+    pub(super) fn is_fading(&self, reduced_motion: bool) -> bool {
+        !reduced_motion && matches!(self.phase, LoadTrackerPhase::Completing { .. })
+    }
+
+    pub(super) fn timed_out(&self, now: Instant) -> bool {
+        match self.phase {
+            LoadTrackerPhase::Pending { started_at }
+            | LoadTrackerPhase::Active { started_at, .. } => {
+                now.saturating_duration_since(started_at) >= LOAD_TIMEOUT
+            }
+            LoadTrackerPhase::Idle | LoadTrackerPhase::Completing { .. } => false,
+        }
+    }
+
+    pub(super) fn step(
+        &mut self,
+        is_loading: bool,
+        now: Instant,
+        reduced_motion: bool,
+        current_progress: f32,
+        current_alpha: f32,
+    ) -> LoadProgressStep {
+        if is_loading {
+            match self.phase {
+                LoadTrackerPhase::Idle | LoadTrackerPhase::Completing { .. } => {
+                    self.phase = LoadTrackerPhase::Pending { started_at: now };
+                    LoadProgressStep {
+                        progress: 0.0,
+                        alpha: 1.0,
+                        dirty: current_progress > 0.0 || (current_alpha - 1.0).abs() > 0.001,
+                        loading_active: false,
+                        animating: false,
+                        next_deadline: Some(now + LOAD_BAR_THRESHOLD),
+                    }
+                }
+                LoadTrackerPhase::Pending { started_at } => {
+                    let elapsed = now.saturating_duration_since(started_at);
+                    if elapsed < LOAD_BAR_THRESHOLD {
+                        LoadProgressStep {
+                            progress: 0.0,
+                            alpha: 1.0,
+                            dirty: current_progress > 0.0 || (current_alpha - 1.0).abs() > 0.001,
+                            loading_active: false,
+                            animating: false,
+                            next_deadline: Some(started_at + LOAD_BAR_THRESHOLD),
+                        }
+                    } else {
+                        let progress = Self::asymptotic_progress(elapsed);
+                        self.phase = LoadTrackerPhase::Active {
+                            started_at,
+                            progress,
+                        };
+                        LoadProgressStep {
+                            progress,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: !reduced_motion,
+                            animating: false,
+                            next_deadline: None,
+                        }
+                    }
+                }
+                LoadTrackerPhase::Active {
+                    started_at,
+                    progress: prev,
+                } => {
+                    let elapsed = now.saturating_duration_since(started_at);
+                    let progress = Self::asymptotic_progress(elapsed);
+                    let changed = (progress - prev).abs() > 0.001
+                        || (current_progress - progress).abs() > 0.001;
+                    let still_advancing = !reduced_motion && progress < LOAD_BAR_CAP - 0.001;
+                    self.phase = LoadTrackerPhase::Active {
+                        started_at,
+                        progress,
+                    };
+                    LoadProgressStep {
+                        progress,
+                        alpha: 1.0,
+                        dirty: changed,
+                        loading_active: still_advancing,
+                        animating: false,
+                        next_deadline: None,
+                    }
+                }
+            }
+        } else {
+            match self.phase {
+                LoadTrackerPhase::Idle | LoadTrackerPhase::Pending { .. } => {
+                    self.phase = LoadTrackerPhase::Idle;
+                    LoadProgressStep {
+                        progress: 0.0,
+                        alpha: 1.0,
+                        dirty: current_progress > 0.0 || (current_alpha - 1.0).abs() > 0.001,
+                        loading_active: false,
+                        animating: false,
+                        next_deadline: None,
+                    }
+                }
+                LoadTrackerPhase::Active { progress, .. } => {
+                    if reduced_motion {
+                        self.phase = LoadTrackerPhase::Idle;
+                        LoadProgressStep {
+                            progress: 0.0,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: false,
+                            animating: false,
+                            next_deadline: None,
+                        }
+                    } else {
+                        self.phase = LoadTrackerPhase::Completing {
+                            from: progress,
+                            started_at: now,
+                        };
+                        LoadProgressStep {
+                            progress,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: false,
+                            animating: true,
+                            next_deadline: None,
+                        }
+                    }
+                }
+                LoadTrackerPhase::Completing { from, started_at } => {
+                    if reduced_motion {
+                        self.phase = LoadTrackerPhase::Idle;
+                        return LoadProgressStep {
+                            progress: 0.0,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: false,
+                            animating: false,
+                            next_deadline: None,
+                        };
+                    }
+                    let elapsed = now.saturating_duration_since(started_at);
+                    let total = LOAD_BAR_COMPLETE_DURATION + LOAD_BAR_FADE_DURATION;
+                    if elapsed < LOAD_BAR_COMPLETE_DURATION {
+                        let t = (elapsed.as_secs_f32() / LOAD_BAR_COMPLETE_DURATION.as_secs_f32())
+                            .clamp(0.0, 1.0);
+                        let progress = from + (1.0 - from) * ease_out_cubic(t);
+                        LoadProgressStep {
+                            progress,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: false,
+                            animating: true,
+                            next_deadline: None,
+                        }
+                    } else if elapsed < total {
+                        let fade_elapsed = elapsed - LOAD_BAR_COMPLETE_DURATION;
+                        let t = (fade_elapsed.as_secs_f32() / LOAD_BAR_FADE_DURATION.as_secs_f32())
+                            .clamp(0.0, 1.0);
+                        let alpha = (1.0 - ease_out_cubic(t)).clamp(0.0, 1.0);
+                        LoadProgressStep {
+                            progress: 1.0,
+                            alpha,
+                            dirty: true,
+                            loading_active: false,
+                            animating: true,
+                            next_deadline: None,
+                        }
+                    } else {
+                        self.phase = LoadTrackerPhase::Idle;
+                        LoadProgressStep {
+                            progress: 0.0,
+                            alpha: 1.0,
+                            dirty: true,
+                            loading_active: false,
+                            animating: false,
+                            next_deadline: None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn earliest_deadline<I>(deadlines: I) -> Option<Instant>
+where
+    I: IntoIterator<Item = Option<Instant>>,
+{
+    deadlines.into_iter().flatten().min()
+}
+
+/// Vue que la molette et le clavier font défiler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollView {
+    Onboarding,
+    Customize,
+    Page,
+    Reader,
+}
+
+/// Zone défilante d'une image : son cadre et la borne exacte de son défilement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ScrollArea {
+    view: ScrollView,
+    viewport: Rect,
+    max: f32,
+}
+
+impl ScrollArea {
+    fn new(view: ScrollView, viewport: Option<Rect>, max: f32) -> Option<Self> {
+        viewport.map(|viewport| Self {
+            view,
+            viewport,
+            max: max.max(0.0),
+        })
+    }
+
+    fn onboarding(frame: &FrameOutput) -> Option<Self> {
+        Self::new(
+            ScrollView::Onboarding,
+            frame.onboarding_scroll_viewport,
+            frame.onboarding_max_scroll_y,
+        )
+    }
+
+    fn customize(frame: &FrameOutput) -> Option<Self> {
+        Self::new(
+            ScrollView::Customize,
+            frame.customize_scroll_viewport,
+            frame.customize_max_scroll_y,
+        )
+    }
+
+    /// Page de l'onglet actif. Sans page défilable, l'image recopie dans ces champs ceux de
+    /// Personnaliser : ils ne décrivent alors pas `page_scroll_y`.
+    fn page(frame: &FrameOutput, browser: &BrowserState) -> Option<Self> {
+        let reader = browser
+            .active_tab_meta()
+            .is_some_and(|tab| tab.engine == EngineKind::Reader);
+        Self::new(
+            if reader {
+                ScrollView::Reader
+            } else {
+                ScrollView::Page
+            },
+            frame
+                .page_scroll_viewport
+                .filter(|_| frame.page_scroll_viewport != frame.customize_scroll_viewport),
+            frame.page_max_scroll_y,
+        )
+    }
+
+    fn offset(self, ui: &UiState) -> f32 {
+        scroll_offset(ui, self.view).clamp(0.0, self.max)
+    }
+
+    fn scrolled_by(self, ui: &UiState, delta: f32) -> f32 {
+        (self.offset(ui) + delta).clamp(0.0, self.max)
+    }
+
+    fn after_key(self, ui: &UiState, key: ScrollKey) -> f32 {
+        // Une page garde un dixième de la vue précédente comme repère de lecture.
+        let page = self.viewport.height * 0.9;
+        match key {
+            ScrollKey::PageUp => self.scrolled_by(ui, -page),
+            ScrollKey::PageDown => self.scrolled_by(ui, page),
+            ScrollKey::Home => 0.0,
+            ScrollKey::End => self.max,
+        }
+    }
+}
+
+fn scroll_offset(ui: &UiState, view: ScrollView) -> f32 {
+    match view {
+        ScrollView::Onboarding => ui.onboarding.as_ref().map_or(0.0, |state| state.scroll_y),
+        ScrollView::Customize => ui.customize_scroll_y,
+        ScrollView::Page => ui.page_scroll_y,
+        ScrollView::Reader => ui.reader_scroll_y,
+    }
+}
+
+/// Mémorise le défilement d'une vue ; `true` s'il change.
+fn set_scroll_offset(ui: &mut UiState, view: ScrollView, y: f32) -> bool {
+    let offset = match view {
+        ScrollView::Onboarding => match ui.onboarding.as_mut() {
+            Some(state) => &mut state.scroll_y,
+            None => return false,
+        },
+        ScrollView::Customize => &mut ui.customize_scroll_y,
+        ScrollView::Page => &mut ui.page_scroll_y,
+        ScrollView::Reader => &mut ui.reader_scroll_y,
+    };
+    let changed = *offset != y;
+    *offset = y;
+    changed
+}
+
+/// Défilements mémorisés hors des bornes de `frame`, avec leur valeur corrigée. Une vue absente de
+/// l'image (plein écran, article en cours de chargement) garde sa position.
+fn scroll_corrections(
+    frame: &FrameOutput,
+    browser: &BrowserState,
+    ui: &UiState,
+) -> Vec<(ScrollView, f32)> {
+    [
+        ScrollArea::onboarding(frame),
+        ScrollArea::customize(frame),
+        ScrollArea::page(frame, browser),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|area| scroll_offset(ui, area.view) != area.offset(ui))
+    .map(|area| (area.view, area.offset(ui)))
+    .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WheelTarget {
+    /// Zone bornée sous le pointeur, ou `None` si rien n'y défile.
+    Area(Option<ScrollArea>),
+    /// Panneau Split inactif : l'image ne décrit pas sa borne.
+    InactivePane,
+}
+
+fn wheel_target(frame: &FrameOutput, browser: &BrowserState, point: (f32, f32)) -> WheelTarget {
+    if frame
+        .customize_panel_rect
+        .is_some_and(|panel| contains(panel, point))
+    {
+        return WheelTarget::Area(ScrollArea::customize(frame));
+    }
+    let over_active_pane = frame
+        .pane_rects
+        .iter()
+        .any(|&(id, rect)| browser.active_tab == Some(id) && contains(rect, point));
+    if frame.split_active && !over_active_pane {
+        return WheelTarget::InactivePane;
+    }
+    WheelTarget::Area(ScrollArea::page(frame, browser))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollKey {
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+fn scroll_key(key: &Key, modifiers: ModifiersState) -> Option<ScrollKey> {
+    if !modifiers.is_empty() {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::PageUp) => Some(ScrollKey::PageUp),
+        Key::Named(NamedKey::PageDown) => Some(ScrollKey::PageDown),
+        Key::Named(NamedKey::Home) => Some(ScrollKey::Home),
+        Key::Named(NamedKey::End) => Some(ScrollKey::End),
+        _ => None,
+    }
+}
+
+/// Aucun menu, formulaire ni boîte de dialogue ne recouvre la page. Le champ de saisie actif est
+/// vérifié à part.
+fn page_receives_scroll_keys(ui: &UiState) -> bool {
+    !ui_wants_overlay(ui)
+        && !ui.form_open()
+        && ui.confirmation_actions().is_none()
+        && ui.extension_pending_catalog.is_none()
+}
+
+/// Vue visée par les touches de défilement : Personnaliser s'il a le focus ou le pointeur, ou si
+/// la page tient déjà à l'écran ; sinon la page.
+fn keyboard_scroll_area(
+    frame: &FrameOutput,
+    browser: &BrowserState,
+    ui: &UiState,
+    pointer: (f32, f32),
+) -> Option<ScrollArea> {
+    if ui.onboarding.is_some() {
+        return ScrollArea::onboarding(frame);
+    }
+    let page = ScrollArea::page(frame, browser);
+    let in_customize = ui
+        .focused_action
+        .as_ref()
+        .is_some_and(|focus| has_target(&frame.customize_focus_targets, focus))
+        || frame
+            .customize_panel_rect
+            .is_some_and(|panel| contains(panel, pointer));
+    if in_customize || page.is_none_or(|area| area.max <= 0.0) {
+        ScrollArea::customize(frame).or(page)
+    } else {
+        page
+    }
+}
+
+fn has_target(targets: &[HitBox], action: &UiAction) -> bool {
+    targets.iter().any(|target| target.action == *action)
+}
+
+/// Prochain contrôle au clavier, avec le défilement qui l'amène à l'écran s'il en sort.
+#[derive(Clone, Debug, PartialEq)]
+struct FocusMove {
+    action: UiAction,
+    reveal: Option<(ScrollView, f32)>,
+}
+
+fn next_keyboard_focus(
+    frame: &FrameOutput,
+    browser: &BrowserState,
+    ui: &UiState,
+    backwards: bool,
+) -> Option<FocusMove> {
+    let mut targets = frame.keyboard_targets(ui);
+    let count = targets.len();
+    if count == 0 {
+        return None;
+    }
+    let current = current_focus_anchor(ui)
+        .and_then(|action| targets.iter().position(|target| target.action == action));
+    let next = match (current, backwards) {
+        (Some(i), false) => (i + 1) % count,
+        (Some(i), true) => (i + count - 1) % count,
+        (None, false) => 0,
+        (None, true) => count - 1,
+    };
+    let target = targets.swap_remove(next);
+    // Personnaliser d'abord : une page sans défilement propre recopie ses cibles.
+    let area = if has_target(&frame.customize_focus_targets, &target.action) {
+        ScrollArea::customize(frame)
+    } else if has_target(&frame.page_focus_targets, &target.action) {
+        ScrollArea::page(frame, browser)
+    } else {
+        None
+    };
+    let reveal = area.and_then(|area| {
+        let from = area.offset(ui);
+        let y = reveal_scroll(area.viewport, target.rect, from, area.max);
+        (y != from).then_some((area.view, y))
+    });
+    Some(FocusMove {
+        action: target.action,
+        reveal,
+    })
+}
+
+/// L'interface demande un menu, une bulle ou une boîte au-dessus de la page.
+fn ui_wants_overlay(ui: &UiState) -> bool {
+    ui.omnibox_open
+        || ui.menu_open
+        || ui.context_menu.is_some()
+        || ui.bookmark_popover.is_some()
+        || ui.open_bookmark_folder.is_some()
+        || ui.password_picker_open
+        || ui.split_popover_open
+        || ui.split_pane_menu.is_some()
+        || ui.pending_confirmation.is_some()
+}
+
+fn onboarding_nav_key(event: &KeyEvent, modifiers: ModifiersState) -> Option<OnboardingNavKey> {
+    if !(modifiers & !ModifiersState::SHIFT).is_empty() {
+        return None;
+    }
+    match event.logical_key {
+        Key::Named(NamedKey::Tab) => Some(if modifiers.shift_key() {
+            OnboardingNavKey::BackTab
+        } else {
+            OnboardingNavKey::Tab
+        }),
+        Key::Named(NamedKey::ArrowLeft) if modifiers.is_empty() => Some(OnboardingNavKey::Left),
+        Key::Named(NamedKey::ArrowRight) if modifiers.is_empty() => Some(OnboardingNavKey::Right),
+        Key::Named(NamedKey::ArrowUp) if modifiers.is_empty() => Some(OnboardingNavKey::Up),
+        Key::Named(NamedKey::ArrowDown) if modifiers.is_empty() => Some(OnboardingNavKey::Down),
+        Key::Named(NamedKey::Enter) if modifiers.is_empty() && !event.repeat => {
+            Some(OnboardingNavKey::Enter)
+        }
+        Key::Named(NamedKey::Space) if modifiers.is_empty() && !event.repeat => {
+            Some(OnboardingNavKey::Space)
+        }
+        Key::Character(ref s) if s == " " && modifiers.is_empty() && !event.repeat => {
+            Some(OnboardingNavKey::Space)
+        }
+        Key::Named(NamedKey::Escape) if modifiers.is_empty() && !event.repeat => {
+            Some(OnboardingNavKey::Escape)
+        }
+        _ => None,
+    }
+}
+
+fn current_focus_anchor(ui: &UiState) -> Option<UiAction> {
+    if let Some(action) = &ui.focused_action {
+        return Some(action.clone());
+    }
+    if ui.bookmark_popover.is_some() {
+        Some(UiAction::FocusBookmarkPopoverTitle)
+    } else if ui.add_bookmark_modal_open {
+        Some(UiAction::FocusAddBookmarkField(
+            ui.add_bookmark_field.min(1),
+        ))
+    } else if ui.new_folder_modal_open {
+        Some(UiAction::FocusNewFolderField)
+    } else if ui.add_password_open {
+        Some(UiAction::FocusAddPasswordField(
+            ui.add_password_field.min(2),
+        ))
+    } else if ui.add_shortcut_open {
+        Some(if ui.add_shortcut_focus_url {
+            UiAction::FocusAddShortcutUrl
+        } else {
+            UiAction::FocusAddShortcutTitle
+        })
+    } else if ui.find_open {
+        Some(UiAction::OpenFindInPage)
+    } else if ui.bookmarks_search_focused {
+        Some(UiAction::FocusBookmarksSearch)
+    } else if ui.settings_search_focused {
+        Some(UiAction::FocusSettingsSearch)
+    } else if ui.history_search_focused {
+        Some(UiAction::FocusHistorySearch)
+    } else {
+        None
+    }
+}
+
+fn action_opens_transient_layer(action: &UiAction, ui: &UiState) -> bool {
+    match action {
+        UiAction::ToggleMenu => !ui.menu_open,
+        UiAction::OpenBookmarkPopover => ui.bookmark_popover.is_none(),
+        UiAction::TogglePasswordPicker => !ui.password_picker_open,
+        UiAction::ToggleSplitPopover => !ui.split_popover_open,
+        UiAction::TogglePaneMenu(tab) => !ui.split_pane_menu.is_some_and(|(id, _)| id == *tab),
+        UiAction::OpenOmnibox
+        | UiAction::OpenNewTabSearch
+        | UiAction::DragCurrentUrl
+        | UiAction::PaneOpenOmnibox(_)
+        | UiAction::SplitPickerFocusInput(_)
+        | UiAction::ExpandCompactPill
+        | UiAction::OpenFindInPage
+        | UiAction::OpenEditBookmarkPopover(_)
+        | UiAction::OpenBookmarkRowMenu(_)
+        | UiAction::OpenBookmarkBarFolder { .. }
+        | UiAction::OpenSplitPopoverFromPane
+        | UiAction::OpenAddBookmarkModal
+        | UiAction::OpenNewFolderModal
+        | UiAction::OpenAddPassword
+        | UiAction::OpenAddShortcut
+        | UiAction::PasteIntoOmnibox
+        | UiAction::RequestRemoveExtension(_)
+        | UiAction::AddExtension
+        | UiAction::InstallCatalogExtension(_)
+        | UiAction::OpenCustomize
+        | UiAction::ClearHistory
+        | UiAction::ClearBrowsingData
+        | UiAction::DeletePassword(_)
+        | UiAction::DeleteSelectedBookmarks
+        | UiAction::DeleteBookmarkFolder(_) => true,
+        _ => false,
+    }
+}
+
+fn next_wakeup_delay(
+    animating: bool,
+    loading: bool,
+    busy: bool,
+    frame_interval: Duration,
+    next_deadline: Option<Instant>,
+    now: Instant,
+) -> Duration {
+    let mut delay = if animating {
+        frame_interval
+    } else if loading {
+        TICK_LOADING
+    } else if busy {
+        TICK_ACTIVE
+    } else {
+        TICK_IDLE
+    };
+    if let Some(deadline) = next_deadline {
+        delay = delay.min(deadline.saturating_duration_since(now));
+    }
+    delay
 }
 
 fn apply_main_menu_wheel(
@@ -376,7 +1285,6 @@ struct OverlayWin {
     pos: PhysicalPosition<i32>,
     scale: f64,
     clip_panels: Vec<(f32, f32, f32, f32, f32)>,
-    #[cfg(not(target_os = "windows"))]
     pointer_passthrough: bool,
 }
 
@@ -555,6 +1463,9 @@ struct WinState {
     browser: BrowserState,
     ui: UiState,
     compact: CompactController,
+    reduced_motion: bool,
+    motion: MotionEngine,
+    motion_channels: MotionChannels,
     pip_drag: Option<PipDragState>,
     dragging_opacity_slider: Option<Rect>,
     split_anim: SplitAnimator,
@@ -569,6 +1480,7 @@ struct WinState {
     video_tabs: HashSet<TabId>,
     modifiers: ModifiersState,
     cursor: (f32, f32),
+    cursor_in_window: bool,
     /// Windows : le curseur est sur le bord haut de redimensionnement, sans `CursorMoved` client.
     resize_edge_hover: bool,
     title_bar_click: Option<TitleBarClick>,
@@ -578,7 +1490,11 @@ struct WinState {
     dirty: bool,
     /// Reprendre le focus clavier pour la chrome après la prochaine synchro de la WebView.
     focus_chrome_pending: bool,
-    load_started_at: Option<Instant>,
+    load_tracker: LoadProgressTracker,
+    focus_origin: Option<FocusOrigin>,
+    pending_focus_restore: Option<FocusOrigin>,
+    hover_tooltip_deadline: Option<Instant>,
+    hover_tooltip_action: Option<UiAction>,
     overlay_failed: bool,
     /// La surface overlay opaque est cadrée exactement sur le panneau.
     overlay_opaque: bool,
@@ -771,10 +1687,55 @@ impl<'a> WindowContext<'a> {
         }
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>) {
-        self.win.ui.toast = Some(msg.into());
-        self.win.toast_until = Some(Instant::now() + TOAST_DURATION);
+    pub(super) fn show_toast_with_tone(&mut self, msg: impl Into<String>, tone: ToastTone) {
+        let now = Instant::now();
+        let duration = match tone {
+            ToastTone::Info | ToastTone::Success => TOAST_INFO_DURATION,
+            ToastTone::Warning | ToastTone::Error => TOAST_ALERT_DURATION,
+        };
+        match tone {
+            ToastTone::Info => self.win.ui.show_info_toast(msg),
+            ToastTone::Success => self.win.ui.show_success_toast(msg),
+            ToastTone::Warning => self.win.ui.show_warning_toast(msg),
+            ToastTone::Error => self.win.ui.show_error_toast(msg),
+        }
+        self.win.toast_until = Some(now + duration);
+        self.win.motion.start(
+            AnimKey::Toast,
+            0.0,
+            1.0,
+            MotionDuration::FAST,
+            now,
+            self.win.reduced_motion,
+        );
+        self.win.motion.sync_snapshot(&mut self.win.ui.motion);
+        self.win.motion_channels.toast_open = true;
         self.win.dirty = true;
+    }
+
+    pub(super) fn show_toast(&mut self, msg: impl Into<String>) {
+        self.show_toast_with_tone(msg, ToastTone::Info);
+    }
+
+    pub(super) fn show_success_toast(&mut self, msg: impl Into<String>) {
+        self.show_toast_with_tone(msg, ToastTone::Success);
+    }
+
+    pub(super) fn show_warning_toast(&mut self, msg: impl Into<String>) {
+        self.show_toast_with_tone(msg, ToastTone::Warning);
+    }
+
+    pub(super) fn show_error_toast(&mut self, msg: impl Into<String>) {
+        self.show_toast_with_tone(msg, ToastTone::Error);
+    }
+
+    pub(super) fn schedule_focus_restore_if_idle(&mut self) {
+        if !self.win.has_transient_layer() && self.win.ui.onboarding.is_none() {
+            if let Some(origin) = self.win.focus_origin.take() {
+                self.win.pending_focus_restore = Some(origin);
+                self.win.dirty = true;
+            }
+        }
     }
 
     /// Applique les effets de bord produits par les onglets (identifiants, téléchargements, URL).
@@ -945,9 +1906,7 @@ impl<'a> WindowContext<'a> {
                     }
                 }
                 TabSideEffect::DownloadStarted { url, path, .. } => {
-                    let filename = std::path::Path::new(&path)
-                        .file_name()
-                        .map_or_else(|| path.clone(), |f| f.to_string_lossy().into_owned());
+                    let filename = download_name(&path, &url);
                     let id = self.shared.next_download_id;
                     self.shared.next_download_id += 1;
                     self.shared.downloads.push(DownloadItem {
@@ -957,31 +1916,40 @@ impl<'a> WindowContext<'a> {
                         path,
                         status: DownloadStatus::InProgress,
                         started_at_ms: now_ms(),
+                        received_bytes: 0,
+                        total_bytes: 0,
                     });
                     self.show_toast(format!("Téléchargement : {filename}"));
                 }
                 TabSideEffect::DownloadCompleted {
                     url, path, success, ..
                 } => {
-                    let item = self.shared.downloads.iter_mut().rev().find(|d| {
-                        d.status == DownloadStatus::InProgress && d.path == path && d.url == url
-                    });
+                    let item = self
+                        .shared
+                        .downloads
+                        .iter_mut()
+                        .rev()
+                        .find(|d| completes_download(d, &url, &path));
                     let name = item
                         .as_ref()
-                        .map(|d| d.filename.clone())
-                        .unwrap_or_default();
+                        .map_or_else(|| download_name(&path, &url), |d| d.filename.clone());
                     if let Some(d) = item {
-                        d.status = if success {
-                            DownloadStatus::Completed
+                        if success {
+                            if let Ok(meta) = std::fs::metadata(&d.path) {
+                                let len = meta.len();
+                                d.received_bytes = len;
+                                d.total_bytes = len;
+                            }
+                            d.status = DownloadStatus::Completed;
                         } else {
-                            DownloadStatus::Failed("Échec du téléchargement".into())
-                        };
+                            d.status = DownloadStatus::Failed("Échec du téléchargement".into());
+                        }
                     }
-                    self.show_toast(if success {
-                        format!("Téléchargé : {name}")
+                    if success {
+                        self.show_success_toast(format!("Téléchargé : {name}"));
                     } else {
-                        format!("Échec du téléchargement : {name}")
-                    });
+                        self.show_error_toast(format!("Échec du téléchargement : {name}"));
+                    }
                 }
             }
         }
@@ -1053,8 +2021,8 @@ impl<'a> WindowContext<'a> {
         self.shared.owner.insert(id, self.win.key);
     }
 
-    fn show_pip_toast(&mut self, message: &'static str) {
-        self.show_toast(message);
+    fn show_pip_toast(&mut self, message: &'static str, tone: ToastTone) {
+        self.show_toast_with_tone(message, tone);
     }
 
     fn detached_pip_tab(&self) -> Option<TabId> {
@@ -1083,6 +2051,7 @@ impl<'a> WindowContext<'a> {
                     if self.win.browser.active_tab == Some(tab) {
                         self.show_pip_toast(
                             "Incrustation vidéo active — changez d’onglet pour la garder affichée",
+                            ToastTone::Info,
                         );
                     }
                 }
@@ -1172,7 +2141,9 @@ impl<'a> WindowContext<'a> {
             | PipAction::DragStart(_)
             | PipAction::DragMove { .. }
             | PipAction::DragEnd => {}
-            PipAction::Unavailable => self.show_pip_toast("Aucune vidéo détectée sur cette page"),
+            PipAction::Unavailable => {
+                self.show_pip_toast("Aucune vidéo détectée sur cette page", ToastTone::Warning)
+            }
         }
     }
 
@@ -1183,7 +2154,7 @@ impl<'a> WindowContext<'a> {
             if self.shared.tabs.request_pip(tab) {
                 self.win.browser.mark_tab_live(tab);
             } else {
-                self.show_pip_toast("Aucune vidéo détectée sur cette page");
+                self.show_pip_toast("Aucune vidéo détectée sur cette page", ToastTone::Warning);
             }
         }
     }
@@ -1287,6 +2258,10 @@ impl<'a> WindowContext<'a> {
         self.win.ui.password_picker_scroll_y = 0.0;
         self.win.ui.page_scroll_y = 0.0;
         self.clear_internal_editors();
+        self.win.ui.clear_focus();
+        self.win.focus_origin = None;
+        self.win.pending_focus_restore = None;
+        self.win.clear_hover_tooltip();
         self.win.ui.reader_scroll_y = self
             .win
             .browser
@@ -1294,7 +2269,8 @@ impl<'a> WindowContext<'a> {
             .map_or(0.0, |t| t.scroll_y as f32);
         self.win.ui.find_results = None;
         self.win.ui.load_progress = 0.0;
-        self.win.load_started_at = None;
+        self.win.ui.load_progress_alpha = 1.0;
+        self.win.load_tracker.reset();
         self.sync_compact_active_tab();
         self.refresh_page_data();
     }
@@ -1585,6 +2561,12 @@ impl<'a> WindowContext<'a> {
     /// Molette Reader (vue unique ou panneau Split) : mémorise la position de l'onglet défilé,
     /// met à jour son état « lecture » et signale une activité réelle à l'inactivité de la barre.
     fn apply_reader_scroll(&mut self, tab: TabId, y: f32) {
+        self.store_reader_scroll(tab, y);
+        self.win.note_compact_activity(Instant::now());
+        self.win.dirty = true;
+    }
+
+    fn store_reader_scroll(&mut self, tab: TabId, y: f32) {
         if let Some(meta) = self.win.browser.tabs.iter_mut().find(|meta| meta.id == tab) {
             meta.scroll_y = f64::from(y);
         }
@@ -1593,12 +2575,35 @@ impl<'a> WindowContext<'a> {
             // Reste juste à la sortie du Split (vue unique lue depuis `ui.reader_scroll_y`).
             self.win.ui.reader_scroll_y = y;
         }
-        let scroll_changed = self.win.compact.update_reader_scroll(tab, y);
-        self.win.note_compact_activity(Instant::now());
-        if scroll_changed {
+        if self.win.compact.update_reader_scroll(tab, y) {
             self.sync_compact_active_tab();
         }
-        self.win.dirty = true;
+    }
+
+    /// Défile `area` de `delta`, sans jamais sortir de son contenu.
+    fn scroll_area_by(&mut self, area: Option<ScrollArea>, delta: f32) {
+        if let Some(area) = area {
+            self.scroll_to(area.view, area.scrolled_by(&self.win.ui, delta));
+        }
+    }
+
+    fn scroll_to(&mut self, view: ScrollView, y: f32) {
+        match (view, self.win.browser.active_tab) {
+            (ScrollView::Reader, Some(tab)) => self.apply_reader_scroll(tab, y),
+            _ => self.win.dirty |= set_scroll_offset(&mut self.win.ui, view, y),
+        }
+    }
+
+    /// Page préc./suiv., Début et Fin sur la vue défilable au premier plan. `false` si aucune ne
+    /// défile : la touche garde alors son rôle habituel.
+    fn scroll_by_key(&mut self, key: ScrollKey) -> bool {
+        let Some(area) = self.win.last_frame.as_ref().and_then(|frame| {
+            keyboard_scroll_area(frame, &self.win.browser, &self.win.ui, self.win.cursor)
+        }) else {
+            return false;
+        };
+        self.scroll_to(area.view, area.after_key(&self.win.ui, key));
+        true
     }
 
     fn sync_compact_active_tab(&mut self) {
@@ -1614,7 +2619,7 @@ impl<'a> WindowContext<'a> {
             pinned,
             overlay_open,
             Instant::now(),
-            prefers_reduced_motion(),
+            self.win.reduced_motion,
         );
         self.win.dirty |= changed;
     }
@@ -1680,7 +2685,7 @@ impl<'a> WindowContext<'a> {
             hover_keep_rects: &frame.compact_hover_keep_rects,
             pill_rect: frame.compact_pill_rect,
             now: Instant::now(),
-            reduce_motion: prefers_reduced_motion(),
+            reduce_motion: self.win.reduced_motion,
         };
         if self.win.compact.on_pointer(&mut self.win.ui, input) {
             self.win.dirty = true;
@@ -1704,11 +2709,11 @@ impl<'a> WindowContext<'a> {
     fn tick(&mut self) -> Duration {
         self.revalidate_resize_edge();
         let now = Instant::now();
-        let animating = self.win.tick_bookmark_animation();
-        let (split_dirty, split_animating) =
+        self.win.tick_bookmark_animation();
+        let (split_dirty, _) =
             self.win
                 .split_anim
-                .step(&mut self.win.ui, now, prefers_reduced_motion());
+                .step(&mut self.win.ui, now, self.win.reduced_motion);
         self.win.dirty |= split_dirty;
         let compact_tick = self.win.tick_compact(now);
         if self.win.toast_until.is_some_and(|t| now >= t) {
@@ -1716,55 +2721,59 @@ impl<'a> WindowContext<'a> {
             self.win.ui.toast = None;
             self.win.dirty = true;
         }
+        if self.win.hover_tooltip_deadline.is_some_and(|t| now >= t) {
+            self.win.hover_tooltip_deadline = None;
+            if self.win.tooltip_hover_still_valid() {
+                self.win.ui.hover_tooltip_visible = true;
+                self.win.dirty = true;
+            }
+        }
+        self.win.observe_motion_transitions(now);
+        self.win.dirty |= self.win.step_motion(now);
 
-        let loading = self
+        let mut loading = self
             .win
             .browser
             .active_tab_meta()
             .is_some_and(|t| t.is_loading);
-        if loading {
-            let started = *self.win.load_started_at.get_or_insert_with(Instant::now);
-            if started.elapsed() >= LOAD_TIMEOUT {
-                // Anti-blocage : un site qui n'envoie jamais `Finished`.
-                if let Some(id) = self.win.browser.active_tab {
-                    if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
-                        t.is_loading = false;
-                    }
+        if loading && self.win.load_tracker.timed_out(now) {
+            // Anti-blocage : un site qui n'envoie jamais `Finished`.
+            if let Some(id) = self.win.browser.active_tab {
+                if let Some(t) = self.win.browser.tabs.iter_mut().find(|t| t.id == id) {
+                    t.is_loading = false;
                 }
-                self.win.ui.load_progress = 0.0;
-                self.win.load_started_at = None;
-            } else {
-                self.win.ui.load_progress += (0.88 - self.win.ui.load_progress) * 0.08;
             }
-            self.win.dirty = true;
-        } else if self.win.ui.load_progress > 0.0 || self.win.load_started_at.is_some() {
-            self.win.ui.load_progress = 0.0;
-            self.win.load_started_at = None;
-            self.win.dirty = true;
+            loading = false;
         }
+        let load_step = self.win.load_tracker.step(
+            loading,
+            now,
+            self.win.reduced_motion,
+            self.win.ui.load_progress,
+            self.win.ui.load_progress_alpha,
+        );
+        self.win.ui.load_progress = load_step.progress;
+        self.win.ui.load_progress_alpha = load_step.alpha;
+        self.win.dirty |= load_step.dirty;
 
         if self.win.dirty {
             self.win.window.request_redraw();
         }
-        let busy =
-            self.win.ui.omnibox_open || self.win.ui.find_open || self.win.toast_until.is_some();
-        let mut delay = if animating
-            || split_animating
-            || compact_tick.animating
-            || self.win.pip_drag.is_some()
-        {
-            self.win.frame_interval()
-        } else if loading {
-            TICK_LOADING
-        } else if busy {
-            TICK_ACTIVE
-        } else {
-            TICK_IDLE
-        };
-        if let Some(deadline) = compact_tick.next_deadline {
-            delay = delay.min(deadline.saturating_duration_since(now));
-        }
-        delay
+        let busy = self.win.ui.omnibox_open || self.win.ui.find_open;
+        let next_deadline = earliest_deadline([
+            compact_tick.next_deadline,
+            self.win.toast_until,
+            self.win.hover_tooltip_deadline,
+            load_step.next_deadline,
+        ]);
+        next_wakeup_delay(
+            self.win.has_active_animations(),
+            load_step.loading_active,
+            busy,
+            self.win.frame_interval(),
+            next_deadline,
+            now,
+        )
     }
 
     fn hibernate_background(&mut self) -> usize {
@@ -1909,11 +2918,15 @@ impl<'a> WindowContext<'a> {
                 self.win.title_bar_click = None;
                 self.win.dirty |= self.win.overlay.is_some();
             }
-            WindowEvent::Focused(true) => self.win.dirty = true,
+            WindowEvent::Focused(true) => {
+                self.win.refresh_accessibility_preferences();
+                self.win.dirty = true;
+            }
             WindowEvent::Focused(false) => {
                 if self.win.resize_edge_hover {
                     self.end_resize_edge_hover();
                 }
+                self.win.dirty |= self.win.ui.cancel_press();
                 self.finish_split_divider_drag();
                 self.win.last_divider_click = None;
                 self.win.title_bar_click = None;
@@ -1929,7 +2942,11 @@ impl<'a> WindowContext<'a> {
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
             WindowEvent::CursorMoved { position, .. } => {
+                self.win.cursor_in_window = pointer_in_window(PointerSignal::Moved);
                 self.win.cursor = self.logical(position, &self.win.window);
+                if !self.win.ui.hover_tooltip_visible && self.win.hover_tooltip_deadline.is_some() {
+                    self.win.hover_tooltip_deadline = Some(Instant::now() + TOOLTIP_HOVER_DELAY);
+                }
                 if self.update_split_divider_drag() {
                     return;
                 }
@@ -1959,6 +2976,7 @@ impl<'a> WindowContext<'a> {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.win.cursor_in_window = pointer_in_window(PointerSignal::Left);
                 // Windows : le bord HTTOP natif émet `CursorLeft` alors que le curseur reste dans la fenêtre.
                 if let Some((x, y)) = self.resize_edge_cursor() {
                     self.win.resize_edge_hover = true;
@@ -1981,11 +2999,7 @@ impl<'a> WindowContext<'a> {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.finish_split_divider_drag();
-                if self.win.dragging_opacity_slider.take().is_some() {
-                    self.save_settings();
-                    self.win.dirty = true;
-                }
+                self.on_left_release_main();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -1995,8 +3009,20 @@ impl<'a> WindowContext<'a> {
                 self.win.title_bar_click = None;
                 self.on_right_click(other_windows);
             }
-            WindowEvent::MouseWheel { delta, .. } if self.win.ui.onboarding.is_none() => {
+            WindowEvent::MouseWheel { delta, .. } => {
                 let dy = scroll_delta(delta, self.win.window.scale_factor());
+                if self.win.ui.onboarding.is_some() {
+                    let area = self
+                        .win
+                        .last_frame
+                        .as_ref()
+                        .and_then(ScrollArea::onboarding);
+                    self.scroll_area_by(area, -dy);
+                    if self.win.dirty {
+                        self.win.window.request_redraw();
+                    }
+                    return;
+                }
                 // Sur Windows, la molette peut être envoyée à la fenêtre qui conserve le focus.
                 let point = self
                     .win
@@ -2015,51 +3041,12 @@ impl<'a> WindowContext<'a> {
                     self.win.window.request_redraw();
                     return;
                 }
-                if let Some(panel) = self
-                    .win
-                    .last_frame
-                    .as_ref()
-                    .and_then(|frame| frame.customize_panel_rect)
-                    .filter(|panel| self.win.ui.customize_open && contains(*panel, self.win.cursor))
-                {
-                    let limit = imagine_ui::customize::customize_scroll_limit(panel);
-                    self.win.ui.customize_scroll_y =
-                        (self.win.ui.customize_scroll_y - dy).clamp(0.0, limit);
-                    self.win.dirty = true;
-                } else if self
-                    .win
-                    .last_frame
-                    .as_ref()
-                    .is_some_and(|frame| frame.split_active)
-                {
-                    self.scroll_split_reader(dy);
-                } else if self
-                    .win
-                    .browser
-                    .active_tab_meta()
-                    .is_some_and(|t| t.engine == EngineKind::Reader)
-                {
-                    let y = (self.win.ui.reader_scroll_y - dy).max(0.0);
-                    self.win.ui.reader_scroll_y = y;
-                    if let Some(id) = self.win.browser.active_tab {
-                        self.apply_reader_scroll(id, y);
-                    }
-                    self.win.dirty = true;
-                } else if self
-                    .win
-                    .browser
-                    .active_tab_meta()
-                    .is_some_and(|t| t.engine == EngineKind::Native)
-                {
-                    let limit = if self.active_page() == Some(InternalPage::Settings) {
-                        self.win.last_frame.as_ref().map_or(f32::INFINITY, |f| {
-                            imagine_ui::pages::settings_scroll_limit(f.content_rect)
-                        })
-                    } else {
-                        f32::INFINITY
-                    };
-                    self.win.ui.page_scroll_y = (self.win.ui.page_scroll_y - dy).clamp(0.0, limit);
-                    self.win.dirty = true;
+                let Some(frame) = self.win.last_frame.as_ref() else {
+                    return;
+                };
+                match wheel_target(frame, &self.win.browser, self.win.cursor) {
+                    WheelTarget::Area(area) => self.scroll_area_by(area, -dy),
+                    WheelTarget::InactivePane => self.scroll_split_reader(dy),
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -2088,6 +3075,7 @@ impl<'a> WindowContext<'a> {
             WindowEvent::KeyboardInput { event, .. } => self.on_key(&event),
             WindowEvent::ModifiersChanged(m) => self.win.modifiers = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
+                self.win.cursor_in_window = pointer_in_window(PointerSignal::Moved);
                 let scale = self
                     .win
                     .floating_overlay
@@ -2095,6 +3083,9 @@ impl<'a> WindowContext<'a> {
                     .map_or_else(|| self.win.window.scale_factor(), |f| f.scale);
                 let l = position.to_logical::<f64>(scale);
                 self.win.cursor = (l.x as f32, l.y as f32);
+                if !self.win.ui.hover_tooltip_visible && self.win.hover_tooltip_deadline.is_some() {
+                    self.win.hover_tooltip_deadline = Some(Instant::now() + TOOLTIP_HOVER_DELAY);
+                }
                 if self.update_split_divider_drag() {
                     return;
                 }
@@ -2130,6 +3121,7 @@ impl<'a> WindowContext<'a> {
                 self.set_hover(hover, false);
             }
             WindowEvent::CursorLeft { .. } => {
+                self.win.cursor_in_window = pointer_in_window(PointerSignal::Left);
                 self.update_compact_pointer(self.win.cursor.0, self.win.cursor.1, false);
                 self.set_hover(None, false);
             }
@@ -2145,11 +3137,7 @@ impl<'a> WindowContext<'a> {
                 button: MouseButton::Left,
                 ..
             } => {
-                self.finish_split_divider_drag();
-                if self.win.dragging_opacity_slider.take().is_some() {
-                    self.save_settings();
-                    self.win.dirty = true;
-                }
+                self.on_left_release_main();
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -2168,15 +3156,21 @@ impl<'a> WindowContext<'a> {
     }
 
     fn on_left_press(&mut self) {
+        self.win.cursor_in_window = pointer_in_window(PointerSignal::Pressed);
         let previous_title_click = self.win.title_bar_click.take();
+        self.win.clear_hover_tooltip();
         if confirm::absorbs_click(
             &self.win.ui,
             self.win.confirmation_opened_at,
             Instant::now(),
         ) {
+            self.win.dirty |= self.win.ui.cancel_press();
             return;
         }
+        self.win.ui.clear_focus();
+        self.win.dirty = true;
         if self.shared.native_url_drag.is_some() {
+            self.win.dirty |= self.win.ui.cancel_press();
             return;
         }
         if self.win.overlay.is_some() && self.win.wants_overlay() {
@@ -2186,6 +3180,7 @@ impl<'a> WindowContext<'a> {
             let switch_to_address =
                 self.win.ui.omnibox_from_newtab && hit == Some(UiAction::OpenOmnibox);
             if !switch_folder && !switch_to_address {
+                self.downgrade_control_focus_origin();
                 self.dismiss_popups();
                 return;
             }
@@ -2204,6 +3199,7 @@ impl<'a> WindowContext<'a> {
         let mut partner = None;
         let kind = match action {
             Some(UiAction::StartWindowDrag) => {
+                self.win.ui.cancel_press();
                 let click = TitleBarClick {
                     time: Instant::now(),
                     position: self.win.cursor,
@@ -2219,6 +3215,7 @@ impl<'a> WindowContext<'a> {
             Some(UiAction::ActivateTab(tab) | UiAction::ActivateSplitPane(tab))
                 if on_tab_bar && self.win.browser.tab(tab).is_some() =>
             {
+                self.win.ui.cancel_press();
                 if multiselect {
                     toggle_split_selection(
                         &mut self.win.ui.split_selected_tabs,
@@ -2232,6 +3229,7 @@ impl<'a> WindowContext<'a> {
                 DragKind::Tab(tab)
             }
             Some(UiAction::DragCurrentUrl) => {
+                self.win.ui.cancel_press();
                 let Some(tab) = self.win.browser.active_tab_meta() else {
                     return;
                 };
@@ -2241,19 +3239,23 @@ impl<'a> WindowContext<'a> {
                 }
             }
             Some(action @ UiAction::OpenBookmark { id, .. }) => {
-                let Some(preview) = self.bookmark_drag_preview(id) else {
-                    self.dispatch(action);
+                if let Some(preview) = self.bookmark_drag_preview(id) {
+                    self.win.ui.cancel_press();
+                    self.win.ui.bookmarks_search_focused = false;
+                    self.win.ui.settings_search_focused = false;
+                    imagine_platform::focus_chrome(&self.win.window);
+                    DragKind::Bookmark {
+                        preview,
+                        tab: self.win.browser.active_tab,
+                    }
+                } else {
+                    self.win.ui.begin_press(action);
+                    self.win.dirty = true;
                     return;
-                };
-                self.win.ui.bookmarks_search_focused = false;
-                self.win.ui.settings_search_focused = false;
-                imagine_platform::focus_chrome(&self.win.window);
-                DragKind::Bookmark {
-                    preview,
-                    tab: self.win.browser.active_tab,
                 }
             }
             Some(UiAction::DragChromeOpacitySlider) => {
+                self.win.ui.cancel_press();
                 if let Some(track) = self.win.last_frame.as_ref().and_then(|f| {
                     find_opacity_slider_track(&f.opacity_slider_rects, self.win.cursor)
                 }) {
@@ -2266,11 +3268,21 @@ impl<'a> WindowContext<'a> {
                 }
                 return;
             }
-            Some(action) => {
+            Some(action)
+                if classify_press_action(&action, on_tab_bar, false, false)
+                    == PressDisposition::Immediate =>
+            {
+                self.win.ui.cancel_press();
                 self.dispatch(action);
                 return;
             }
+            Some(action) => {
+                self.win.ui.begin_press(action);
+                self.win.dirty = true;
+                return;
+            }
             None => {
+                self.win.ui.cancel_press();
                 self.dismiss_popups();
                 self.win.ui.move_bookmarks_menu_open = false;
                 self.win.ui.bookmarks_search_focused = false;
@@ -2284,6 +3296,29 @@ impl<'a> WindowContext<'a> {
         drag.split_partner = partner;
         drag.source_active_tab = self.win.browser.active_tab;
         self.shared.pointer_drag = Some(drag);
+    }
+
+    fn on_left_release_main(&mut self) {
+        self.finish_split_divider_drag();
+        if self.win.dragging_opacity_slider.take().is_some() {
+            self.save_settings();
+            self.win.dirty = true;
+        }
+        let hit = release_hit(self.win.cursor_in_window, || self.left_press_action());
+        self.on_left_release(hit);
+    }
+
+    fn on_left_release(&mut self, hit: Option<UiAction>) {
+        let absorbed = confirm::absorbs_click(
+            &self.win.ui,
+            self.win.confirmation_opened_at,
+            Instant::now(),
+        );
+        let (dirty, triggered) = handle_deferred_release(&mut self.win.ui, hit, absorbed);
+        self.win.dirty |= dirty;
+        if let Some(action) = triggered {
+            self.dispatch(action);
+        }
     }
 
     fn bookmark_drag_preview(&self, id: i64) -> Option<imagine_ui::BookmarkDragPreview> {
@@ -2354,6 +3389,9 @@ impl<'a> WindowContext<'a> {
 
     /// Clic droit sur la fenêtre principale : menu contextuel selon la zone survolée.
     fn on_right_click(&mut self, other_windows: &[(u32, String)]) {
+        self.win.clear_hover_tooltip();
+        self.win.ui.clear_focus();
+        self.win.dirty |= self.win.ui.cancel_press();
         if self.win.ui.content_fullscreen
             || self.win.ui.onboarding.is_some()
             || self.modal_under_cursor()
@@ -2383,6 +3421,7 @@ impl<'a> WindowContext<'a> {
         if hit == Some(UiAction::CloseContextMenu) {
             // Menu déjà ouvert : le fond (mode inline) ne fait que le refermer.
             self.win.ui.close_context_menu();
+            self.schedule_focus_restore_if_idle();
             self.win.dirty = true;
             return;
         }
@@ -2539,6 +3578,9 @@ impl<'a> WindowContext<'a> {
                 if let Some(o) = &self.win.overlay {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
+                if !self.win.ui.hover_tooltip_visible && self.win.hover_tooltip_deadline.is_some() {
+                    self.win.hover_tooltip_deadline = Some(Instant::now() + TOOLTIP_HOVER_DELAY);
+                }
                 if let Some(rect) = self.win.last_frame.as_ref().and_then(|f| f.overlay_rect) {
                     let (x, y) = (
                         rect.x + self.win.overlay_cursor.0,
@@ -2561,6 +3603,8 @@ impl<'a> WindowContext<'a> {
                 ..
             } if matches!(button, MouseButton::Left | MouseButton::Right) => {
                 self.win.title_bar_click = None;
+                self.win.clear_hover_tooltip();
+                self.win.ui.clear_focus();
                 if let (Some(o), Some(position)) = (&self.win.overlay, self.win.last_overlay_pos) {
                     self.win.overlay_cursor = position.to_logical::<f32>(o.scale).into();
                 }
@@ -2571,6 +3615,7 @@ impl<'a> WindowContext<'a> {
                     .as_ref()
                     .and_then(|f| f.hit_test_overlay(x, y));
                 if button == MouseButton::Right {
+                    self.win.dirty |= self.win.ui.cancel_press();
                     if self.win.ui.pending_confirmation.is_some() {
                         return;
                     }
@@ -2589,12 +3634,22 @@ impl<'a> WindowContext<'a> {
                     self.win.confirmation_opened_at,
                     Instant::now(),
                 ) {
+                    self.win.dirty |= self.win.ui.cancel_press();
                     // Second clic d'un double-clic : ni « Effacer » ni le voile ne le reçoivent.
                     return;
                 } else if let Some(action) = hit {
-                    self.dispatch(action);
+                    if classify_press_action(&action, false, false, false)
+                        == PressDisposition::Immediate
+                    {
+                        self.win.ui.cancel_press();
+                        self.dispatch(action);
+                    } else {
+                        self.win.ui.begin_press(action);
+                        self.win.dirty = true;
+                    }
                 } else {
                     // La surface fixe peut recevoir un clic dans sa marge transparente.
+                    self.downgrade_control_focus_origin();
                     self.dismiss_popups();
                 }
             }
@@ -2608,6 +3663,19 @@ impl<'a> WindowContext<'a> {
                     self.save_settings();
                     self.win.dirty = true;
                 }
+                let hit = if let (Some(o), Some(position)) =
+                    (&self.win.overlay, self.win.last_overlay_pos)
+                {
+                    let pos: (f32, f32) = position.to_logical::<f32>(o.scale).into();
+                    self.win.overlay_cursor = pos;
+                    self.win
+                        .last_frame
+                        .as_ref()
+                        .and_then(|f| f.hit_test_overlay(pos.0, pos.1))
+                } else {
+                    None
+                };
+                self.on_left_release(hit);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if let (Some(o), Some(rect)) = (
@@ -2685,7 +3753,27 @@ impl<'a> WindowContext<'a> {
                             .main_menu_rect
                             .is_some_and(|panel| contains(panel, point))
                 }));
+        let previous_hover = self.win.ui.hovered_action.clone();
         self.win.dirty |= update_hover(&mut self.win.ui, hover, over_parent_folder, over_main_menu);
+        if previous_hover != self.win.ui.hovered_action {
+            let now = Instant::now();
+            self.win.clear_hover_tooltip();
+            if let Some(next) = &self.win.ui.hovered_action {
+                if action_tooltip_label(next).is_some()
+                    && !self.win.has_transient_layer()
+                    && self.win.ui.onboarding.is_none()
+                    && self.win.ui.pressed_action.is_none()
+                {
+                    self.win.hover_tooltip_action = Some(next.clone());
+                    self.win.hover_tooltip_deadline = Some(now + TOOLTIP_HOVER_DELAY);
+                }
+            }
+        } else if self.win.has_transient_layer()
+            || self.win.ui.onboarding.is_some()
+            || self.win.ui.pressed_action.is_some()
+        {
+            self.win.clear_hover_tooltip();
+        }
         if matches!(
             self.win.ui.hovered_action,
             Some(
@@ -2743,6 +3831,98 @@ impl<'a> WindowContext<'a> {
     fn dismiss_popups(&mut self) {
         if self.save_bookmark_popover() {
             self.win.close_popups();
+            self.win.ui.focused_action = None;
+            self.schedule_focus_restore_if_idle();
+        }
+    }
+
+    fn downgrade_control_focus_origin(&mut self) {
+        if matches!(self.win.focus_origin, Some(FocusOrigin::Control { .. })) {
+            self.win.focus_origin = self
+                .shared
+                .tabs
+                .active_is_webview(&self.win.browser)
+                .then_some(FocusOrigin::WebView);
+        }
+    }
+
+    fn move_keyboard_focus(&mut self, shift: bool) {
+        self.win.clear_hover_tooltip();
+        self.win.ui.keyboard_focus_visible = true;
+        if let Some(frame) = self.win.last_frame.as_ref() {
+            let Some(next) = next_keyboard_focus(frame, &self.win.browser, &self.win.ui, shift)
+            else {
+                self.win.ui.focused_action = None;
+                self.win.dirty = true;
+                return;
+            };
+            if let Some((view, y)) = next.reveal {
+                self.scroll_to(view, y);
+            }
+            self.apply_focused_action(next.action);
+        } else if self.win.ui.form_open() {
+            self.win.ui.move_form_focus(shift);
+        }
+        self.win.dirty = true;
+    }
+
+    fn apply_focused_action(&mut self, next: UiAction) {
+        self.win.ui.bookmarks_search_focused = matches!(next, UiAction::FocusBookmarksSearch);
+        self.win.ui.settings_search_focused = matches!(next, UiAction::FocusSettingsSearch);
+        self.win.ui.history_search_focused = matches!(next, UiAction::FocusHistorySearch);
+        match next {
+            UiAction::FocusAddBookmarkField(f) => self.win.ui.add_bookmark_field = f.min(1),
+            UiAction::FocusAddPasswordField(f) => self.win.ui.add_password_field = f.min(2),
+            UiAction::FocusAddShortcutTitle => self.win.ui.add_shortcut_focus_url = false,
+            UiAction::FocusAddShortcutUrl => self.win.ui.add_shortcut_focus_url = true,
+            _ => {}
+        }
+        self.win.ui.focused_action = Some(next);
+        self.win.focus_chrome_pending = true;
+        imagine_platform::focus_chrome(&self.win.window);
+        self.shared.tabs.invalidate_focus(self.win.window.id());
+    }
+
+    /// Rend le focus à son origine d'après `frame`, l'image construite sans la couche fermée :
+    /// la précédente ne contient encore que les contrôles de cette couche.
+    fn resolve_focus_restore(
+        &mut self,
+        frame: &FrameOutput,
+        onboarding: bool,
+        active_is_webview: bool,
+    ) {
+        if onboarding || self.win.has_transient_layer() {
+            return;
+        }
+        let Some(origin) = self.win.pending_focus_restore.take() else {
+            return;
+        };
+        // L'anneau de focus n'est pas encore dessiné dans `frame`.
+        self.win.dirty = true;
+        match decide_focus_restore(origin, Some(frame), &self.win.ui, active_is_webview) {
+            FocusRestoreDecision::RestoreControl {
+                action,
+                keyboard_visible,
+            } => {
+                self.win.ui.bookmarks_search_focused =
+                    matches!(action, UiAction::FocusBookmarksSearch);
+                self.win.ui.settings_search_focused =
+                    matches!(action, UiAction::FocusSettingsSearch);
+                self.win.ui.history_search_focused = matches!(action, UiAction::FocusHistorySearch);
+                self.win.ui.focused_action = Some(action);
+                self.win.ui.keyboard_focus_visible = keyboard_visible;
+                self.win.focus_chrome_pending = true;
+                imagine_platform::focus_chrome(&self.win.window);
+                self.shared.tabs.invalidate_focus(self.win.window.id());
+            }
+            FocusRestoreDecision::RestoreWebView => {
+                self.win.ui.clear_focus();
+                self.win.focus_chrome_pending = false;
+                self.shared.tabs.invalidate_focus(self.win.window.id());
+            }
+            FocusRestoreDecision::NoOp => {
+                self.win.ui.clear_focus();
+            }
         }
     }
 
@@ -2768,22 +3948,63 @@ impl<'a> WindowContext<'a> {
         if event.state != ElementState::Pressed {
             return;
         }
-        if let Some(state) = &self.win.ui.onboarding {
+        if let Some(state) = self.win.ui.onboarding.clone() {
             if map_shortcut_event(event, self.win.modifiers) == Some(ShortcutCmd::Quit) {
                 self.dispatch(UiAction::QuitApp);
-            } else if self.win.modifiers.is_empty() && !event.repeat {
-                match event.logical_key {
-                    Key::Named(NamedKey::Enter) => self.dispatch(state.step.primary_action()),
-                    Key::Named(NamedKey::Escape) => self.dispatch(UiAction::OnboardingBack),
-                    _ => {}
+                return;
+            }
+            if let Some(key) = scroll_key(&event.logical_key, self.win.modifiers) {
+                self.scroll_by_key(key);
+                return;
+            }
+            if let Some(nav) = onboarding_nav_key(event, self.win.modifiers) {
+                self.win.ui.keyboard_focus_visible = true;
+                if let Some(frame) = self.win.last_frame.as_ref() {
+                    match handle_onboarding_key(
+                        frame,
+                        &state,
+                        &self.win.browser,
+                        &mut self.win.ui,
+                        nav,
+                    ) {
+                        OnboardingKeyOutcome::Ignored => {}
+                        OnboardingKeyOutcome::Updated => self.win.dirty = true,
+                        OnboardingKeyOutcome::Trigger(action) => self.dispatch(action),
+                        OnboardingKeyOutcome::Dismiss => self.dismiss_onboarding(),
+                    }
+                } else {
+                    match nav {
+                        OnboardingNavKey::Enter => self.dispatch(state.step.primary_action()),
+                        OnboardingNavKey::Escape => self.dismiss_onboarding(),
+                        _ => {}
+                    }
                 }
             }
             return;
         }
         if self.handle_confirmation_key(event) || self.handle_context_menu_nav(event) {
+            self.win.ui.keyboard_focus_visible = true;
             return;
         }
+        let tab_only = (self.win.modifiers & !ModifiersState::SHIFT).is_empty()
+            && matches!(event.logical_key, Key::Named(NamedKey::Tab));
+        if tab_only {
+            self.win.ui.keyboard_focus_visible = true;
+            if !main_menu_keyboard_active(&self.win.ui)
+                && (!self.win.ui.omnibox_open || self.win.ui.form_open())
+            {
+                self.move_keyboard_focus(self.win.modifiers.shift_key());
+                return;
+            }
+        }
         let editing = self.win.ui.omnibox_open || self.win.ui.active_text_field().is_some();
+        if !editing && page_receives_scroll_keys(&self.win.ui) {
+            if let Some(key) = scroll_key(&event.logical_key, self.win.modifiers) {
+                if self.scroll_by_key(key) {
+                    return;
+                }
+            }
+        }
         let edit_cmd = map_edit_event(event, self.win.modifiers);
         if editing {
             // Copier / coller / couper / tout sélectionner passent AVANT les raccourcis globaux.
@@ -2818,11 +4039,11 @@ impl<'a> WindowContext<'a> {
                 .filter(|u| !u.is_empty());
             if let Some(url) = url {
                 let ok = imagine_platform::write_clipboard_text(&url);
-                self.show_toast(if ok {
-                    "Adresse copiée"
+                if ok {
+                    self.show_success_toast("Adresse copiée");
                 } else {
-                    "Copie indisponible"
-                });
+                    self.show_error_toast("Copie indisponible");
+                }
             }
             return;
         }
@@ -2852,6 +4073,37 @@ impl<'a> WindowContext<'a> {
                 self.handle_menu_nav(nav);
             }
             return;
+        }
+        if !editing && self.win.ui.keyboard_focus_visible {
+            if let Some(focused) = self.win.ui.focused_action.clone() {
+                if focused == UiAction::DragChromeOpacitySlider && self.win.modifiers.is_empty() {
+                    match event.logical_key {
+                        Key::Named(NamedKey::ArrowLeft) => {
+                            let next = self.win.browser.settings.chrome_opacity.saturating_sub(5);
+                            self.dispatch(UiAction::SetChromeOpacity(next));
+                            return;
+                        }
+                        Key::Named(NamedKey::ArrowRight) => {
+                            let next = self.win.browser.settings.chrome_opacity.saturating_add(5);
+                            self.dispatch(UiAction::SetChromeOpacity(next));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                let activate_key = matches!(
+                    event.logical_key,
+                    Key::Named(NamedKey::Enter | NamedKey::Space)
+                ) || matches!(&event.logical_key, Key::Character(s) if s == " ");
+                if activate_key
+                    && !event.repeat
+                    && (self.win.modifiers & !ModifiersState::SHIFT).is_empty()
+                    && !focused.is_text_input()
+                {
+                    self.dispatch(focused);
+                    return;
+                }
+            }
         }
         let Some(edit) = translated.or(edit_cmd) else {
             return;
@@ -2905,7 +4157,11 @@ impl<'a> WindowContext<'a> {
         match handle_main_menu_key(&ctx, &mut self.win.ui, key) {
             MenuKeyOutcome::Ignored => {}
             MenuKeyOutcome::Updated => self.win.dirty = true,
-            MenuKeyOutcome::CloseMenu => self.win.close_popups(),
+            MenuKeyOutcome::CloseMenu => {
+                self.win.close_popups();
+                self.win.ui.focused_action = None;
+                self.schedule_focus_restore_if_idle();
+            }
             MenuKeyOutcome::Trigger(action) => self.dispatch(action),
         }
     }
@@ -2917,7 +4173,7 @@ impl<'a> WindowContext<'a> {
         }
         match edit {
             EditCmd::Submit | EditCmd::ShiftSubmit => self.submit_field(edit),
-            EditCmd::Complete => self.win.ui.move_form_focus(self.win.modifiers.shift_key()),
+            EditCmd::Complete => self.move_keyboard_focus(self.win.modifiers.shift_key()),
             edit => self.edit_active_field(edit),
         }
         self.win.dirty = true;
@@ -2967,7 +4223,11 @@ impl<'a> WindowContext<'a> {
         let changed = *field != before;
         self.win.ui.field_all_selected = selected;
         if let Some(message) = copied {
-            self.show_toast(if ok { message } else { "Copie indisponible" });
+            if ok {
+                self.show_success_toast(message);
+            } else {
+                self.show_error_toast("Copie indisponible");
+            }
         }
         if !changed || self.win.ui.form_open() {
             return;
@@ -3135,18 +4395,34 @@ impl<'a> WindowContext<'a> {
                     self.win.clear_split_drop();
                 } else if self.win.ui.context_menu.is_some() {
                     self.win.ui.close_context_menu();
+                    self.schedule_focus_restore_if_idle();
                 } else if self.win.ui.bookmark_popover.is_some() {
+                    self.win.ui.focused_action = None;
                     self.win.close_popups();
+                    self.schedule_focus_restore_if_idle();
                 } else if self.win.ui.add_bookmark_modal_open {
                     self.dispatch(UiAction::CancelAddBookmarkModal);
                 } else if self.win.ui.new_folder_modal_open {
                     self.dispatch(UiAction::CancelNewFolderModal);
                 } else if self.win.ui.add_password_open {
                     self.win.ui.close_add_password();
+                    self.win.ui.focused_action = None;
+                    self.schedule_focus_restore_if_idle();
                 } else if self.win.ui.add_shortcut_open {
                     self.win.ui.close_add_shortcut();
+                    self.win.ui.focused_action = None;
+                    self.schedule_focus_restore_if_idle();
+                } else if self.win.ui.extension_pending.is_some()
+                    || self.win.ui.webextension_pending.is_some()
+                    || self.win.ui.extension_pending_catalog.is_some()
+                {
+                    self.dispatch(UiAction::CancelExtensionInstall);
+                } else if self.win.ui.extension_pending_remove.is_some() {
+                    self.dispatch(UiAction::CancelRemoveExtension);
                 } else if self.win.ui.omnibox_open {
                     self.win.ui.close_omnibox();
+                    self.win.ui.focused_action = None;
+                    self.schedule_focus_restore_if_idle();
                 } else if self.win.ui.find_open {
                     self.dispatch(UiAction::CloseFindInPage);
                 } else if self.win.ui.pending_password.is_some() {
@@ -3154,19 +4430,33 @@ impl<'a> WindowContext<'a> {
                 } else if main_menu_keyboard_active(&self.win.ui) {
                     self.handle_menu_nav(MenuNavKey::Escape);
                 } else if self.win.wants_overlay() {
+                    self.win.ui.focused_action = None;
                     self.win.close_popups();
+                    self.schedule_focus_restore_if_idle();
                 } else if self.win.ui.move_bookmarks_menu_open {
                     self.win.ui.move_bookmarks_menu_open = false;
+                    self.schedule_focus_restore_if_idle();
                 } else if let Some(search) = self.win.ui.active_text_field() {
                     // Il ne reste ici que la recherche d'une page : Échap l'efface et la quitte.
                     search.clear();
                     self.win.ui.settings_search_focused = false;
                     self.win.ui.bookmarks_search_focused = false;
                     self.win.ui.history_search_focused = false;
+                    self.win.ui.clear_focus();
                     self.win.ui.page_scroll_y = 0.0;
                     self.refresh_page_data();
                 } else if self.win.ui.customize_open {
                     self.dispatch(UiAction::CloseCustomize);
+                } else if self.win.ui.focused_action.is_some() || self.win.ui.keyboard_focus_visible
+                {
+                    self.win.ui.clear_focus();
+                    self.win.clear_hover_tooltip();
+                    self.win.focus_origin = None;
+                    self.win.pending_focus_restore = None;
+                    if self.shared.tabs.active_is_webview(&self.win.browser) {
+                        self.win.focus_chrome_pending = false;
+                        self.shared.tabs.invalidate_focus(self.win.window.id());
+                    }
                 } else if self.win.tabs_reveal_mode()
                     && self.win.ui.compact_tabs_revealed
                     && !self.win.tabs_reveal_pinned()
@@ -3176,7 +4466,7 @@ impl<'a> WindowContext<'a> {
                         &mut self.win.ui,
                         overlay_open,
                         Instant::now(),
-                        prefers_reduced_motion(),
+                        self.win.reduced_motion,
                     );
                 }
                 self.win.dirty = true;
@@ -3348,6 +4638,10 @@ impl<'a> WindowContext<'a> {
             self.win.ui.reader_scroll_y = 0.0;
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.find_results = None;
+            self.win.ui.clear_focus();
+            self.win.focus_origin = None;
+            self.win.pending_focus_restore = None;
+            self.win.clear_hover_tooltip();
             self.shared
                 .tabs
                 .apply_navigation(&mut self.win.browser, &mut self.win.ui);
@@ -3358,8 +4652,13 @@ impl<'a> WindowContext<'a> {
                 .active_tab_meta()
                 .is_some_and(|t| t.engine != EngineKind::Native)
             {
-                self.win.ui.load_progress = 0.12;
-                self.win.load_started_at = Some(Instant::now());
+                self.win.ui.load_progress = 0.0;
+                self.win.ui.load_progress_alpha = 1.0;
+                self.win.load_tracker.start(Instant::now());
+            } else {
+                self.win.ui.load_progress = 0.0;
+                self.win.ui.load_progress_alpha = 1.0;
+                self.win.load_tracker.reset();
             }
         }
     }
@@ -3384,6 +4683,10 @@ impl<'a> WindowContext<'a> {
         }
         if self.win.browser.activate_tab(id, now) {
             self.clear_internal_editors();
+            self.win.ui.clear_focus();
+            self.win.focus_origin = None;
+            self.win.pending_focus_restore = None;
+            self.win.clear_hover_tooltip();
             self.win.ui.page_scroll_y = 0.0;
             self.win.ui.reader_scroll_y =
                 self.win.browser.tab(id).map_or(0.0, |t| t.scroll_y as f32);
@@ -3428,9 +4731,16 @@ impl<'a> WindowContext<'a> {
     }
 
     fn dispatch(&mut self, action: UiAction) {
+        let had_transient_layer = self.win.has_transient_layer();
         if action != UiAction::NoOp {
             self.win.ui.field_all_selected = false;
             self.win.ui.dialog_confirm_focused = false;
+        }
+        if !had_transient_layer
+            && self.win.ui.onboarding.is_none()
+            && action_opens_transient_layer(&action, &self.win.ui)
+        {
+            self.win.capture_focus_origin();
         }
         if matches!(
             action,
@@ -3488,6 +4798,7 @@ impl<'a> WindowContext<'a> {
                     | UiAction::TogglePopoverFolderMenu
                     | UiAction::SetPopoverBookmarkFolder(_)
                     | UiAction::OpenBookmarkPopover
+                    | UiAction::FocusBookmarkPopoverTitle
             )
         {
             let folder = self.win.ui.bookmark_popover.as_ref().map(|p| p.folder_id);
@@ -3525,6 +4836,12 @@ impl<'a> WindowContext<'a> {
         }
         self.dispatch_inner(action);
         self.refresh_page_data();
+        if self.win.has_transient_layer() {
+            self.win.clear_hover_tooltip();
+        } else if had_transient_layer {
+            self.win.ui.focused_action = None;
+            self.schedule_focus_restore_if_idle();
+        }
     }
 
     fn dispatch_inner(&mut self, action: UiAction) {
@@ -3537,7 +4854,57 @@ impl<'a> WindowContext<'a> {
             UiAction::CancelExtensionInstall => {
                 self.extension_action(ExtensionAction::CancelInstall)
             }
-            UiAction::ToggleExtension(id) => self.extension_action(ExtensionAction::Toggle(id)),
+            UiAction::ToggleExtension(id) => {
+                let was = self
+                    .win
+                    .ui
+                    .extensions
+                    .iter()
+                    .find(|e| e.manifest.id == id)
+                    .map(|e| e.enabled)
+                    .or_else(|| {
+                        self.win
+                            .ui
+                            .webextensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .map(|e| e.enabled)
+                    });
+                let tag = UiAction::ToggleExtension(id.clone()).anim_tag();
+                self.extension_action(ExtensionAction::Toggle(id.clone()));
+                let now_on = self
+                    .win
+                    .ui
+                    .extensions
+                    .iter()
+                    .find(|e| e.manifest.id == id)
+                    .map(|e| e.enabled)
+                    .or_else(|| {
+                        self.win
+                            .ui
+                            .webextensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .map(|e| e.enabled)
+                    });
+                if let (Some(prev_on), Some(next_on)) = (was, now_on) {
+                    if prev_on != next_on {
+                        let from = self
+                            .win
+                            .motion
+                            .value_or(AnimKey::Toggle(tag), if prev_on { 1.0 } else { 0.0 });
+                        self.win.motion.start_ease_in_out(
+                            AnimKey::Toggle(tag),
+                            from,
+                            if next_on { 1.0 } else { 0.0 },
+                            MotionDuration::FAST,
+                            Instant::now(),
+                            self.win.reduced_motion,
+                        );
+                        self.win.motion.sync_snapshot(&mut self.win.ui.motion);
+                    }
+                }
+            }
             UiAction::RequestRemoveExtension(id) => {
                 self.extension_action(ExtensionAction::RequestRemove(id))
             }
@@ -3785,7 +5152,14 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenUrl(url) | UiAction::OpenBookmark { url, .. } => {
                 self.navigate_active(&url)
             }
-            UiAction::OpenAddShortcut => self.win.ui.open_add_shortcut(),
+            UiAction::OpenAddShortcut => {
+                self.win.ui.open_add_shortcut();
+                self.win.ui.focused_action = self
+                    .win
+                    .ui
+                    .keyboard_focus_visible
+                    .then_some(UiAction::FocusAddShortcutTitle);
+            }
             UiAction::SubmitAddShortcut => {
                 let (t, u) = (
                     self.win.ui.add_shortcut_title.clone(),
@@ -3794,10 +5168,10 @@ impl<'a> WindowContext<'a> {
                 if self.win.browser.add_shortcut(&t, &u).is_some() {
                     self.save_shortcuts();
                     self.win.ui.close_add_shortcut();
-                    self.show_toast("Raccourci ajouté");
+                    self.show_success_toast("Raccourci ajouté");
                 } else {
                     let valid = matches!(classify_input(&u), InputIntent::DirectUrl(_));
-                    self.show_toast(if valid {
+                    self.show_warning_toast(if valid {
                         "Ce raccourci existe déjà"
                     } else {
                         "Saisissez une adresse Web valide"
@@ -3810,7 +5184,7 @@ impl<'a> WindowContext<'a> {
             UiAction::RemoveShortcut(id) => {
                 if self.win.browser.remove_shortcut(&id) {
                     self.save_shortcuts();
-                    self.show_toast("Raccourci supprimé");
+                    self.show_success_toast("Raccourci supprimé");
                 }
             }
             UiAction::ToggleLayout => {
@@ -3942,7 +5316,8 @@ impl<'a> WindowContext<'a> {
                     }
                 }
                 self.win.ui.load_progress = 0.0;
-                self.win.load_started_at = None;
+                self.win.ui.load_progress_alpha = 1.0;
+                self.win.load_tracker.reset();
             }
             UiAction::StartWindowDrag => {
                 let _ = self.win.window.drag_window();
@@ -3952,6 +5327,10 @@ impl<'a> WindowContext<'a> {
                     self.save_bookmark_popover();
                 } else {
                     self.open_bookmark_popover(now);
+                    if self.win.ui.bookmark_popover.is_some() && self.win.ui.keyboard_focus_visible
+                    {
+                        self.win.ui.focused_action = Some(UiAction::FocusBookmarkPopoverTitle);
+                    }
                 }
             }
             UiAction::ToggleBookmark => {
@@ -3959,14 +5338,23 @@ impl<'a> WindowContext<'a> {
                     if let Some(tab) = self.win.browser.active_tab_meta() {
                         let result = self.shared.storage.remove_bookmark_by_url(&tab.url);
                         if self.bookmark_result(result) {
-                            self.show_toast("Favori supprimé");
+                            self.show_success_toast("Favori supprimé");
                         }
                     }
                 } else {
                     self.open_bookmark_popover(now);
+                    if self.win.ui.bookmark_popover.is_some() && self.win.ui.keyboard_focus_visible
+                    {
+                        self.win.ui.focused_action = Some(UiAction::FocusBookmarkPopoverTitle);
+                    }
                 }
             }
-            UiAction::OpenEditBookmarkPopover(id) => self.open_edit_bookmark_popover(id),
+            UiAction::OpenEditBookmarkPopover(id) => {
+                self.open_edit_bookmark_popover(id);
+                if self.win.ui.bookmark_popover.is_some() && self.win.ui.keyboard_focus_visible {
+                    self.win.ui.focused_action = Some(UiAction::FocusBookmarkPopoverTitle);
+                }
+            }
             UiAction::OpenBookmarkRowMenu(id) => {
                 if let Some(bookmark) = self.shared.bookmarks.iter().find(|b| b.id == id) {
                     self.open_context_menu(
@@ -3979,7 +5367,7 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.hovered_action = None;
                 let result = self.shared.storage.remove_bookmark(id);
                 if self.bookmark_result(result) {
-                    self.show_toast("Favori supprimé");
+                    self.show_success_toast("Favori supprimé");
                 }
             }
             UiAction::DeleteHistoryEntry(id) => {
@@ -3987,7 +5375,7 @@ impl<'a> WindowContext<'a> {
                     Ok(deleted) => self.shared.history_changed |= deleted,
                     Err(e) => {
                         tracing::warn!("suppression d’une entrée d’historique : {e}");
-                        self.show_toast("Impossible de modifier l’historique");
+                        self.show_error_toast("Impossible de modifier l’historique");
                     }
                 }
             }
@@ -4000,6 +5388,7 @@ impl<'a> WindowContext<'a> {
             UiAction::CancelConfirmation => {
                 self.win.confirmation_opened_at = None;
                 self.win.ui.close_confirmation();
+                self.schedule_focus_restore_if_idle();
             }
             UiAction::FocusHistorySearch => self.win.ui.history_search_focused = true,
             UiAction::SavePendingPassword => {
@@ -4018,11 +5407,11 @@ impl<'a> WindowContext<'a> {
                                     &p.password,
                                 );
                             }
-                            self.show_toast("Mot de passe enregistré");
+                            self.show_success_toast("Mot de passe enregistré");
                         }
                         Err(e) => {
                             tracing::warn!("enregistrement du mot de passe : {e}");
-                            self.show_toast("Impossible d’enregistrer le mot de passe");
+                            self.show_error_toast("Impossible d’enregistrer le mot de passe");
                         }
                     }
                 }
@@ -4062,11 +5451,11 @@ impl<'a> WindowContext<'a> {
                     .ok()
                     .flatten()
                     .is_some_and(|s| imagine_platform::write_clipboard_text(&s));
-                self.show_toast(if ok {
-                    "Mot de passe copié"
+                if ok {
+                    self.show_success_toast("Mot de passe copié");
                 } else {
-                    "Copie indisponible"
-                });
+                    self.show_error_toast("Copie indisponible");
+                }
             }
             UiAction::OpenAddPassword => {
                 let origin = self
@@ -4076,6 +5465,11 @@ impl<'a> WindowContext<'a> {
                     .map(|t| origin_of(&t.url))
                     .unwrap_or_default();
                 self.win.ui.open_add_password(&origin);
+                self.win.ui.focused_action = self
+                    .win
+                    .ui
+                    .keyboard_focus_visible
+                    .then_some(UiAction::FocusAddPasswordField(0));
             }
             UiAction::CancelAddPassword => self.win.ui.close_add_password(),
             UiAction::FocusAddPasswordField(f) => self.win.ui.add_password_field = f.min(2),
@@ -4093,12 +5487,12 @@ impl<'a> WindowContext<'a> {
                             let _ = imagine_platform::os_vault_save(&origin, &user, &secret);
                         }
                         self.win.ui.close_add_password();
-                        self.show_toast("Mot de passe enregistré");
+                        self.show_success_toast("Mot de passe enregistré");
                     }
                     Err(e) => {
                         tracing::warn!("ajout du mot de passe : {e}");
                         self.win.ui.add_password_secret = secret;
-                        self.show_toast("Site, identifiant et mot de passe requis");
+                        self.show_warning_toast("Site, identifiant et mot de passe requis");
                     }
                 }
             }
@@ -4109,6 +5503,11 @@ impl<'a> WindowContext<'a> {
                 _ if self.shared.tabs.active_is_webview(&self.win.browser) => {
                     self.leave_fullscreen(true);
                     self.win.ui.open_find();
+                    self.win.ui.focused_action = self
+                        .win
+                        .ui
+                        .keyboard_focus_visible
+                        .then_some(UiAction::OpenFindInPage);
                     self.win.focus_chrome_pending = true;
                 }
                 _ => {}
@@ -4174,7 +5573,11 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::CopyText(s) => {
                 let ok = imagine_platform::write_clipboard_text(&s);
-                self.show_toast(if ok { "Copié" } else { "Copie indisponible" });
+                if ok {
+                    self.show_success_toast("Copié");
+                } else {
+                    self.show_error_toast("Copie indisponible");
+                }
             }
             UiAction::PasteIntoOmnibox => {
                 let text = imagine_platform::read_clipboard_text()
@@ -4188,7 +5591,7 @@ impl<'a> WindowContext<'a> {
                 let text = imagine_platform::read_clipboard_text().unwrap_or_default();
                 let text = text.trim().replace(['\r', '\n'], " ");
                 if text.is_empty() {
-                    self.show_toast("Presse-papiers vide");
+                    self.show_warning_toast("Presse-papiers vide");
                 } else {
                     if let InputIntent::Search { query, .. } = classify_input(&text) {
                         self.record_omnibox_search(&query);
@@ -4203,7 +5606,7 @@ impl<'a> WindowContext<'a> {
                             .tabs
                             .with_active(&self.win.browser, |r| r.paste_text(&text));
                     }
-                    None => self.show_toast("Presse-papiers vide"),
+                    None => self.show_warning_toast("Presse-papiers vide"),
                 }
             }
             UiAction::ReplaceMisspelledWord(replacement) => {
@@ -4221,7 +5624,7 @@ impl<'a> WindowContext<'a> {
                         self.shared.reload_bookmarks();
                         self.finish_import(rep);
                     }
-                    None => self.show_toast("Navigateur introuvable"),
+                    None => self.show_warning_toast("Navigateur introuvable"),
                 }
             }
             UiAction::OpenGooglePasswordManager => {
@@ -4235,7 +5638,7 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenOnboarding => {
                 if let Err(e) = self.open_onboarding() {
                     tracing::warn!("chargement de l’assistant : {e}");
-                    self.show_toast("Impossible d’ouvrir l’assistant de bienvenue");
+                    self.show_error_toast("Impossible d’ouvrir l’assistant de bienvenue");
                 }
             }
             UiAction::OnboardingNext | UiAction::OnboardingBack | UiAction::OnboardingSkip => {
@@ -4249,6 +5652,7 @@ impl<'a> WindowContext<'a> {
             }
             UiAction::OnboardingRunImport => self.run_onboarding_import(now),
             UiAction::OnboardingFinish => self.finish_onboarding(),
+            UiAction::OnboardingDismiss => self.dismiss_onboarding(),
             UiAction::RequestDefaultBrowser => self.request_default_browser(),
             UiAction::ToggleLaunchAtLogin => self.toggle_launch_at_login(),
             UiAction::ToggleOsKeychainSync => {
@@ -4289,7 +5693,7 @@ impl<'a> WindowContext<'a> {
                         .tabs
                         .with_active(browser, |r| r.toggle_devtools().map(|_| ()));
                 } else {
-                    self.show_toast(
+                    self.show_warning_toast(
                         "Ouvrez une page Web pour utiliser les outils de développement",
                     );
                 }
@@ -4307,9 +5711,9 @@ impl<'a> WindowContext<'a> {
                 {
                     if self.win.browser.add_shortcut(&title, &url).is_some() {
                         self.save_shortcuts();
-                        self.show_toast("Raccourci ajouté à la page Nouvel onglet");
+                        self.show_success_toast("Raccourci ajouté à la page Nouvel onglet");
                     } else {
-                        self.show_toast("Ce raccourci existe déjà");
+                        self.show_warning_toast("Ce raccourci existe déjà");
                     }
                 }
             }
@@ -4432,6 +5836,11 @@ impl<'a> WindowContext<'a> {
                 self.win.ui.add_bookmark_title.clear();
                 self.win.ui.add_bookmark_url.clear();
                 self.win.ui.add_bookmark_field = 0;
+                self.win.ui.focused_action = self
+                    .win
+                    .ui
+                    .keyboard_focus_visible
+                    .then_some(UiAction::FocusAddBookmarkField(0));
             }
             UiAction::CancelAddBookmarkModal => self.win.ui.add_bookmark_modal_open = false,
             UiAction::FocusAddBookmarkField(field) => self.win.ui.add_bookmark_field = field.min(1),
@@ -4439,9 +5848,68 @@ impl<'a> WindowContext<'a> {
             UiAction::OpenNewFolderModal => {
                 self.win.ui.new_folder_modal_open = true;
                 self.win.ui.new_folder_name.clear();
+                self.win.ui.focused_action = self
+                    .win
+                    .ui
+                    .keyboard_focus_visible
+                    .then_some(UiAction::FocusNewFolderField);
             }
             UiAction::CancelNewFolderModal => self.win.ui.new_folder_modal_open = false,
             UiAction::SubmitNewFolderModal => self.submit_new_folder(now),
+            UiAction::FocusBookmarkPopoverTitle | UiAction::FocusNewFolderField => {}
+            UiAction::OpenDownload(id) => {
+                if let Some(path) = self
+                    .shared
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id && d.status == DownloadStatus::Completed)
+                    .map(|d| d.path.clone())
+                {
+                    if let Err(e) = imagine_platform::open_file(&path) {
+                        tracing::warn!("ouverture du téléchargement : {e}");
+                        self.show_error_toast("Fichier introuvable ou impossible à ouvrir");
+                    }
+                }
+            }
+            UiAction::OpenDownloadFolder(id) => {
+                if let Some(path) = self
+                    .shared
+                    .downloads
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.path.clone())
+                {
+                    if let Err(e) = imagine_platform::reveal_in_folder(&path) {
+                        tracing::warn!("affichage du fichier dans le dossier : {e}");
+                        self.show_error_toast("Impossible d’afficher le fichier dans le dossier");
+                    }
+                }
+            }
+            UiAction::RetryDownload(id) => {
+                let url = self
+                    .shared
+                    .downloads
+                    .iter()
+                    .find(|d| {
+                        d.id == id
+                            && matches!(
+                                d.status,
+                                DownloadStatus::Failed(_) | DownloadStatus::Cancelled
+                            )
+                            && (d.url.starts_with("https://") || d.url.starts_with("http://"))
+                    })
+                    .map(|d| d.url.clone());
+                if let Some(url) = url {
+                    self.open_url_in_new_tab(&url, now);
+                    self.show_toast("Nouvelle tentative de téléchargement");
+                }
+            }
+            UiAction::RemoveDownload(id) => {
+                self.shared.downloads.retain(|d| d.id != id);
+                if self.win.ui.focused_action == Some(UiAction::RemoveDownload(id)) {
+                    self.win.ui.focused_action = None;
+                }
+            }
             UiAction::OpenBookmarkFolderInManager(id) => {
                 self.dispatch_inner(UiAction::OpenInternalPage(InternalPage::Bookmarks));
                 self.select_bookmark_folder(id);
@@ -4464,7 +5932,7 @@ impl<'a> WindowContext<'a> {
                     pinned,
                     true,
                     now,
-                    prefers_reduced_motion(),
+                    self.win.reduced_motion,
                 );
                 self.dispatch_inner(UiAction::OpenOmnibox);
             }
@@ -4529,7 +5997,7 @@ impl<'a> WindowContext<'a> {
         if self.shared.tabs.with_active(&self.win.browser, |r| {
             r.autofill_credentials(&account.username, &secret)
         }) {
-            self.show_toast("Identifiants remplis");
+            self.show_success_toast("Identifiants remplis");
         }
     }
 
@@ -4538,7 +6006,8 @@ impl<'a> WindowContext<'a> {
     /// Mémorise le rapport, rafraîchit les compteurs et affiche un toast récapitulatif.
     fn finish_import(&mut self, rep: ImportReport) {
         self.shared.imported_cookies_count = self.shared.storage.count_imported_cookies();
-        self.show_toast(format!(
+        let total = rep.history_imported + rep.bookmarks_imported + rep.passwords_imported;
+        let msg = format!(
             "Import {} : {}, {}, {}",
             rep.source_label,
             counted(
@@ -4548,7 +6017,12 @@ impl<'a> WindowContext<'a> {
             ),
             counted(rep.bookmarks_imported, "favori", "favoris"),
             counted(rep.passwords_imported, "mot de passe", "mots de passe"),
-        ));
+        );
+        if total > 0 {
+            self.show_success_toast(msg);
+        } else {
+            self.show_toast(msg);
+        }
         self.shared.last_import_report = Some(rep);
     }
 
@@ -4557,7 +6031,7 @@ impl<'a> WindowContext<'a> {
             Ok(contents) => contents,
             Err(e) => {
                 tracing::warn!("lecture du fichier d’import : {e}");
-                self.show_toast("Lecture du fichier impossible");
+                self.show_error_toast("Lecture du fichier impossible");
                 None
             }
         }
@@ -4577,11 +6051,16 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: 0,
                     warnings: Vec::new(),
                 });
-                self.show_toast(counted(n, "mot de passe importé", "mots de passe importés"));
+                let msg = counted(n, "mot de passe importé", "mots de passe importés");
+                if n > 0 {
+                    self.show_success_toast(msg);
+                } else {
+                    self.show_toast(msg);
+                }
             }
             Err(e) => {
                 tracing::warn!("import CSV : {e}");
-                self.show_toast("CSV invalide : import impossible");
+                self.show_error_toast("CSV invalide : import impossible");
             }
         }
     }
@@ -4601,11 +6080,16 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: n,
                     warnings: Vec::new(),
                 });
-                self.show_toast(counted(n, "cookie importé", "cookies importés"));
+                let msg = counted(n, "cookie importé", "cookies importés");
+                if n > 0 {
+                    self.show_success_toast(msg);
+                } else {
+                    self.show_toast(msg);
+                }
             }
             Err(e) => {
                 tracing::warn!("import cookies : {e}");
-                self.show_toast("Fichier de cookies invalide");
+                self.show_error_toast("Fichier de cookies invalide");
             }
         }
     }
@@ -4621,7 +6105,7 @@ impl<'a> WindowContext<'a> {
             .unwrap_or_default();
         let origin = origin_of(&url);
         if origin.is_empty() {
-            self.show_toast("Ouvrez d’abord un site Web");
+            self.show_warning_toast("Ouvrez d’abord un site Web");
             return;
         }
         match imagine_platform::os_vault_lookup(&url) {
@@ -4637,12 +6121,12 @@ impl<'a> WindowContext<'a> {
                 self.shared.tabs.with_active(&self.win.browser, |r| {
                     r.autofill_credentials(&user, &secret)
                 });
-                self.show_toast(format!("Rempli depuis {name}"));
+                self.show_success_toast(format!("Rempli depuis {name}"));
             }
-            Ok(_) => self.show_toast(format!("Aucun identifiant trouvé dans {name}")),
+            Ok(_) => self.show_warning_toast(format!("Aucun identifiant trouvé dans {name}")),
             Err(e) => {
                 tracing::warn!("{name} : {e}");
-                self.show_toast(format!("{name} indisponible"));
+                self.show_error_toast(format!("{name} indisponible"));
             }
         }
     }
@@ -4651,7 +6135,9 @@ impl<'a> WindowContext<'a> {
         let name = imagine_platform::os_vault_name();
         match imagine_platform::os_vault_list_all() {
             Ok(list) if list.is_empty() => {
-                self.show_toast("Utilisez « Clé » sur un site ou l’import CSV Apple Passwords");
+                self.show_warning_toast(
+                    "Utilisez « Clé » sur un site ou l’import CSV Apple Passwords",
+                );
             }
             Ok(list) => {
                 let n = list
@@ -4674,14 +6160,19 @@ impl<'a> WindowContext<'a> {
                     cookies_imported: 0,
                     warnings: Vec::new(),
                 });
-                self.show_toast(format!(
+                let msg = format!(
                     "{} depuis {name}",
                     counted(n, "mot de passe importé", "mots de passe importés")
-                ));
+                );
+                if n > 0 {
+                    self.show_success_toast(msg);
+                } else {
+                    self.show_toast(msg);
+                }
             }
             Err(e) => {
                 tracing::warn!("{name} : {e}");
-                self.show_toast(format!("{name} indisponible"));
+                self.show_error_toast(format!("{name} indisponible"));
             }
         }
     }
@@ -4782,7 +6273,6 @@ impl<'a> WindowContext<'a> {
             self.stop_current_pip();
         }
         self.win.sync_video_presence();
-        self.win.ui.reduce_transparency = prefers_reduced_transparency();
         let size = self.win.window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
@@ -4841,7 +6331,24 @@ impl<'a> WindowContext<'a> {
             && (tab_drag_overlay
                 || self.win.ui.bookmark_drag.is_some()
                 || self.win.ui.split_dragging_divider.is_some());
-        let overlay_requested = wants_overlay || drag_overlay;
+        let tooltip_active = (self.win.ui.hover_tooltip_visible
+            && self
+                .win
+                .ui
+                .hovered_action
+                .as_ref()
+                .is_some_and(|a| action_tooltip_label(a).is_some()))
+            || (self.win.ui.keyboard_focus_visible
+                && self
+                    .win
+                    .ui
+                    .focused_action
+                    .as_ref()
+                    .is_some_and(|a| action_tooltip_label(a).is_some()));
+        let passive_overlay = !onboarding
+            && !self.win.ui.content_fullscreen
+            && (self.win.ui.toast.is_some() || tooltip_active);
+        let overlay_requested = wants_overlay || drag_overlay || passive_overlay;
         if self.win.bookmark_animation_active() {
             self.win.advance_bookmark_animation(Duration::ZERO);
         }
@@ -4857,7 +6364,7 @@ impl<'a> WindowContext<'a> {
                 self.win.browser.settings.compact_tabs_pinned,
                 wants_overlay,
                 Instant::now(),
-                prefers_reduced_motion(),
+                self.win.reduced_motion,
             );
         }
 
@@ -4911,8 +6418,10 @@ impl<'a> WindowContext<'a> {
                 }
             }
         }
-        let reduce_motion = prefers_reduced_motion();
+        let reduce_motion = self.win.reduced_motion;
         let now = Instant::now();
+        self.win.observe_motion_transitions(now);
+        self.win.step_motion(now);
         if self.win.split_transition.is_some() {
             self.win.split_anim.cancel(&mut self.win.ui);
         } else {
@@ -4980,6 +6489,7 @@ impl<'a> WindowContext<'a> {
                 );
             }
         }
+        self.resolve_focus_restore(&out, onboarding, active_is_webview);
         if use_window {
             let was_opaque = self.win.overlay_opaque;
             let mut ok = out.overlay_rect.is_some_and(|rect| {
@@ -5062,8 +6572,11 @@ impl<'a> WindowContext<'a> {
             out.content_rect,
             detached_pip,
         );
-        // En repli inline, la WebView native couvrirait les menus.
-        let hide = overlay_requested && (visible_has_webview || pip_target.is_some()) && inline;
+        // En repli inline, la WebView native couvrirait les menus. Un toast ou une infobulle passive
+        // ne doit jamais masquer une WebView.
+        let hide = (wants_overlay || drag_overlay)
+            && (visible_has_webview || pip_target.is_some())
+            && inline;
         if hide {
             pip_target = None;
         }
@@ -5088,6 +6601,7 @@ impl<'a> WindowContext<'a> {
             } else {
                 single.as_slice()
             };
+            let chrome_holds_focus = self.win.chrome_holds_focus();
             self.created_webview = self.shared.tabs.sync_visible(
                 &mut self.win.browser,
                 &self.win.window,
@@ -5096,19 +6610,14 @@ impl<'a> WindowContext<'a> {
                 pip_target,
                 detached_pip,
                 hide,
+                chrome_holds_focus,
                 self.win.is_private,
             );
         }
         // `set_bounds` sur la WebView peut lui redonner le focus : on le reprend après coup.
         if self.win.focus_chrome_pending {
             self.win.focus_chrome_pending = false;
-            if self.win.ui.find_open
-                || self.win.ui.omnibox_open
-                || self.win.ui.menu_open
-                || self.win.ui.bookmark_popover.is_some()
-                || self.win.ui.pending_confirmation.is_some()
-                || !active_is_webview
-            {
+            if self.win.chrome_holds_focus() || !active_is_webview {
                 imagine_platform::focus_chrome(&self.win.window);
             }
         }
@@ -5236,21 +6745,13 @@ impl<'a> WindowContext<'a> {
                 tracing::warn!("rendu overlay : {e}");
             }
         }
-        if let Some(panel) = out.customize_panel_rect {
-            self.win.ui.customize_scroll_y = self
-                .win
-                .ui
-                .customize_scroll_y
-                .clamp(0.0, imagine_ui::customize::customize_scroll_limit(panel));
-        }
-        if !onboarding
-            && self.active_page() == Some(InternalPage::Settings)
-            && !self.win.ui.content_fullscreen
-        {
-            self.win.ui.page_scroll_y = self.win.ui.page_scroll_y.clamp(
-                0.0,
-                imagine_ui::pages::settings_scroll_limit(out.content_rect),
-            );
+        // L'image dessine déjà un défilement borné : seules les valeurs mémorisées sont à corriger,
+        // après un redimensionnement ou un filtrage.
+        for (view, y) in scroll_corrections(&out, &self.win.browser, &self.win.ui) {
+            match (view, self.win.browser.active_tab) {
+                (ScrollView::Reader, Some(tab)) => self.store_reader_scroll(tab, y),
+                _ => _ = set_scroll_offset(&mut self.win.ui, view, y),
+            }
         }
         // Seule la géométrie interactive est relue. Libère aussi la capacité des listes.
         out.main_list = Default::default();
@@ -5259,10 +6760,7 @@ impl<'a> WindowContext<'a> {
         self.win.frame_tab = self.win.browser.active_tab;
         self.win.tab_drop_content = out.tab_drop_content;
         self.win.last_frame = Some(out);
-        if self.win.bookmark_animation_active()
-            || self.win.compact.is_animating()
-            || self.win.split_anim.is_animating()
-        {
+        if self.win.has_active_animations() {
             // Le rendu VSync cadence l'animation même si le réveil de la boucle est tardif.
             self.win.window.request_redraw();
         }
@@ -5462,10 +6960,11 @@ impl<'a> WindowContext<'a> {
                     o.clip_panels = panels;
                 }
             }
-            #[cfg(not(target_os = "windows"))]
-            if o.pointer_passthrough != pointer_passthrough {
-                let _ = o.window.set_cursor_hittest(!pointer_passthrough);
-                o.pointer_passthrough = pointer_passthrough;
+            if let Some(passthrough) =
+                passthrough_change(o.pointer_passthrough, pointer_passthrough)
+            {
+                apply_overlay_pointer_passthrough(&o.window, passthrough);
+                o.pointer_passthrough = passthrough;
             }
             o.scale = scale;
             if o.pos != pos {
@@ -5507,11 +7006,10 @@ impl<'a> WindowContext<'a> {
             }
         };
         attach_overlay_window(&self.win.window, &win);
-        // Win32 conserve la capture de souris du parent pendant ces gestes. Changer
-        // le hit-test via winit modifierait le style de la surface de composition.
-        #[cfg(not(target_os = "windows"))]
-        if pointer_passthrough {
-            let _ = win.set_cursor_hittest(false);
+        // Une fenêtre neuve capte la souris : une infobulle ou un aperçu de dépôt avalerait
+        // sinon le clic destiné au contrôle qu'il recouvre.
+        if let Some(passthrough) = passthrough_change(false, pointer_passthrough) {
+            apply_overlay_pointer_passthrough(&win, passthrough);
         }
         match self.shared.gpu.create_surface(Arc::clone(&win), true) {
             Ok(surface) => {
@@ -5529,7 +7027,6 @@ impl<'a> WindowContext<'a> {
                     pos,
                     scale,
                     clip_panels: panels,
-                    #[cfg(not(target_os = "windows"))]
                     pointer_passthrough,
                 });
                 if !pointer_passthrough {
@@ -5692,6 +7189,19 @@ fn pip_target(
     (default.width > 0.0).then_some((tab, ui.pip_custom_rect.unwrap_or(default)))
 }
 
+/// Changement à appliquer pour qu'un overlay passif laisse passer la souris, sur toute plateforme.
+fn passthrough_change(applied: bool, wanted: bool) -> Option<bool> {
+    (applied != wanted).then_some(wanted)
+}
+
+fn apply_overlay_pointer_passthrough(window: &Window, passthrough: bool) {
+    // winit ajouterait `WS_EX_LAYERED`, incompatible avec la surface DirectComposition.
+    #[cfg(target_os = "windows")]
+    imagine_platform::set_overlay_click_through(window, passthrough);
+    #[cfg(not(target_os = "windows"))]
+    let _ = window.set_cursor_hittest(!passthrough);
+}
+
 fn tab_drag_overlay_active(drag_overlays_allowed: bool, ui: &UiState) -> bool {
     drag_overlays_allowed
         && (ui.split_drop_edge.is_some()
@@ -5726,13 +7236,9 @@ impl WinState {
         self.refresh_compact_idle_inputs();
         let pinned = self.browser.settings.compact_tabs_pinned;
         let overlay_open = self.wants_overlay();
-        self.dirty |= self.compact.on_activity(
-            &mut self.ui,
-            pinned,
-            overlay_open,
-            now,
-            prefers_reduced_motion(),
-        );
+        self.dirty |=
+            self.compact
+                .on_activity(&mut self.ui, pinned, overlay_open, now, self.reduced_motion);
     }
 
     fn tick_compact(&mut self, now: Instant) -> CompactTickOutput {
@@ -5744,7 +7250,7 @@ impl WinState {
         let reveal_mode = self.tabs_reveal_mode();
         let pinned = self.tabs_reveal_pinned();
         let overlay_open = self.tabs_reveal_overlay_open();
-        let reduce_motion = prefers_reduced_motion();
+        let reduce_motion = self.reduced_motion;
         if Self::classic_omnibox_blocks_tab_reveal(&self.ui, reveal_mode && !compact_mode)
             && self.compact.needs_cursor_tracking(&self.ui, pinned)
         {
@@ -5814,7 +7320,7 @@ impl WinState {
     fn sync_window_buttons(&mut self, compact_active: bool, tabs_visible: bool) {
         let desired = !compact_active || tabs_visible;
         if let Some(visible) = self.compact.take_window_buttons_update(desired) {
-            let animate = compact_active && !prefers_reduced_motion();
+            let animate = compact_active && !self.reduced_motion;
             set_window_buttons_visible(&self.window, visible, animate);
         }
     }
@@ -5908,7 +7414,7 @@ impl WinState {
         self.resize_edge_hover &= reveal_mode && !compact_active;
         let pinned = self.tabs_reveal_pinned();
         let overlay_open = self.tabs_reveal_overlay_open();
-        let reduce_motion = prefers_reduced_motion();
+        let reduce_motion = self.reduced_motion;
         self.compact.on_layout_changed(
             &mut self.ui,
             reveal_mode,
@@ -5969,14 +7475,240 @@ impl WinState {
         )
     }
 
+    fn refresh_accessibility_preferences(&mut self) -> bool {
+        let motion = prefers_reduced_motion();
+        let transparency = prefers_reduced_transparency();
+        let changed = self.reduced_motion != motion || self.ui.reduce_transparency != transparency;
+        self.reduced_motion = motion;
+        self.ui.reduce_transparency = transparency;
+        changed
+    }
+
+    fn observe_motion_transitions(&mut self, now: Instant) {
+        let next = MotionChannels::from_state(&self.browser, &self.ui);
+        let prev = self.motion_channels;
+        if next.menu_state != prev.menu_state {
+            if next.menu_state.is_some() {
+                self.motion.start(
+                    AnimKey::MainMenu,
+                    0.0,
+                    1.0,
+                    MotionDuration::FAST,
+                    now,
+                    self.reduced_motion,
+                );
+            } else {
+                self.motion.cancel(AnimKey::MainMenu);
+            }
+        }
+        if next.omnibox_open != prev.omnibox_open {
+            if next.omnibox_open {
+                self.motion.start(
+                    AnimKey::Omnibox,
+                    0.0,
+                    1.0,
+                    MotionDuration::FAST,
+                    now,
+                    self.reduced_motion,
+                );
+            } else {
+                self.motion.cancel(AnimKey::Omnibox);
+            }
+        }
+        if next.dialog_open != prev.dialog_open {
+            if next.dialog_open {
+                self.motion.start(
+                    AnimKey::Dialog,
+                    0.0,
+                    1.0,
+                    MotionDuration::NORMAL,
+                    now,
+                    self.reduced_motion,
+                );
+            } else {
+                self.motion.cancel(AnimKey::Dialog);
+            }
+        }
+        if next.toast_open != prev.toast_open && !next.toast_open {
+            self.motion.cancel(AnimKey::Toast);
+        } else if next.toast_open && !prev.toast_open {
+            self.motion.start(
+                AnimKey::Toast,
+                0.0,
+                1.0,
+                MotionDuration::FAST,
+                now,
+                self.reduced_motion,
+            );
+        }
+        if next.find_open != prev.find_open {
+            if next.find_open {
+                self.motion.start(
+                    AnimKey::FindBar,
+                    0.0,
+                    1.0,
+                    MotionDuration::FAST,
+                    now,
+                    self.reduced_motion,
+                );
+            } else {
+                self.motion.cancel(AnimKey::FindBar);
+            }
+        }
+        if next.password_bar_open != prev.password_bar_open {
+            if next.password_bar_open {
+                self.motion.start(
+                    AnimKey::PasswordBar,
+                    0.0,
+                    1.0,
+                    MotionDuration::FAST,
+                    now,
+                    self.reduced_motion,
+                );
+            } else {
+                self.motion.cancel(AnimKey::PasswordBar);
+            }
+        }
+        if next.active_tab != prev.active_tab && prev.active_tab.is_some() {
+            self.motion.start_ease_in_out(
+                AnimKey::TabIndicator,
+                0.0,
+                1.0,
+                MotionDuration::NORMAL,
+                now,
+                self.reduced_motion,
+            );
+        }
+        if next.active_page != prev.active_page && prev.active_page.is_some() {
+            self.motion.start(
+                AnimKey::PageTransition,
+                0.0,
+                1.0,
+                MotionDuration::FAST,
+                now,
+                self.reduced_motion,
+            );
+        }
+        if next.toggle_bits != prev.toggle_bits {
+            for (bit, (on, action)) in toggle_states(&self.browser).into_iter().enumerate() {
+                let mask = 1_u16 << bit;
+                if (next.toggle_bits & mask) != (prev.toggle_bits & mask) {
+                    let tag = action.anim_tag();
+                    let from = self
+                        .motion
+                        .value_or(AnimKey::Toggle(tag), if on { 0.0 } else { 1.0 });
+                    self.motion.start_ease_in_out(
+                        AnimKey::Toggle(tag),
+                        from,
+                        if on { 1.0 } else { 0.0 },
+                        MotionDuration::FAST,
+                        now,
+                        self.reduced_motion,
+                    );
+                }
+            }
+        }
+        self.motion_channels = next;
+        self.motion.sync_snapshot(&mut self.ui.motion);
+    }
+
+    fn step_motion(&mut self, now: Instant) -> bool {
+        let dirty = self.motion.step(now, self.reduced_motion);
+        self.motion.sync_snapshot(&mut self.ui.motion);
+        dirty
+    }
+
+    fn has_active_animations(&self) -> bool {
+        self.bookmark_animation_active()
+            || self.compact.is_animating()
+            || self.split_anim.is_animating()
+            || self.motion.is_animating()
+            || self.pip_drag.is_some()
+            || self.load_tracker.is_fading(self.reduced_motion)
+    }
+
+    pub(super) fn has_transient_layer(&self) -> bool {
+        self.ui.menu_open
+            || self.ui.context_menu.is_some()
+            || self.ui.pending_confirmation.is_some()
+            || self.ui.omnibox_open
+            || self.ui.find_open
+            || self.ui.bookmark_popover.is_some()
+            || self.ui.open_bookmark_folder.is_some()
+            || self.ui.add_bookmark_modal_open
+            || self.ui.new_folder_modal_open
+            || self.ui.add_password_open
+            || self.ui.add_shortcut_open
+            || self.ui.extension_pending.is_some()
+            || self.ui.extension_pending_catalog.is_some()
+            || self.ui.webextension_pending.is_some()
+            || self.ui.extension_pending_remove.is_some()
+            || self.ui.password_picker_open
+            || self.ui.split_popover_open
+            || self.ui.split_pane_menu.is_some()
+            || self.ui.customize_open
+    }
+
+    pub(super) fn chrome_holds_focus(&self) -> bool {
+        self.focus_chrome_pending
+            || self.ui.onboarding.is_some()
+            || self.has_transient_layer()
+            || self.ui.settings_search_focused
+            || self.ui.bookmarks_search_focused
+            || self.ui.history_search_focused
+            || (self.ui.keyboard_focus_visible && self.ui.focused_action.is_some())
+    }
+
+    pub(super) fn capture_focus_origin(&mut self) {
+        if self.focus_origin.is_some() {
+            return;
+        }
+        if let Some(action) = self.ui.focused_action.clone() {
+            self.focus_origin = Some(FocusOrigin::Control {
+                action,
+                keyboard_visible: self.ui.keyboard_focus_visible,
+            });
+        } else if self
+            .browser
+            .active_tab_meta()
+            .is_some_and(|t| t.engine == EngineKind::WebView)
+        {
+            self.focus_origin = Some(FocusOrigin::WebView);
+        }
+    }
+
+    fn tooltip_hover_still_valid(&self) -> bool {
+        let Some(hovered) = &self.ui.hovered_action else {
+            return false;
+        };
+        if self.hover_tooltip_action.as_ref() != Some(hovered) {
+            return false;
+        }
+        !self.has_transient_layer()
+            && self.ui.onboarding.is_none()
+            && self.ui.pressed_action.is_none()
+            && action_tooltip_label(hovered).is_some()
+    }
+
+    fn clear_hover_tooltip(&mut self) {
+        self.hover_tooltip_deadline = None;
+        self.hover_tooltip_action = None;
+        if self.ui.hover_tooltip_visible {
+            self.ui.hover_tooltip_visible = false;
+            self.dirty = true;
+        }
+    }
+
     fn bookmark_animation_active(&self) -> bool {
-        self.ui.bookmark_drag.is_some() || !self.ui.bookmark_anim_offsets.is_empty()
+        bookmark_offsets_pending(&self.ui.bookmark_anim_offsets, &self.bookmark_anim_targets)
     }
 
     fn tick_bookmark_animation(&mut self) -> bool {
         if !self.bookmark_animation_active() {
             self.bookmark_anim_tick = None;
-            self.ui.bookmark_anim_surface = None;
+            if self.ui.bookmark_drag.is_none() {
+                self.ui.bookmark_anim_surface = None;
+            }
             return false;
         }
         let interval = self.frame_interval();
@@ -5988,7 +7720,7 @@ impl WinState {
         let now = Instant::now();
         let last = self.bookmark_anim_tick.get_or_insert(now);
         let elapsed = now - *last;
-        if elapsed.is_zero() || elapsed < interval {
+        if !self.reduced_motion && (elapsed.is_zero() || elapsed < interval) {
             return false;
         }
         *last = now;
@@ -5996,6 +7728,7 @@ impl WinState {
             &mut self.ui.bookmark_anim_offsets,
             &self.bookmark_anim_targets,
             elapsed.as_secs_f32(),
+            self.reduced_motion,
         );
         true
     }
@@ -6003,6 +7736,11 @@ impl WinState {
     fn cancel_bookmark_drag(&mut self) {
         if self.ui.bookmark_drag.take().is_some() {
             self.bookmark_anim_targets.clear();
+            if self.reduced_motion {
+                self.ui.bookmark_anim_offsets.clear();
+                self.ui.bookmark_anim_surface = None;
+                self.bookmark_anim_tick = None;
+            }
             self.dirty = true;
             self.window.request_redraw();
         }
@@ -6088,15 +7826,7 @@ impl WinState {
     }
 
     fn wants_overlay(&self) -> bool {
-        self.ui.omnibox_open
-            || self.ui.menu_open
-            || self.ui.context_menu.is_some()
-            || self.ui.bookmark_popover.is_some()
-            || self.ui.open_bookmark_folder.is_some()
-            || self.ui.password_picker_open
-            || self.ui.split_popover_open
-            || self.ui.split_pane_menu.is_some()
-            || self.ui.pending_confirmation.is_some()
+        ui_wants_overlay(&self.ui)
     }
 
     fn split_transition(&self, spawn: Option<Rect>) -> SplitTransition {
@@ -6145,10 +7875,13 @@ impl WinState {
     }
 
     fn close_popups(&mut self) {
+        self.dirty |= self.ui.cancel_press();
+        self.clear_hover_tooltip();
         if self.wants_overlay() {
             self.ui.close_omnibox();
             self.ui.close_all_menus();
             self.ui.hovered_action = None;
+            self.ui.focused_action = None;
             self.dirty = true;
         }
     }
@@ -7303,5 +9036,1004 @@ mod tests {
         assert_eq!(ui.main_menu_focus, None);
         assert_eq!(ui.main_menu_scroll_y, 0.0);
         assert_eq!(ui.main_submenu_scroll_y, 0.0);
+    }
+
+    #[test]
+    fn animations_converge_to_tick_idle_when_settled_or_reduced() {
+        let now = Instant::now();
+        let frame = Duration::from_millis(16);
+        let mut motion = MotionEngine::default();
+        let mut split = SplitAnimator::default();
+        let mut compact = CompactController::new(now);
+        let mut ui = UiState::default();
+
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, None, now),
+            TICK_IDLE
+        );
+
+        motion.start(
+            AnimKey::MainMenu,
+            0.0,
+            1.0,
+            MotionDuration::FAST,
+            now,
+            false,
+        );
+        assert!(motion.is_animating());
+        assert_eq!(
+            next_wakeup_delay(motion.is_animating(), false, false, frame, None, now),
+            frame
+        );
+        motion.step(now + MotionDuration::FAST, false);
+        assert!(!motion.is_animating());
+        assert_eq!(
+            next_wakeup_delay(motion.is_animating(), false, false, frame, None, now),
+            TICK_IDLE
+        );
+
+        let a = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let b = Rect {
+            x: 50.0,
+            y: 0.0,
+            width: 50.0,
+            height: 100.0,
+        };
+        split.start(&[(TabId(1), a)], &[(TabId(1), b)], None, now, false);
+        assert!(split.is_animating());
+        split.step(&mut ui, now + MotionDuration::NORMAL, false);
+        assert!(!split.is_animating());
+
+        compact.on_layout_changed(&mut ui, true, true, false, now, false);
+        assert!(compact.is_animating());
+        compact.tick(
+            &mut ui,
+            true,
+            true,
+            false,
+            &[],
+            now + crate::compact::ANIM_DURATION,
+            false,
+        );
+        assert!(!compact.is_animating());
+        let mut offsets = HashMap::new();
+        let targets = HashMap::from([(1_i64, (40.0, 0.0))]);
+        assert!(bookmark_offsets_pending(&offsets, &targets));
+        drag::advance_bookmark_offsets(&mut offsets, &targets, 0.016, true);
+        assert!(!bookmark_offsets_pending(&offsets, &targets));
+        assert_eq!(
+            next_wakeup_delay(
+                motion.is_animating()
+                    || split.is_animating()
+                    || compact.is_animating()
+                    || bookmark_offsets_pending(&offsets, &targets),
+                false,
+                false,
+                frame,
+                None,
+                now,
+            ),
+            TICK_IDLE
+        );
+    }
+
+    #[test]
+    fn click_on_release_triggers_same_action_cancels_outside_and_preserves_drags() {
+        for drag_action in [
+            UiAction::StartWindowDrag,
+            UiAction::StartSplitDividerDrag(0),
+            UiAction::DragChromeOpacitySlider,
+            UiAction::DragCurrentUrl,
+        ] {
+            assert_eq!(
+                classify_press_action(&drag_action, false, false, false),
+                PressDisposition::Immediate
+            );
+        }
+        assert_eq!(
+            classify_press_action(&UiAction::ActivateTab(TabId(1)), true, true, false),
+            PressDisposition::Immediate
+        );
+        assert_eq!(
+            classify_press_action(
+                &UiAction::OpenBookmark {
+                    id: 1,
+                    url: "https://exemple.fr".into(),
+                },
+                false,
+                false,
+                true,
+            ),
+            PressDisposition::Immediate
+        );
+        assert_eq!(
+            classify_press_action(&UiAction::Reload, false, false, false),
+            PressDisposition::Deferred
+        );
+
+        let mut ui = UiState::default();
+        ui.begin_press(UiAction::Reload);
+        assert_eq!(
+            handle_deferred_release(&mut ui, Some(UiAction::Reload), false),
+            (true, Some(UiAction::Reload))
+        );
+        assert_eq!(ui.pressed_action, None);
+
+        ui.begin_press(UiAction::Reload);
+        assert_eq!(
+            handle_deferred_release(&mut ui, Some(UiAction::GoBack), false),
+            (true, None)
+        );
+        assert_eq!(ui.pressed_action, None);
+
+        ui.begin_press(UiAction::Reload);
+        assert_eq!(handle_deferred_release(&mut ui, None, false), (true, None));
+        assert_eq!(ui.pressed_action, None);
+
+        // La garde anti-double-clic de 500 ms annule l'action au relâchement.
+        ui.begin_press(UiAction::ConfirmPendingAction);
+        assert_eq!(
+            handle_deferred_release(&mut ui, Some(UiAction::ConfirmPendingAction), true),
+            (true, None)
+        );
+        assert_eq!(ui.pressed_action, None);
+    }
+
+    #[test]
+    fn wakeup_delay_aligns_on_toast_and_tooltip_deadlines_without_active_polling() {
+        let now = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // Toast Info/Success (2,4 s) et Warning/Error (4,0 s) sans scrutation continue à 100 ms.
+        let toast_info_until = Some(now + TOAST_INFO_DURATION);
+        let toast_err_until = Some(now + TOAST_ALERT_DURATION);
+        assert_eq!(TOAST_INFO_DURATION, Duration::from_millis(2400));
+        assert_eq!(TOAST_ALERT_DURATION, Duration::from_millis(4000));
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, toast_info_until, now),
+            TICK_IDLE
+        );
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, toast_err_until, now),
+            TICK_IDLE
+        );
+        // Proche de l'échéance (< 500 ms), le réveil se cale exactement sur `toast_until`.
+        let near_expiry = Some(now + Duration::from_millis(120));
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, near_expiry, now),
+            Duration::from_millis(120)
+        );
+
+        // Survol stationnaire 500 ms pour l'infobulle, puis 0 FPS une fois affichée.
+        let tooltip_deadline = Some(now + TOOLTIP_HOVER_DELAY);
+        assert_eq!(TOOLTIP_HOVER_DELAY, Duration::from_millis(500));
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, tooltip_deadline, now),
+            Duration::from_millis(500)
+        );
+        let remaining_tooltip = Some(now + Duration::from_millis(180));
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, remaining_tooltip, now),
+            Duration::from_millis(180)
+        );
+        assert_eq!(
+            next_wakeup_delay(false, false, false, frame, None, now),
+            TICK_IDLE
+        );
+    }
+
+    #[test]
+    fn load_progress_tracker_respects_300ms_threshold_time_curve_and_fade_out() {
+        let t0 = Instant::now();
+        let mut tracker = LoadProgressTracker::default();
+        tracker.start(t0);
+
+        // Avant le seuil Fluent de 300 ms : barre masquée et réveil calé sur 300 ms.
+        let early = tracker.step(true, t0 + Duration::from_millis(200), false, 0.0, 1.0);
+        assert_eq!(early.progress, 0.0);
+        assert!(!early.loading_active);
+        assert_eq!(early.next_deadline, Some(t0 + LOAD_BAR_THRESHOLD));
+
+        // Si le chargement se termine avant 300 ms : aucun flash, retour immédiat à 0 FPS.
+        let fast_done = tracker.step(false, t0 + Duration::from_millis(220), false, 0.0, 1.0);
+        assert_eq!(fast_done.progress, 0.0);
+        assert!(!fast_done.animating);
+        assert!(!tracker.is_fading(false));
+
+        // Chargement réel >= 300 ms : progression asymptotique pilotée par le temps vers ~0,92.
+        tracker.start(t0);
+        let s1 = tracker.step(true, t0 + Duration::from_millis(300), false, 0.0, 1.0);
+        let s2 = tracker.step(
+            true,
+            t0 + Duration::from_millis(1200),
+            false,
+            s1.progress,
+            1.0,
+        );
+        let s3 = tracker.step(true, t0 + Duration::from_secs(6), false, s2.progress, 1.0);
+        assert!(s1.progress > 0.0 && s1.loading_active);
+        assert!(s2.progress > s1.progress);
+        assert!(s3.progress > s2.progress && s3.progress <= LOAD_BAR_CAP);
+
+        // Fin du chargement : atteint 1,0 puis fondu 140 ms avant retour à 0 FPS.
+        let finish_at = t0 + Duration::from_secs(6);
+        let start_done = tracker.step(false, finish_at, false, s3.progress, 1.0);
+        assert!(start_done.animating);
+        assert!(tracker.is_fading(false));
+
+        let mid_complete = tracker.step(
+            false,
+            finish_at + LOAD_BAR_COMPLETE_DURATION / 2,
+            false,
+            start_done.progress,
+            1.0,
+        );
+        assert!(mid_complete.progress > start_done.progress && mid_complete.progress < 1.0);
+        assert_eq!(mid_complete.alpha, 1.0);
+
+        let mid_fade = tracker.step(
+            false,
+            finish_at + LOAD_BAR_COMPLETE_DURATION + LOAD_BAR_FADE_DURATION / 2,
+            false,
+            1.0,
+            1.0,
+        );
+        assert_eq!(mid_fade.progress, 1.0);
+        assert!(mid_fade.alpha > 0.0 && mid_fade.alpha < 1.0);
+        assert!(mid_fade.animating);
+
+        let settled = tracker.step(
+            false,
+            finish_at
+                + LOAD_BAR_COMPLETE_DURATION
+                + LOAD_BAR_FADE_DURATION
+                + Duration::from_millis(5),
+            false,
+            1.0,
+            mid_fade.alpha,
+        );
+        assert_eq!(settled.progress, 0.0);
+        assert_eq!(settled.alpha, 1.0);
+        assert!(!settled.animating);
+        assert!(!tracker.is_fading(false));
+
+        // En mode reduced_motion : pas de ticks forcés ni d'animation de sortie.
+        tracker.start(t0);
+        let rm_active = tracker.step(true, t0 + Duration::from_millis(500), true, 0.0, 1.0);
+        assert!(rm_active.progress > 0.0);
+        assert!(!rm_active.loading_active);
+        let rm_done = tracker.step(
+            false,
+            t0 + Duration::from_millis(600),
+            true,
+            rm_active.progress,
+            1.0,
+        );
+        assert_eq!(rm_done.progress, 0.0);
+        assert!(!rm_done.animating);
+    }
+
+    #[test]
+    fn focus_origin_restores_control_or_webview_on_close() {
+        let mut b = BrowserState::new_with_defaults(0);
+        b.open_url_in_new_tab("https://exemple.test/", 1);
+        let ui = UiState::default();
+        let frame = build_frame(&RenderInput {
+            browser: &b,
+            ui: &ui,
+            theme: imagine_core::ResolvedTheme::Light,
+            chrome_translucent_effective: false,
+            platform: PlatformChrome::current(),
+            memory: imagine_platform::MemorySnapshot {
+                app_bytes: 0,
+                web_subprocesses_bytes: 0,
+                total_bytes: 0,
+                subprocess_count: 0,
+                pressure: imagine_core::MemoryPressure::Normal,
+                metric_name: "test",
+            },
+            reader_doc: None,
+            pane_reader_docs: &[],
+            pane_reader_scrolls: &[],
+            width: 1280.0,
+            height: 800.0,
+            resize_inset: 0.0,
+            inline_overlay: true,
+            overlay_opaque: false,
+            floating_separate_layer: false,
+            native_glass_active: false,
+            data: imagine_ui::PageData::default(),
+        });
+
+        assert_eq!(
+            decide_focus_restore(
+                FocusOrigin::Control {
+                    action: UiAction::ToggleMenu,
+                    keyboard_visible: true,
+                },
+                Some(&frame),
+                &ui,
+                true,
+            ),
+            FocusRestoreDecision::RestoreControl {
+                action: UiAction::ToggleMenu,
+                keyboard_visible: true,
+            }
+        );
+        assert_eq!(
+            decide_focus_restore(FocusOrigin::WebView, Some(&frame), &ui, true),
+            FocusRestoreDecision::RestoreWebView
+        );
+        // Contrôle disparu à la fermeture sur une page Web -> retour à la WebView.
+        assert_eq!(
+            decide_focus_restore(
+                FocusOrigin::Control {
+                    action: UiAction::OpenAddPassword,
+                    keyboard_visible: true,
+                },
+                Some(&frame),
+                &ui,
+                true,
+            ),
+            FocusRestoreDecision::RestoreWebView
+        );
+    }
+
+    #[test]
+    fn lot3_motion_channels_sizing_toggle_export_immediate_close_and_reduced_motion() {
+        assert_eq!(std::mem::size_of::<imagine_gpu::QuadInstance>(), 96);
+        assert!(std::mem::size_of::<MotionEngine>() <= 1024);
+
+        let now = Instant::now();
+        let mut engine = MotionEngine::default();
+        let toggle_key = UiAction::ToggleAdblock.anim_tag();
+        for (key, dur) in [
+            (AnimKey::MainMenu, MotionDuration::FAST),
+            (AnimKey::Omnibox, MotionDuration::FAST),
+            (AnimKey::Dialog, MotionDuration::NORMAL),
+            (AnimKey::FindBar, MotionDuration::FAST),
+            (AnimKey::PasswordBar, MotionDuration::FAST),
+            (AnimKey::PageTransition, MotionDuration::FAST),
+            (AnimKey::Toggle(toggle_key), MotionDuration::FAST),
+        ] {
+            engine.start(key, 0.0, 1.0, dur, now, false);
+        }
+        engine.start_ease_in_out(
+            AnimKey::TabIndicator,
+            0.0,
+            1.0,
+            MotionDuration::NORMAL,
+            now,
+            false,
+        );
+        assert!(engine.is_animating());
+
+        // Mi-course : toutes les animations actives avancent et le Toggle est exporté dans MotionSnapshot.
+        assert!(engine.step(now + Duration::from_millis(70), false));
+        let mut snap = imagine_ui::MotionSnapshot::default();
+        engine.sync_snapshot(&mut snap);
+        assert!(snap.main_menu > 0.0 && snap.main_menu < 1.0);
+        assert!(snap.omnibox > 0.0 && snap.omnibox < 1.0);
+        assert!(snap.dialog > 0.0 && snap.dialog < 1.0);
+        assert!(snap.find_bar > 0.0 && snap.find_bar < 1.0);
+        assert!(snap.password_bar > 0.0 && snap.password_bar < 1.0);
+        assert!(snap.page_transition > 0.0 && snap.page_transition < 1.0);
+        assert!(snap.tab_indicator > 0.0 && snap.tab_indicator < 1.0);
+        let t_val = snap.toggle_value(toggle_key, true);
+        assert!(t_val > 0.0 && t_val < 1.0);
+
+        // Fermeture immédiate de MainMenu et Omnibox : annule immédiatement ces canaux.
+        engine.cancel(AnimKey::MainMenu);
+        engine.cancel(AnimKey::Omnibox);
+        engine.sync_snapshot(&mut snap);
+        assert_eq!(snap.main_menu, 1.0);
+        assert_eq!(snap.omnibox, 1.0);
+
+        // Convergence complète à 0 FPS au repos (`is_animating() == false`).
+        engine.step(
+            now + MotionDuration::NORMAL + Duration::from_millis(5),
+            false,
+        );
+        assert!(!engine.is_animating());
+        engine.sync_snapshot(&mut snap);
+        assert_eq!(snap.dialog, 1.0);
+        assert_eq!(snap.tab_indicator, 1.0);
+        assert_eq!(snap.toggle_value(toggle_key, true), 1.0);
+
+        // Respect strict de reduced_motion == true : transition 0 ms, aucune animation en cours.
+        let mut rm = MotionEngine::default();
+        for key in [
+            AnimKey::MainMenu,
+            AnimKey::Omnibox,
+            AnimKey::Dialog,
+            AnimKey::FindBar,
+            AnimKey::PasswordBar,
+            AnimKey::PageTransition,
+            AnimKey::TabIndicator,
+            AnimKey::Toggle(toggle_key),
+        ] {
+            rm.start(key, 0.0, 1.0, MotionDuration::NORMAL, now, true);
+        }
+        assert!(!rm.is_animating());
+        rm.sync_snapshot(&mut snap);
+        assert_eq!(snap.tab_indicator, 1.0);
+        assert_eq!(snap.dialog, 1.0);
+        assert_eq!(snap.toggle_value(toggle_key, true), 1.0);
+    }
+
+    const SCROLL_TEST_SIZE: (f32, f32) = (900.0, 480.0);
+
+    fn scroll_history() -> Vec<HistoryEntry> {
+        (0..120)
+            .map(|i| HistoryEntry {
+                id: i,
+                url: format!("https://site-{i}.test/"),
+                title: format!("Page {i}"),
+                visit_count: 1,
+                last_visited_ms: 1_700_000_000_000 - i as u64 * 60_000,
+            })
+            .collect()
+    }
+
+    fn scroll_input<'a>(
+        browser: &'a BrowserState,
+        ui: &'a UiState,
+        data: imagine_ui::PageData<'a>,
+    ) -> RenderInput<'a> {
+        RenderInput {
+            browser,
+            ui,
+            theme: imagine_core::ResolvedTheme::Light,
+            chrome_translucent_effective: false,
+            platform: PlatformChrome::current(),
+            memory: MemorySnapshot {
+                app_bytes: 0,
+                web_subprocesses_bytes: 0,
+                total_bytes: 0,
+                subprocess_count: 0,
+                pressure: imagine_core::MemoryPressure::Normal,
+                metric_name: "test",
+            },
+            reader_doc: None,
+            pane_reader_docs: &[],
+            pane_reader_scrolls: &[],
+            width: SCROLL_TEST_SIZE.0,
+            height: SCROLL_TEST_SIZE.1,
+            resize_inset: 0.0,
+            inline_overlay: true,
+            overlay_opaque: false,
+            floating_separate_layer: false,
+            native_glass_active: false,
+            data,
+        }
+    }
+
+    fn browser_on(page: InternalPage) -> BrowserState {
+        let mut browser = BrowserState::new_with_defaults(0);
+        browser.settings.layout = LayoutMode::Horizontal;
+        browser.navigate_active(page.url(), 1);
+        browser
+    }
+
+    #[test]
+    fn passive_overlay_lets_the_pointer_through_on_every_platform() {
+        let browser = browser_on(InternalPage::NewTab);
+        let ui = UiState {
+            split_drop_edge: Some(SplitEdge::Right),
+            ..UiState::default()
+        };
+        let menu = UiState {
+            menu_open: true,
+            ..UiState::default()
+        };
+        for platform in [PlatformChrome::MacOs, PlatformChrome::Windows] {
+            let passthrough = |ui: &UiState| {
+                build_frame(&RenderInput {
+                    platform,
+                    inline_overlay: false,
+                    ..scroll_input(&browser, ui, imagine_ui::PageData::default())
+                })
+                .overlay_pointer_passthrough
+            };
+            // Fenêtre neuve : elle capte la souris tant que rien n'est appliqué.
+            assert_eq!(passthrough_change(false, passthrough(&ui)), Some(true));
+            assert_eq!(passthrough_change(false, passthrough(&menu)), None);
+            // Fenêtre réutilisée par une couche interactive : elle capte de nouveau les clics.
+            assert_eq!(passthrough_change(true, passthrough(&menu)), Some(false));
+            assert_eq!(passthrough_change(true, passthrough(&ui)), None);
+        }
+    }
+
+    #[test]
+    fn click_after_cursor_left_without_a_move_still_triggers_its_action() {
+        let mut ui = UiState::default();
+        assert!(!pointer_in_window(PointerSignal::Left));
+        // L'infobulle apparaît (`CursorLeft`), puis l'utilisateur clique sans bouger.
+        let inside = pointer_in_window(PointerSignal::Pressed);
+        ui.begin_press(UiAction::Reload);
+        let hit = release_hit(inside, || Some(UiAction::Reload));
+        assert_eq!(
+            handle_deferred_release(&mut ui, hit, false),
+            (true, Some(UiAction::Reload))
+        );
+
+        // Quitter la fenêtre bouton enfoncé annule toujours l'action.
+        ui.begin_press(UiAction::Reload);
+        let inside = pointer_in_window(PointerSignal::Left);
+        let hit = release_hit(inside, || Some(UiAction::Reload));
+        assert_eq!(handle_deferred_release(&mut ui, hit, false), (true, None));
+    }
+
+    #[test]
+    fn tab_reaches_controls_below_the_viewport_and_scrolls_them_into_view() {
+        let history = scroll_history();
+        let browser = browser_on(InternalPage::History);
+        let data = || imagine_ui::PageData {
+            history: &history,
+            ..imagine_ui::PageData::default()
+        };
+        let mut ui = UiState::default();
+        let last = UiAction::OpenUrl(history[119].url.clone());
+        let mut reached = false;
+        for _ in 0..400 {
+            let frame = build_frame(&scroll_input(&browser, &ui, data()));
+            let next = next_keyboard_focus(&frame, &browser, &ui, false).unwrap();
+            if let Some((view, y)) = next.reveal {
+                assert_eq!(view, ScrollView::Page);
+                assert!((0.0..=frame.page_max_scroll_y).contains(&y));
+                set_scroll_offset(&mut ui, view, y);
+            }
+            ui.focused_action = Some(next.action.clone());
+            let frame = build_frame(&scroll_input(&browser, &ui, data()));
+            if let Some(target) = frame
+                .page_focus_targets
+                .iter()
+                .find(|target| target.action == next.action)
+            {
+                let view = frame.page_scroll_viewport.unwrap();
+                assert!(
+                    target.rect.y >= view.y - 0.5
+                        && target.rect.y + target.rect.height <= view.y + view.height + 0.5,
+                    "{:?} hors de la vue",
+                    next.action
+                );
+            }
+            if next.action == last {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "la dernière ligne doit être atteinte par Tab");
+        assert!(ui.page_scroll_y > 0.0);
+
+        // Maj+Tab depuis le premier contrôle boucle sur la fin de la liste, hors écran.
+        let mut ui = UiState::default();
+        let frame = build_frame(&scroll_input(&browser, &ui, data()));
+        ui.focused_action = Some(frame.keyboard_targets(&ui)[0].action.clone());
+        let next = next_keyboard_focus(&frame, &browser, &ui, true).unwrap();
+        assert!(matches!(next.reveal, Some((ScrollView::Page, y)) if y > 0.0));
+        let target = frame.page_focus_targets.last().unwrap();
+        let view = frame.page_scroll_viewport.unwrap();
+        assert_eq!(next.action, target.action);
+        assert!(target.rect.y > view.y + 2.0 * view.height);
+        // Un contrôle hors écran peut aussi retrouver le focus à la fermeture d'une modale.
+        assert_eq!(
+            decide_focus_restore(
+                FocusOrigin::Control {
+                    action: target.action.clone(),
+                    keyboard_visible: true,
+                },
+                Some(&frame),
+                &ui,
+                false,
+            ),
+            FocusRestoreDecision::RestoreControl {
+                action: target.action.clone(),
+                keyboard_visible: true,
+            }
+        );
+    }
+
+    #[test]
+    fn wheel_never_scrolls_past_the_content() {
+        let history = scroll_history();
+        let downloads = (0..60)
+            .map(|id| DownloadItem {
+                id,
+                url: format!("https://site.test/{id}.pdf"),
+                filename: format!("{id}.pdf"),
+                path: format!("/tmp/{id}.pdf"),
+                status: DownloadStatus::Completed,
+                started_at_ms: 0,
+                received_bytes: 1,
+                total_bytes: 1,
+            })
+            .collect::<Vec<_>>();
+        let data = || imagine_ui::PageData {
+            history: &history,
+            downloads: &downloads,
+            ..imagine_ui::PageData::default()
+        };
+        let pointer = (450.0, 300.0);
+        for page in [
+            InternalPage::History,
+            InternalPage::Downloads,
+            InternalPage::Settings,
+        ] {
+            let browser = browser_on(page);
+            let mut ui = UiState::default();
+            let frame = build_frame(&scroll_input(&browser, &ui, data()));
+            let WheelTarget::Area(Some(area)) = wheel_target(&frame, &browser, pointer) else {
+                panic!("{page:?} doit défiler");
+            };
+            assert_eq!(area.view, ScrollView::Page);
+            assert!(area.max > 0.0 && area.max == frame.page_max_scroll_y);
+            for _ in 0..3 {
+                let y = area.scrolled_by(&ui, 1_000_000.0);
+                set_scroll_offset(&mut ui, area.view, y);
+                assert_eq!(ui.page_scroll_y, frame.page_max_scroll_y, "{page:?}");
+            }
+            // Pas de zone morte : le premier cran vers le haut agit aussitôt.
+            assert_eq!(area.scrolled_by(&ui, -10.0), area.max - 10.0);
+            assert_eq!(area.scrolled_by(&ui, -1_000_000.0), 0.0);
+        }
+
+        // Une page courte ne défile pas du tout.
+        let browser = browser_on(InternalPage::History);
+        let ui = UiState::default();
+        let empty = build_frame(&scroll_input(
+            &browser,
+            &ui,
+            imagine_ui::PageData::default(),
+        ));
+        match wheel_target(&empty, &browser, pointer) {
+            WheelTarget::Area(area) => {
+                assert_eq!(area.map_or(0.0, |area| area.scrolled_by(&ui, 500.0)), 0.0)
+            }
+            WheelTarget::InactivePane => panic!("aucun Split ouvert"),
+        }
+
+        let mut ui = UiState {
+            onboarding: Some(imagine_ui::OnboardingState::default()),
+            ..UiState::default()
+        };
+        let frame = build_frame(&RenderInput {
+            height: 320.0,
+            ..scroll_input(&browser, &ui, data())
+        });
+        let area = ScrollArea::onboarding(&frame).expect("zone défilante de l'assistant");
+        assert!(area.max > 0.0 && area.max == frame.onboarding_max_scroll_y);
+        let y = area.scrolled_by(&ui, 1_000_000.0);
+        assert!(set_scroll_offset(&mut ui, area.view, y));
+        assert_eq!(ui.onboarding.as_ref().unwrap().scroll_y, area.max);
+        assert_eq!(area.scrolled_by(&ui, -1_000_000.0), 0.0);
+    }
+
+    #[test]
+    fn wheel_and_scroll_keys_pick_the_panel_under_use() {
+        let history = scroll_history();
+        let browser = browser_on(InternalPage::History);
+        let data = || imagine_ui::PageData {
+            history: &history,
+            ..imagine_ui::PageData::default()
+        };
+        let mut ui = UiState {
+            customize_open: true,
+            ..UiState::default()
+        };
+        let frame = build_frame(&scroll_input(&browser, &ui, data()));
+        let panel = frame.customize_panel_rect.unwrap();
+        let over_panel = (panel.x + panel.width / 2.0, panel.y + panel.height / 2.0);
+        let view = frame.page_scroll_viewport.unwrap();
+        let over_page = (view.x + 20.0, view.y + view.height / 2.0);
+        let wheel = |point| match wheel_target(&frame, &browser, point) {
+            WheelTarget::Area(area) => area.map(|area| area.view),
+            WheelTarget::InactivePane => None,
+        };
+        assert_eq!(wheel(over_panel), Some(ScrollView::Customize));
+        assert_eq!(wheel(over_page), Some(ScrollView::Page));
+
+        let keys = |ui: &UiState, point| keyboard_scroll_area(&frame, &browser, ui, point).unwrap();
+        assert_eq!(keys(&ui, over_page).view, ScrollView::Page);
+        assert_eq!(keys(&ui, over_panel).view, ScrollView::Customize);
+        ui.focused_action = Some(frame.customize_focus_targets[0].action.clone());
+        assert_eq!(keys(&ui, over_page).view, ScrollView::Customize);
+
+        // Sans page défilable, l'image recopie Personnaliser : `page_scroll_y` n'est pas concerné.
+        let new_tab = browser_on(InternalPage::NewTab);
+        let ui = UiState {
+            customize_open: true,
+            page_scroll_y: 40.0,
+            customize_scroll_y: 1_000_000.0,
+            ..UiState::default()
+        };
+        let frame = build_frame(&scroll_input(&new_tab, &ui, data()));
+        assert!(frame.customize_scroll_viewport.is_some());
+        assert_eq!(ScrollArea::page(&frame, &new_tab), None);
+        assert_eq!(
+            scroll_corrections(&frame, &new_tab, &ui),
+            [(ScrollView::Customize, frame.customize_max_scroll_y)]
+        );
+    }
+
+    #[test]
+    fn wheel_in_split_scrolls_the_active_page_and_leaves_inactive_panes_apart() {
+        let history = scroll_history();
+        let mut browser = BrowserState::new_empty_with_id_base(1);
+        browser.settings.layout = LayoutMode::Horizontal;
+        let web = browser.open_url_in_new_tab("https://web.example", 0);
+        let page = browser.open_url_in_new_tab(InternalPage::History.url(), 0);
+        browser.split_tabs_together(&[page, web], None, 1);
+        browser.activate_tab(page, 2);
+        let ui = UiState::default();
+        let frame = build_frame(&scroll_input(
+            &browser,
+            &ui,
+            imagine_ui::PageData {
+                history: &history,
+                ..imagine_ui::PageData::default()
+            },
+        ));
+        assert!(frame.split_active);
+        let center = |tab| {
+            let (_, rect) = frame.pane_rects.iter().find(|(id, _)| *id == tab).unwrap();
+            (rect.x + rect.width / 2.0, rect.y + rect.height / 2.0)
+        };
+        let WheelTarget::Area(Some(area)) = wheel_target(&frame, &browser, center(page)) else {
+            panic!("le panneau actif doit défiler");
+        };
+        assert_eq!(area.view, ScrollView::Page);
+        assert_eq!(area.scrolled_by(&ui, 1_000_000.0), frame.page_max_scroll_y);
+        assert!(frame.page_max_scroll_y > 0.0);
+        assert_eq!(
+            wheel_target(&frame, &browser, center(web)),
+            WheelTarget::InactivePane
+        );
+    }
+
+    #[test]
+    fn scroll_keys_move_by_page_and_stay_with_the_layer_that_owns_them() {
+        for (key, expected) in [
+            (NamedKey::PageUp, ScrollKey::PageUp),
+            (NamedKey::PageDown, ScrollKey::PageDown),
+            (NamedKey::Home, ScrollKey::Home),
+            (NamedKey::End, ScrollKey::End),
+        ] {
+            assert_eq!(
+                scroll_key(&Key::Named(key), ModifiersState::empty()),
+                Some(expected)
+            );
+            assert_eq!(scroll_key(&Key::Named(key), ModifiersState::CONTROL), None);
+        }
+        assert_eq!(
+            scroll_key(&Key::Named(NamedKey::ArrowDown), ModifiersState::empty()),
+            None
+        );
+
+        let area = ScrollArea {
+            view: ScrollView::Page,
+            viewport: Rect {
+                x: 0.0,
+                y: 100.0,
+                width: 800.0,
+                height: 400.0,
+            },
+            max: 1000.0,
+        };
+        let mut ui = UiState::default();
+        let mut press = |key| {
+            let y = area.after_key(&ui, key);
+            set_scroll_offset(&mut ui, area.view, y);
+            y
+        };
+        assert_eq!(press(ScrollKey::PageUp), 0.0);
+        assert_eq!(press(ScrollKey::PageDown), 360.0);
+        assert_eq!(press(ScrollKey::PageDown), 720.0);
+        assert_eq!(press(ScrollKey::PageDown), 1000.0);
+        assert_eq!(press(ScrollKey::PageUp), 640.0);
+        assert_eq!(press(ScrollKey::End), 1000.0);
+        assert_eq!(press(ScrollKey::Home), 0.0);
+
+        assert!(page_receives_scroll_keys(&UiState::default()));
+        assert!(page_receives_scroll_keys(&UiState {
+            customize_open: true,
+            ..UiState::default()
+        }));
+        for (layer, ui) in [
+            (
+                "omnibox",
+                UiState {
+                    omnibox_open: true,
+                    ..UiState::default()
+                },
+            ),
+            (
+                "menu",
+                UiState {
+                    menu_open: true,
+                    ..UiState::default()
+                },
+            ),
+            (
+                "formulaire",
+                UiState {
+                    add_password_open: true,
+                    ..UiState::default()
+                },
+            ),
+            (
+                "confirmation",
+                UiState {
+                    pending_confirmation: Some(imagine_ui::PendingConfirmation::ClearHistory),
+                    ..UiState::default()
+                },
+            ),
+            (
+                "extension",
+                UiState {
+                    extension_pending_remove: Some("id".into()),
+                    ..UiState::default()
+                },
+            ),
+        ] {
+            assert!(!page_receives_scroll_keys(&ui), "{layer}");
+        }
+    }
+
+    #[test]
+    fn stored_scroll_follows_shorter_content_but_survives_a_missing_view() {
+        let history = scroll_history();
+        let browser = browser_on(InternalPage::History);
+        let ui = UiState {
+            page_scroll_y: 1_000_000.0,
+            ..UiState::default()
+        };
+        let long = build_frame(&scroll_input(
+            &browser,
+            &ui,
+            imagine_ui::PageData {
+                history: &history,
+                ..imagine_ui::PageData::default()
+            },
+        ));
+        assert_eq!(
+            scroll_corrections(&long, &browser, &ui),
+            [(ScrollView::Page, long.page_max_scroll_y)]
+        );
+        // Filtrage : la liste raccourcit et la position mémorisée suit.
+        let short = build_frame(&scroll_input(
+            &browser,
+            &ui,
+            imagine_ui::PageData {
+                history: &history[..12],
+                ..imagine_ui::PageData::default()
+            },
+        ));
+        assert!(short.page_max_scroll_y < long.page_max_scroll_y);
+        assert_eq!(
+            scroll_corrections(&short, &browser, &ui),
+            [(ScrollView::Page, short.page_max_scroll_y)]
+        );
+
+        // Mode Lecture : la position restaurée attend le chargement de l'article.
+        let mut browser = BrowserState::new_with_defaults(0);
+        browser.navigate_active("https://exemple.test/article", 1);
+        browser.tabs[0].engine = EngineKind::Reader;
+        let ui = UiState {
+            reader_scroll_y: 900.0,
+            ..UiState::default()
+        };
+        let loading = build_frame(&scroll_input(
+            &browser,
+            &ui,
+            imagine_ui::PageData::default(),
+        ));
+        assert_eq!(scroll_corrections(&loading, &browser, &ui), []);
+        let doc = ReaderDocument {
+            url: "https://exemple.test/article".into(),
+            title: "Article".into(),
+            byline: None,
+            blocks: vec![imagine_engine::ReaderBlock::Paragraph(
+                "Texte. ".repeat(400),
+            )],
+            word_count: 400,
+            estimated_bytes: 0,
+        };
+        let loaded = build_frame(&RenderInput {
+            reader_doc: Some(&doc),
+            ..scroll_input(&browser, &ui, imagine_ui::PageData::default())
+        });
+        let area = ScrollArea::page(&loaded, &browser).unwrap();
+        assert_eq!(area.view, ScrollView::Reader);
+        assert!(area.max > 0.0);
+        let ui = UiState {
+            reader_scroll_y: area.max + 1.0,
+            ..UiState::default()
+        };
+        assert_eq!(
+            scroll_corrections(&loaded, &browser, &ui),
+            [(ScrollView::Reader, area.max)]
+        );
+    }
+
+    #[test]
+    fn focus_returns_to_its_origin_on_the_frame_built_without_the_dialog() {
+        let browser = browser_on(InternalPage::Passwords);
+        let origin = UiAction::OpenAddPassword;
+        let restore = |frame: &FrameOutput, ui: &UiState| {
+            decide_focus_restore(
+                FocusOrigin::Control {
+                    action: origin.clone(),
+                    keyboard_visible: true,
+                },
+                Some(frame),
+                ui,
+                false,
+            )
+        };
+        let mut open = UiState {
+            add_password_open: true,
+            ..UiState::default()
+        };
+        open.motion.dialog = 1.0;
+        let with_dialog = build_frame(&scroll_input(
+            &browser,
+            &open,
+            imagine_ui::PageData::default(),
+        ));
+        let closed = UiState::default();
+        let without_dialog = build_frame(&scroll_input(
+            &browser,
+            &closed,
+            imagine_ui::PageData::default(),
+        ));
+        // L'image de la modale confine le focus : elle ferait oublier le contrôle d'origine.
+        assert_eq!(restore(&with_dialog, &closed), FocusRestoreDecision::NoOp);
+        assert_eq!(
+            restore(&without_dialog, &closed),
+            FocusRestoreDecision::RestoreControl {
+                action: origin.clone(),
+                keyboard_visible: true,
+            }
+        );
+    }
+
+    #[test]
+    fn finished_download_is_always_named_and_matched() {
+        assert_eq!(
+            download_name("/tmp/rapport.pdf", "https://a.test/x"),
+            "rapport.pdf"
+        );
+        assert_eq!(
+            download_name("", "https://a.test/docs/rapport.pdf?v=2#p1"),
+            "rapport.pdf"
+        );
+        assert_eq!(download_name("", ""), "fichier");
+
+        let item = DownloadItem {
+            id: 1,
+            url: "https://a.test/x".into(),
+            filename: "x (1)".into(),
+            path: "/tmp/x (1)".into(),
+            status: DownloadStatus::InProgress,
+            started_at_ms: 0,
+            received_bytes: 0,
+            total_bytes: 0,
+        };
+        assert!(completes_download(&item, &item.url, &item.path));
+        assert!(!completes_download(&item, &item.url, "/tmp/x"));
+        assert!(!completes_download(&item, "https://a.test/y", ""));
+        // macOS : l'événement de fin arrive sans chemin.
+        assert!(completes_download(&item, &item.url, ""));
+        let done = DownloadItem {
+            status: DownloadStatus::Completed,
+            ..item
+        };
+        assert!(!completes_download(&done, &done.url, ""));
     }
 }

@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 
 use imagine_core::TabId;
 use imagine_engine::Rect;
+use imagine_ui::tokens::{ease_out_cubic, MotionDuration};
 use imagine_ui::UiState;
 
-pub(crate) const ANIM_DURATION: Duration = Duration::from_millis(240);
+pub(crate) const ANIM_DURATION: Duration = MotionDuration::NORMAL;
 
 #[derive(Default)]
 pub(crate) struct SplitAnimator {
@@ -61,7 +62,7 @@ impl SplitAnimator {
             let elapsed = now.saturating_duration_since(started);
             if elapsed < ANIM_DURATION {
                 let t = elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32();
-                let eased = 1.0 - (1.0 - t).powi(3);
+                let eased = ease_out_cubic(t);
                 ui.split_animated_panes.clear();
                 for &(tab, from, to) in &self.panes {
                     ui.split_animated_panes

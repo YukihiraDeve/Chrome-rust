@@ -17,8 +17,13 @@ pub struct ThemePalette {
     pub overlay_selected: Color,
     pub border: Color,
     pub border_strong: Color,
+    /// Contour des champs, cases et interrupteurs (>= 3:1 sur les fonds de page et de carte).
+    pub border_control: Color,
     pub accent: Color,
     pub accent_bright: Color,
+    /// Texte, lien ou icône d'accent posé sur un fond neutre (>= 4,5:1).
+    /// Pour un remplissage, garder `accent` / `accent_bright` (texte : `on_accent`).
+    pub accent_text: Color,
     pub accent_soft: Color,
     pub newtab_tint_bg: Color,
     /// Texte d'erreur ou libellé destructif posé sur un fond neutre.
@@ -29,6 +34,18 @@ pub struct ThemePalette {
     pub on_danger: Color,
     /// Texte d'avertissement non bloquant.
     pub warning: Color,
+    /// Texte ou icône de réussite.
+    pub success: Color,
+    /// Fond d'un badge de réussite (texte : `success`).
+    pub success_soft: Color,
+    /// Voile translucide à superposer au fond d'un contrôle survolé.
+    pub state_hover: Color,
+    /// Voile translucide d'un contrôle enfoncé : plus marqué que le survol sur macOS,
+    /// plus léger sur Windows (Fluent 2).
+    pub state_pressed: Color,
+    /// Fond du bouton de fermeture de fenêtre survolé.
+    pub close_hover_bg: Color,
+    pub on_close_hover: Color,
     /// Voile posé sous une boîte de dialogue.
     pub scrim: Color,
     pub text_primary: Color,
@@ -83,9 +100,19 @@ impl ThemePalette {
         })
     }
 
+    /// Palette de la plateforme courante.
     pub fn for_theme_and_accent(theme: ResolvedTheme, accent: AccentColor) -> Self {
+        Self::for_theme_accent_platform(theme, accent, PlatformChrome::current())
+    }
+
+    pub fn for_theme_accent_platform(
+        theme: ResolvedTheme,
+        accent: AccentColor,
+        platform: PlatformChrome,
+    ) -> Self {
         let h = Color::from_hex;
         let colors = AccentColors::new(accent);
+        let (state_hover, state_pressed) = state_layers(theme, platform);
         match theme {
             ResolvedTheme::Dark => Self {
                 chrome_bg: h(0x0F0F11),
@@ -98,8 +125,10 @@ impl ThemePalette {
                 overlay_selected: h(0x29292F),
                 border: h(0x2E2E33),
                 border_strong: h(0x3A3A42),
+                border_control: h(0x7A7A85),
                 accent: h(colors.dark_accent),
                 accent_bright: h(colors.dark_bright),
+                accent_text: h(colors.dark_swatch),
                 accent_soft: h(colors.dark_soft),
                 newtab_tint_bg: h(colors.dark_tint),
                 danger: h(0xF87171),
@@ -107,6 +136,12 @@ impl ThemePalette {
                 danger_bg_hover: h(0xB91C1C),
                 on_danger: h(0xFFFFFF),
                 warning: h(0xFBBF24),
+                success: h(0x4ADE80),
+                success_soft: h(0x16301F),
+                state_hover,
+                state_pressed,
+                close_hover_bg: h(0xC42B1C),
+                on_close_hover: h(0xFFFFFF),
                 scrim: Color::from_hex_alpha(0x000000, 0.40),
                 text_primary: h(0xF4F4F5),
                 text_secondary: h(0xC2C2CA),
@@ -130,8 +165,10 @@ impl ThemePalette {
                 overlay_selected: h(0xF2F2F5),
                 border: h(0xE2E2E6),
                 border_strong: h(0xD4D4DA),
+                border_control: h(0x7C7C86),
                 accent: h(colors.light_accent),
                 accent_bright: h(colors.light_bright),
+                accent_text: h(colors.light_bright),
                 accent_soft: h(colors.light_soft),
                 newtab_tint_bg: h(colors.light_tint),
                 danger: h(0xB91C1C),
@@ -139,6 +176,12 @@ impl ThemePalette {
                 danger_bg_hover: h(0x991B1B),
                 on_danger: h(0xFFFFFF),
                 warning: h(0x92400E),
+                success: h(0x166534),
+                success_soft: h(0xE3F4E8),
+                state_hover,
+                state_pressed,
+                close_hover_bg: h(0xC42B1C),
+                on_close_hover: h(0xFFFFFF),
                 scrim: Color::from_hex_alpha(0x000000, 0.18),
                 text_primary: h(0x18181B),
                 text_secondary: h(0x4A4A52),
@@ -149,6 +192,20 @@ impl ThemePalette {
             },
         }
     }
+}
+
+/// Voiles (survol, appui) : noirs en clair, blancs en sombre.
+fn state_layers(theme: ResolvedTheme, platform: PlatformChrome) -> (Color, Color) {
+    let (ink, hover, pressed) = match (theme, platform) {
+        (ResolvedTheme::Light, PlatformChrome::MacOs) => (0x000000, 0.05, 0.10),
+        (ResolvedTheme::Dark, PlatformChrome::MacOs) => (0xFFFFFF, 0.07, 0.12),
+        (ResolvedTheme::Light, PlatformChrome::Windows) => (0x000000, 0.06, 0.035),
+        (ResolvedTheme::Dark, PlatformChrome::Windows) => (0xFFFFFF, 0.08, 0.045),
+    };
+    (
+        Color::from_hex_alpha(ink, hover),
+        Color::from_hex_alpha(ink, pressed),
+    )
 }
 
 struct AccentColors {
@@ -312,6 +369,158 @@ mod tests {
             }
             let shape = contrast_ratio(pal.danger_bg, pal.overlay_bg);
             assert!(shape >= 3.0, "{theme:?}: bouton sur carte = {shape:.2}:1");
+        }
+    }
+
+    /// Couleur visible d'un voile translucide posé sur un fond opaque.
+    fn composite(over: Color, bg: Color) -> Color {
+        let mix = |o: f32, b: f32| o * over.a + b * (1.0 - over.a);
+        Color {
+            r: mix(over.r, bg.r),
+            g: mix(over.g, bg.g),
+            b: mix(over.b, bg.b),
+            a: 1.0,
+        }
+    }
+
+    const PLATFORMS: [PlatformChrome; 2] = [PlatformChrome::MacOs, PlatformChrome::Windows];
+
+    #[test]
+    fn control_border_meets_3_0_contrast_on_page_and_card_backgrounds() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            let pal = ThemePalette::for_theme(theme);
+            for (name, bg) in [
+                ("content_bg", pal.content_bg),
+                ("surface", pal.surface),
+                ("surface_alt", pal.surface_alt),
+                ("overlay_bg", pal.overlay_bg),
+            ] {
+                let ratio = contrast_ratio(pal.border_control, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme:?}: border_control sur {name} = {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn accent_text_meets_4_5_contrast_on_neutral_backgrounds() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            for accent in AccentColor::ALL {
+                let pal = ThemePalette::for_theme_and_accent(theme, accent);
+                for (name, bg) in [
+                    ("content_bg", pal.content_bg),
+                    ("surface", pal.surface),
+                    ("surface_alt", pal.surface_alt),
+                    ("overlay_bg", pal.overlay_bg),
+                    // Lignes survolées ou sélectionnées, et teinte d'accent douce.
+                    ("surface_hover", pal.surface_hover),
+                    ("overlay_selected", pal.overlay_selected),
+                    ("accent_soft", pal.accent_soft),
+                ] {
+                    let ratio = contrast_ratio(pal.accent_text, bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{theme:?}/{accent:?}: accent_text sur {name} = {ratio:.2}:1 (< 4.5:1)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn semantic_colors_meet_text_and_icon_contrast() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            for accent in AccentColor::ALL {
+                let pal = ThemePalette::for_theme_and_accent(theme, accent);
+                for (name, fg) in [
+                    ("success", pal.success),
+                    ("danger", pal.danger),
+                    ("warning", pal.warning),
+                ] {
+                    // 4,5:1 en texte couvre aussi le seuil de 3:1 des icônes.
+                    for (bg_name, bg) in usual_backgrounds(&pal) {
+                        let ratio = contrast_ratio(fg, bg);
+                        assert!(
+                            ratio >= 4.5,
+                            "{theme:?}/{accent:?}: {name} sur {bg_name} = {ratio:.2}:1"
+                        );
+                    }
+                }
+                let badge = contrast_ratio(pal.success, pal.success_soft);
+                assert!(badge >= 4.5, "{theme:?}: badge de réussite = {badge:.2}:1");
+                let close = contrast_ratio(pal.on_close_hover, pal.close_hover_bg);
+                assert!(close >= 4.5, "{theme:?}: fermeture survolée = {close:.2}:1");
+            }
+        }
+    }
+
+    #[test]
+    fn switch_track_on_and_off_are_told_apart_by_fill() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            for accent in AccentColor::ALL {
+                let pal = ThemePalette::for_theme_and_accent(theme, accent);
+                // À OFF la piste est vide : son remplissage est le fond de la carte.
+                for (name, off_fill) in [
+                    ("content_bg", pal.content_bg),
+                    ("surface", pal.surface),
+                    ("surface_alt", pal.surface_alt),
+                    ("overlay_bg", pal.overlay_bg),
+                ] {
+                    let ratio = contrast_ratio(pal.accent, off_fill);
+                    assert!(
+                        ratio >= 3.0,
+                        "{theme:?}/{accent:?}: piste ON / OFF sur {name} = {ratio:.2}:1"
+                    );
+                }
+                let knob_on = contrast_ratio(pal.on_accent, pal.accent);
+                assert!(
+                    knob_on >= 3.0,
+                    "{theme:?}/{accent:?}: pouce ON = {knob_on:.2}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn state_layers_follow_the_platform_and_keep_labels_readable() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            for platform in PLATFORMS {
+                let pal =
+                    ThemePalette::for_theme_accent_platform(theme, AccentColor::Rust, platform);
+                let (hover, pressed) = (pal.state_hover.a, pal.state_pressed.a);
+                assert!(hover > 0.0 && pressed > 0.0);
+                match platform {
+                    PlatformChrome::MacOs => assert!(pressed > hover),
+                    PlatformChrome::Windows => assert!(pressed < hover),
+                }
+                for layer in [pal.state_hover, pal.state_pressed] {
+                    for (name, bg) in usual_backgrounds(&pal) {
+                        for fg in [pal.text_primary, pal.text_secondary] {
+                            let ratio = contrast_ratio(fg, composite(layer, bg));
+                            assert!(
+                                ratio >= 4.5,
+                                "{theme:?}/{platform:?}: libellé sur {name} voilé = {ratio:.2}:1"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_constructors_match_the_current_platform() {
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            assert_eq!(
+                ThemePalette::for_theme(theme),
+                ThemePalette::for_theme_accent_platform(
+                    theme,
+                    AccentColor::Rust,
+                    PlatformChrome::current()
+                )
+            );
         }
     }
 

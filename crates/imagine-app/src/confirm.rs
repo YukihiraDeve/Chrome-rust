@@ -255,8 +255,10 @@ impl WindowContext<'_> {
             self.run_deletion(deletion);
             return;
         }
+        self.win.capture_focus_origin();
         self.win.confirmation_opened_at = Some(Instant::now());
         self.leave_fullscreen(true);
+        self.shared.tabs.invalidate_focus(self.win.window.id());
         imagine_platform::focus_chrome(&self.win.window);
         self.win.focus_chrome_pending = true;
     }
@@ -266,6 +268,7 @@ impl WindowContext<'_> {
         if let Some(deletion) = take_confirmed(&mut self.win.ui) {
             self.run_deletion(deletion);
         }
+        self.schedule_focus_restore_if_idle();
     }
 
     fn run_deletion(&mut self, deletion: PendingConfirmation) {
@@ -301,7 +304,12 @@ impl WindowContext<'_> {
                 }
             }
         }
-        self.show_toast(outcome(&deletion, done));
+        let msg = outcome(&deletion, done);
+        if done {
+            self.show_success_toast(msg);
+        } else {
+            self.show_error_toast(msg);
+        }
     }
 }
 

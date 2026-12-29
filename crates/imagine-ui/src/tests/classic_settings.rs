@@ -42,9 +42,9 @@ fn input<'a>(browser: &'a BrowserState, ui: &'a UiState) -> RenderInput<'a> {
 fn expected_track(browser: &BrowserState, enabled: bool) -> Color {
     let palette = ThemePalette::for_theme_and_accent(ResolvedTheme::Light, browser.settings.accent);
     if enabled {
-        palette.accent_bright
+        palette.accent
     } else {
-        palette.text_muted
+        Color::TRANSPARENT
     }
 }
 
@@ -84,10 +84,10 @@ fn appearance_and_search_expose_classic_autohide_only_in_classic_layout() {
                 assert_eq!(has_text(AUTOHIDE), classic, "{layout:?} {query:?}");
                 assert_eq!(hit.is_some(), classic, "{layout:?} {query:?}");
                 if let Some(hit) = hit {
-                    let switch = track(&frame.main_list, hit.rect, 38.0, 22.0);
+                    let switch = track(&frame.main_list, hit.rect, 40.0, 20.0);
                     assert_eq!(switch.fill, expected_track(&browser, value));
                     assert_eq!(
-                        frame.hit_test_main(switch.x + 19.0, switch.y + 11.0),
+                        frame.hit_test_main(switch.x + 20.0, switch.y + 10.0),
                         Some(action)
                     );
                 }
@@ -136,7 +136,15 @@ fn main_menu_exposes_the_classic_switch_without_the_compact_shortcut() {
                     .overlay_hit_boxes
                     .iter()
                     .find(|hit| hit.action == action);
-                let label = list.texts.iter().find(|span| span.text == AUTOHIDE);
+                // Fenêtre étroite et basse : nom court plutôt que texte réduit sous 12 px.
+                let label = list
+                    .texts
+                    .iter()
+                    .find(|span| [AUTOHIDE, "Masquer les onglets"].contains(&span.text.as_str()));
+                assert!(list.texts.iter().all(|span| span.size >= 12.0));
+                if height > 500.0 {
+                    assert!(label.is_none_or(|span| span.text == AUTOHIDE));
+                }
                 let classic = layout == LayoutMode::Horizontal;
                 assert_eq!(hit.is_some(), classic, "{layout:?} {width}×{height}");
                 assert_eq!(label.is_some(), classic, "{layout:?} {width}×{height}");
@@ -150,15 +158,17 @@ fn main_menu_exposes_the_classic_switch_without_the_compact_shortcut() {
                     "{layout:?} {force_classic}"
                 );
                 if let (Some(hit), Some(label)) = (hit, label) {
-                    let switch = track(list, hit.rect, 34.0, 20.0);
+                    let switch = track(list, hit.rect, 40.0, 20.0);
                     assert_eq!(switch.fill, expected_track(&browser, value));
                     assert_eq!(
-                        frame.hit_test_overlay(switch.x + 17.0, switch.y + 10.0),
+                        frame.hit_test_overlay(switch.x + 20.0, switch.y + 10.0),
                         Some(action)
                     );
                     assert!(label.x + label.max_width <= switch.x);
                     if label.single_line {
-                        assert!(approx_text_width(AUTOHIDE, label.size) <= label.max_width + 0.01);
+                        assert!(
+                            approx_text_width(&label.text, label.size) <= label.max_width + 0.01
+                        );
                     } else {
                         assert!(AUTOHIDE.match_indices(' ').any(|(i, _)| {
                             approx_text_width(&AUTOHIDE[..i], label.size) <= label.max_width + 0.01

@@ -12,16 +12,18 @@ use imagine_core::{
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, Quad, TextAlign};
 
-use crate::customize::{draw_opacity_slider, draw_switch};
+use crate::components::{self, BadgeTone, ControlState};
+use crate::customize::draw_opacity_slider;
 use crate::draw::{approx_text_width, r, Painter};
 use crate::layout::{FrameOutput, RenderInput};
 use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
 use crate::pages::{
-    append_page_view, bookmark_outline, fit_label, inset_x, page_painter, search_field, search_key,
-    small_button, split_page, FieldFocus, PAGE_NAV_BREAKPOINT,
+    accent_button, append_page_view, bookmark_outline, fit_label, inset_x, page_painter,
+    search_field, search_key, small_button, split_page, FieldFocus, PAGE_NAV_BREAKPOINT,
 };
-use crate::state::{SettingsSection, UiAction};
+use crate::state::{SettingsSection, UiAction, UiState};
 use crate::theme::ThemePalette;
+use crate::tokens::{ControlH, MaxWidth, Radius, TypeScale};
 
 use SettingsSection::{
     About, Appearance, Bookmarks, Downloads, General, Languages, Privacy, SearchEngine,
@@ -74,7 +76,10 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
 
     let mut content = page_painter(p, input);
     let mut col = inset_x(view, if compact { 16.0 } else { 46.0 });
-    col.width = col.width.min(584.0);
+    if col.width > MaxWidth::NARROW {
+        col.x += (col.width - MaxWidth::NARROW) * 0.5;
+        col.width = MaxWidth::NARROW;
+    }
     let mut y = col.y + 30.0_f32.min(view.height * 0.16);
     let mut slider_tracks = Vec::new();
     let normalized = search_key(&input.ui.settings_search);
@@ -141,6 +146,7 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut
             out.opacity_slider_rects.push(track);
         }
     }
+    out.record_page_scroll(view, y + 6.0 - view.y, content.hits.iter().cloned());
     append_settings_view(p, content, view);
 }
 
@@ -218,7 +224,7 @@ fn draw_navigation(
             p.quad(row, pal.surface_hover, 8.0);
         }
         let icon_color = if selected {
-            pal.accent_bright
+            pal.accent_text
         } else {
             pal.text_secondary
         };
@@ -235,11 +241,11 @@ fn draw_navigation(
             );
             let label = if compact { short } else { name };
             let text = r(row.x + icon_w, row.y, row.width - icon_w - 3.0, row.height);
-            // Une rubrique longue réduit un peu avant d'être coupée.
-            let (fitted, size) = if !compact || fit_label(label, text.width, 12.0) == label {
-                (label.to_string(), 12.0)
+            let size = TypeScale::CAPTION.size;
+            let fitted = if compact {
+                fit_label(label, text.width, size)
             } else {
-                (fit_label(label, text.width, 11.0), 11.0)
+                label.to_string()
             };
             p.text_ex(
                 text,
@@ -701,7 +707,7 @@ fn draw_section(
             section_heading = false;
         }
         match group {
-            Group::Rows(rows) => draw_rows(p, col, y, &rows, &mut slider_tracks),
+            Group::Rows(rows) => draw_rows(p, input, col, y, &rows, &mut slider_tracks),
             Group::Themes => draw_previews(p, input, col, y, true),
             Group::Layouts => draw_previews(p, input, col, y, false),
             Group::Engines => draw_engines(p, input, col, y, name, terms),
@@ -736,6 +742,7 @@ fn row_height_for(setting: &Setting<'_>, col_width: f32) -> f32 {
 
 fn draw_rows(
     p: &mut Painter,
+    input: &RenderInput<'_>,
     col: Rect,
     y: &mut f32,
     rows: &[Setting<'_>],
@@ -746,7 +753,7 @@ fn draw_rows(
     p.bordered(
         r(col.x, *y, col.width, total_h),
         pal.content_bg,
-        11.0,
+        Radius::LG,
         pal.border,
     );
     for (i, setting) in rows.iter().enumerate() {
@@ -758,18 +765,20 @@ fn draw_rows(
             let card = inset_x(r(col.x, *y + 7.0, col.width, SLIDER_ROW_H - 14.0), 16.0);
             slider_tracks.push(draw_opacity_slider(p, card, opacity, true));
         } else {
-            draw_row(p, r(col.x, *y, col.width, row_h), setting);
+            draw_row(p, input.ui, r(col.x, *y, col.width, row_h), setting);
         }
         *y += row_h;
     }
 }
 
-fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
+fn draw_row(p: &mut Painter, ui: &UiState, rc: Rect, setting: &Setting<'_>) {
     let pal = p.pal;
     let row = inset_x(rc, 19.0);
     let compact = rc.height == STACKED_ROW_H;
     let wanted = match &setting.control {
-        Control::Switch(..) | Control::SwitchEnabled(..) | Control::OpacitySlider(_) => 38.0,
+        Control::Switch(..) | Control::SwitchEnabled(..) | Control::OpacitySlider(_) => {
+            ControlH::SWITCH_W
+        }
         Control::Choice(value, _) => (approx_text_width(value, 12.0) + 35.0).max(184.0),
         Control::Button("›", _) => 30.0,
         Control::Button(label, _) => approx_text_width(label, 12.0) + 29.0,
@@ -811,8 +820,8 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
     let detail = r(title.x, title.y + 19.0, title.width, 20.0);
     p.label(
         detail,
-        &fit_label(&setting.detail, detail.width, 12.0),
-        12.0,
+        &fit_label(&setting.detail, detail.width, TypeScale::CAPTION.size),
+        TypeScale::CAPTION.size,
         if enabled {
             pal.text_secondary
         } else {
@@ -828,14 +837,18 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
     );
     match &setting.control {
         Control::Switch(on, action) => {
-            if control.width >= 38.0 {
-                draw_switch(p, r(control.x, control.y + 6.0, 38.0, 22.0), *on, true);
+            if control.width >= ControlH::SWITCH_W {
+                let switch_t = ui.motion.toggle_value(action.anim_tag(), *on);
+                let state = ControlState::from_ui(ui, action, false, false);
+                components::toggle_switch(p, control, switch_t, state, None);
             }
             p.hit(control, action.clone());
         }
         Control::SwitchEnabled(on, enabled, action) => {
-            if control.width >= 38.0 {
-                draw_switch(p, r(control.x, control.y + 6.0, 38.0, 22.0), *on, *enabled);
+            if control.width >= ControlH::SWITCH_W {
+                let switch_t = ui.motion.toggle_value(action.anim_tag(), *on);
+                let state = ControlState::from_ui(ui, action, false, !*enabled);
+                components::toggle_switch(p, control, switch_t, state, None);
             }
             if *enabled {
                 p.hit(control, action.clone());
@@ -843,12 +856,14 @@ fn draw_row(p: &mut Painter, rc: Rect, setting: &Setting<'_>) {
         }
         Control::OpacitySlider(_) => {}
         Control::Choice(value, action) => {
-            let fill = if p.is_hovered(action) {
-                pal.surface_hover
+            let fill = if p.is_pressed(action) {
+                pal.state_pressed
+            } else if p.is_hovered(action) {
+                pal.state_hover
             } else {
-                pal.content_bg
+                pal.surface
             };
-            p.bordered(control, fill, 8.0, pal.border_strong);
+            p.bordered(control, fill, Radius::SM, pal.border_control);
             let label = r(
                 control.x + 12.0,
                 control.y,
@@ -1044,7 +1059,7 @@ fn draw_previews(p: &mut Painter, input: &RenderInput<'_>, col: Rect, y: &mut f3
                 r(inner.x + inner.width - check_w, label_rect.y, check_w, 25.0),
                 "✓",
                 14.0,
-                pal.accent,
+                pal.accent_text,
                 FontWeight::Bold,
             );
         }
@@ -1194,7 +1209,7 @@ fn draw_engines(
         let label = r(
             inner.x + 23.0 + mono_w,
             inner.y + 9.0,
-            inner.width - 23.0 - mono_w - if show_badge { 84.0 } else { 0.0 },
+            inner.width - 23.0 - mono_w - if show_badge { 90.0 } else { 0.0 },
             19.0,
         );
         p.text_ex(
@@ -1208,13 +1223,12 @@ fn draw_engines(
         p.label(
             r(label.x, label.y + 15.0, label.width, 18.0),
             engine.domain(),
-            12.0,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
         );
         if show_badge {
-            let badge = r(inner.x + inner.width - 76.0, inner.y + 16.0, 76.0, 20.0);
-            p.quad(badge, pal.accent_soft, 10.0);
-            p.centered(badge, "Par défaut", 11.0, pal.accent, FontWeight::Medium);
+            let badge = r(inner.x + inner.width - 82.0, inner.y + 16.0, 82.0, 20.0);
+            components::badge(p, badge, "Par défaut", BadgeTone::Info);
         }
         p.hit(row, action);
         *y += row_h;
@@ -1223,7 +1237,10 @@ fn draw_engines(
 
 fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
     let pal = p.pal;
-    let card = inset_x(r(col.x, *y, col.width, 0.0), 16.0);
+    let card = inset_x(
+        r(col.x, *y, col.width, 0.0),
+        if col.width < 260.0 { 4.0 } else { 16.0 },
+    );
     let check = (
         "Rechercher une mise à jour",
         Some(UiAction::CheckForUpdates),
@@ -1268,14 +1285,21 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
 
     let status_y = card.y + 62.0;
     let buttons_y = status_y + 20.0 * lines.len() as f32 + 8.0;
-    let memory_w = 151.0_f32.min(card.width);
-    let update_w = (approx_text_width(label, 12.0) + 20.0).min(card.width);
-    let same_row = memory_w + 8.0 + update_w <= card.width;
-    let memory_button = r(card.x, buttons_y, memory_w, 32.0);
-    let update_button = if same_row {
-        r(card.x + memory_w + 8.0, buttons_y, update_w, 32.0)
+    let compact_btns = col.width < 260.0;
+    let btn_h = if compact_btns {
+        ControlH::COMPACT
     } else {
-        r(card.x, buttons_y + 40.0, update_w, 32.0)
+        ControlH::STANDARD
+    };
+    let memory_w = 156.0_f32.min(card.width);
+    let update_w =
+        (crate::draw::safe_text_width(label, TypeScale::BODY.size) + 28.0).min(card.width);
+    let same_row = memory_w + 8.0 + update_w <= card.width;
+    let memory_button = r(card.x, buttons_y, memory_w, btn_h);
+    let update_button = if same_row {
+        r(card.x + memory_w + 8.0, buttons_y, update_w, btn_h)
+    } else {
+        r(card.x, buttons_y + btn_h + 8.0, update_w, btn_h)
     };
     let card_h = update_button.y + update_button.height + 12.0 - card.y;
 
@@ -1325,33 +1349,19 @@ fn draw_about(p: &mut Painter, col: Rect, y: &mut f32, update: &UpdateStatus) {
     small_button(
         p,
         memory_button,
-        &fit_label("Moniteur Mémoire", memory_w, 12.0),
+        "Moniteur Mémoire",
         UiAction::OpenInternalPage(InternalPage::Memory),
     );
-    let label = fit_label(label, update_w, 12.0);
     match action {
         Some(UiAction::InstallUpdate) => {
-            let fill = if p.is_hovered(&UiAction::InstallUpdate) {
-                pal.accent_bright
-            } else {
-                pal.accent
-            };
-            p.quad(update_button, fill, 8.0);
-            p.centered(
-                update_button,
-                &label,
-                12.0,
-                pal.on_accent,
-                FontWeight::SemiBold,
-            );
-            p.hit(update_button, UiAction::InstallUpdate);
+            accent_button(p, update_button, label, UiAction::InstallUpdate);
         }
-        Some(action) => small_button(p, update_button, &label, action),
+        Some(action) => small_button(p, update_button, label, action),
         None => {
             p.bordered(update_button, pal.surface_alt, 8.0, pal.border);
             p.centered(
                 update_button,
-                &label,
+                label,
                 12.0,
                 pal.text_muted,
                 FontWeight::Medium,

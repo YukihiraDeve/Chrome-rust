@@ -15,6 +15,7 @@ use crate::layout::{
 };
 use crate::pages;
 use crate::state::{PlatformChrome, SplitDividerDragVisual, UiAction};
+use crate::tokens::TypeScale;
 
 pub(crate) const SPLIT_BUTTON_W: f32 = 28.0;
 pub(crate) const SPLIT_POPOVER_RADIUS: f32 = 14.0;
@@ -122,7 +123,11 @@ pub(crate) fn draw_group_tab(
         4.0
     };
     let segment_width = (rect.width - icon_space - close_space).max(0.0) / tabs.len() as f32;
-    let icon = if active { pal.accent } else { pal.text_muted };
+    let icon = if active {
+        pal.accent_text
+    } else {
+        pal.text_muted
+    };
     draw_split_icon(
         p,
         r(rect.x, rect.y, icon_space, rect.height),
@@ -363,7 +368,20 @@ pub(crate) fn draw_split_view(
             if body.width > 0.0 && body.height > 0.0 {
                 let mut page = pages::page_painter(p, input);
                 page.hit(body, UiAction::ActivateSplitPane(id));
+                // Le défilement au clavier ne suit que le volet actif.
+                let kept = (!active).then(|| {
+                    (
+                        out.page_max_scroll_y,
+                        out.page_scroll_viewport,
+                        std::mem::take(&mut out.page_focus_targets),
+                    )
+                });
                 pages::draw_page(&mut page, input, tab, body, out);
+                if let Some((max_scroll_y, viewport, targets)) = kept {
+                    out.page_max_scroll_y = max_scroll_y;
+                    out.page_scroll_viewport = viewport;
+                    out.page_focus_targets = targets;
+                }
                 pages::append_page_view(p, page, body);
             }
         }
@@ -516,17 +534,27 @@ fn draw_pane_controls(
         FontWeight::Medium,
         TextAlign::Center,
     );
-    if tab.is_loading {
-        let progress = if active && input.ui.load_progress > 0.0 {
-            input.ui.load_progress.clamp(0.05, 1.0)
-        } else {
-            0.2
-        };
+    if active && input.ui.load_progress > 0.0 && input.ui.load_progress_alpha > 0.0 {
+        let progress = input.ui.load_progress.clamp(0.05, 1.0);
+        let color = pal
+            .accent
+            .with_alpha(pal.accent.a * input.ui.load_progress_alpha);
         p.quad(
             r(
                 bar.x + 9.0,
                 bar.y + bar.height - 2.5,
                 (bar.width - 18.0).max(0.0) * progress,
+                2.0,
+            ),
+            color,
+            1.0,
+        );
+    } else if !active && tab.is_loading {
+        p.quad(
+            r(
+                bar.x + 9.0,
+                bar.y + bar.height - 2.5,
+                (bar.width - 18.0).max(0.0) * 0.2,
                 2.0,
             ),
             pal.accent,
@@ -716,7 +744,7 @@ pub(crate) fn draw_popover(
         PlatformChrome::MacOs => "⌥⌘D",
         PlatformChrome::Windows => "Ctrl+Alt+D",
     };
-    let shortcut_w = safe_text_width(shortcut, 11.0) + 4.0;
+    let shortcut_w = safe_text_width(shortcut, TypeScale::CAPTION.size) + 4.0;
     p.text_ex(
         r(x, y + 7.0 * scale, width - shortcut_w - 8.0, 30.0 * scale),
         "Diviser l’écran",
@@ -733,7 +761,7 @@ pub(crate) fn draw_popover(
             30.0 * scale,
         ),
         shortcut,
-        11.0,
+        TypeScale::CAPTION.size,
         pal.text_muted,
         FontWeight::Regular,
         TextAlign::Right,
@@ -786,10 +814,11 @@ pub(crate) fn draw_popover(
                 pal.text_muted.with_alpha(0.44)
             },
         );
+        let tile_label_size = TypeScale::CAPTION.size;
         p.centered(
             r(tile.x, tile.y + 49.0 * scale, tile.width, 22.0 * scale),
-            layout.label(),
-            11.5,
+            &pages::fit_label(layout.label(), (tile.width - 4.0).max(0.0), tile_label_size),
+            tile_label_size,
             pal.text_primary,
             FontWeight::Medium,
         );
@@ -804,7 +833,7 @@ pub(crate) fn draw_popover(
             hint.width,
             hint.height,
             "Astuce : faites glisser un onglet sur un bord de la fenêtre pour l’ouvrir à côté.",
-            11.0,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
         )
         .with_line_height(15.0)
@@ -813,20 +842,41 @@ pub(crate) fn draw_popover(
     if split_active {
         let button = r(x, y + 241.0 * scale, width, 31.0 * scale);
         let action = UiAction::ExitSplitView;
-        let fill = if p.is_hovered(&action) {
-            pal.overlay_selected
+        let state = crate::components::ControlState::from_ui(input.ui, &action, false, false);
+        if button.height >= crate::tokens::ControlH::COMPACT - 2.0 {
+            let aligned = r(
+                button.x,
+                button.y + (button.height - crate::tokens::ControlH::COMPACT) * 0.5,
+                button.width,
+                crate::tokens::ControlH::COMPACT,
+            );
+            crate::components::button(
+                p,
+                aligned,
+                "Quitter la vue partagée",
+                crate::components::ButtonVariant::Secondary,
+                crate::components::ButtonSize::Compact,
+                state,
+                Some(action),
+            );
         } else {
-            pal.overlay_bg
-        };
-        p.bordered(button, fill, 8.0, pal.border);
-        p.centered(
-            button,
-            "Quitter la vue partagée",
-            12.0,
-            pal.text_primary,
-            FontWeight::SemiBold,
-        );
-        p.hit(button, action);
+            let fill = if state.pressed {
+                pal.state_pressed
+            } else if state.hovered {
+                pal.state_hover
+            } else {
+                pal.surface_alt
+            };
+            p.bordered(button, fill, crate::tokens::Radius::SM, pal.border_control);
+            p.centered(
+                button,
+                "Quitter la vue partagée",
+                12.0,
+                pal.text_primary,
+                FontWeight::SemiBold,
+            );
+            p.hit(button, action);
+        }
     }
     panel
 }
@@ -919,7 +969,7 @@ pub(crate) fn draw_pane_menu(
         let sc_w = if shortcut.is_empty() {
             0.0
         } else {
-            safe_text_width(shortcut, 11.0) + 6.0
+            safe_text_width(shortcut, TypeScale::CAPTION.size) + 6.0
         };
         let label_rect = r(row.x + 10.0, y, row.width - 20.0 - sc_w, row.height);
         if index == 0 {
@@ -942,7 +992,7 @@ pub(crate) fn draw_pane_menu(
         p.text_ex(
             r(row.x + row.width - sc_w - 7.0, y, sc_w, row.height),
             shortcut,
-            11.0,
+            TypeScale::CAPTION.size,
             pal.text_muted,
             FontWeight::Regular,
             TextAlign::Right,
@@ -988,23 +1038,28 @@ pub(crate) fn draw_drop_preview(p: &mut Painter, target: Rect, edge: SplitEdge) 
         SplitEdge::Bottom => "Ouvrir en dessous",
     };
     if zone.height >= 74.0 {
-        draw_split_icon(p, r(zone.x, cy - 40.0, zone.width, 32.0), 26.0, pal.accent);
+        draw_split_icon(
+            p,
+            r(zone.x, cy - 40.0, zone.width, 32.0),
+            26.0,
+            pal.accent_text,
+        );
         p.centered(
             r(zone.x, cy - 4.0, zone.width, 24.0),
             title,
             15.0,
-            pal.accent,
+            pal.accent_text,
             FontWeight::SemiBold,
         );
         p.centered(
             r(zone.x + 8.0, cy + 22.0, zone.width - 16.0, 16.0),
             "Relâchez pour diviser l’écran · Échap pour annuler",
-            11.5,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
             FontWeight::Regular,
         );
     } else if zone.height >= 22.0 {
-        p.centered(zone, title, 13.0, pal.accent, FontWeight::SemiBold);
+        p.centered(zone, title, 13.0, pal.accent_text, FontWeight::SemiBold);
     }
     zone
 }
@@ -1058,7 +1113,7 @@ pub(crate) fn draw_drop_chip(
     if let Some(tab) = tab {
         tab_icon(p, tab, icon);
     } else {
-        draw_split_icon(p, icon, 13.0, pal.accent);
+        draw_split_icon(p, icon, 13.0, pal.accent_text);
     }
     p.text_ex(
         r(chip.x + 34.0, chip.y, chip.width - 42.0, chip.height),
@@ -1078,18 +1133,16 @@ pub(crate) fn draw_ratio(p: &mut Painter, viewport: Rect, drag: SplitDividerDrag
     badge.x = clamp_safe(badge.x, viewport.x, viewport.x + viewport.width - width);
     badge.y = clamp_safe(badge.y, viewport.y, viewport.y + viewport.height - height);
     let pal = p.pal;
-    let mut quad = Quad::rounded(
-        badge.x,
-        badge.y,
-        width,
-        height,
-        Color::from_hex(0x19191B),
-        10.0,
-    )
-    .with_shadow(pal.shadow, 12.0, 4.0);
-    if drag.snapped {
-        quad = quad.with_border(pal.accent, 1.0);
-    }
+    let quad = Quad::rounded(badge.x, badge.y, width, height, pal.overlay_bg, 10.0)
+        .with_border(
+            if drag.snapped {
+                pal.accent
+            } else {
+                pal.border_strong
+            },
+            1.0,
+        )
+        .with_shadow(pal.shadow, 12.0, 4.0);
     p.push_quad(quad);
     let (cx, cy) = center(badge);
     p.quad(centered_rect((cx, cy), 1.0, 12.0), pal.accent, 0.5);
@@ -1099,7 +1152,7 @@ pub(crate) fn draw_ratio(p: &mut Painter, viewport: Rect, drag: SplitDividerDrag
             r(x, badge.y, width / 2.0, height),
             &format!("{value} %"),
             13.0,
-            Color::from_hex(0xFFFFFF),
+            pal.text_primary,
             FontWeight::SemiBold,
         );
     }

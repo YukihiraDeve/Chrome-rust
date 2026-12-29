@@ -245,6 +245,11 @@ impl TabManager {
             .find_map(|(&tab, rx)| rx.try_recv().ok().map(|event| (tab, event)))
     }
 
+    /// Retire le focus mémorisé pour `window_id` afin que la prochaine synchro rende le focus.
+    pub fn invalidate_focus(&mut self, window_id: WindowId) {
+        self.focused_tabs.remove(&window_id);
+    }
+
     /// Libère immédiatement le renderer (WebView incluse) d'un onglet.
     pub fn drop_tab(&mut self, id: TabId) {
         self.focused_tabs.retain(|_, tab| *tab != id);
@@ -629,6 +634,7 @@ impl TabManager {
         pip: Option<(TabId, Rect)>,
         detached_pip: Option<TabId>,
         hide: bool,
+        chrome_holds_focus: bool,
         private: bool,
     ) -> bool {
         let pip = pip.filter(|(id, _)| {
@@ -666,28 +672,33 @@ impl TabManager {
                 }
             }
         }
-        if let Some(id) = active.filter(|_| !hide) {
-            if window.has_focus() && self.focused_tabs.get(&window.id()) != Some(&id) {
-                match self.live.get(&id) {
-                    Some(LiveTab::WebView(view)) if panes.iter().any(|&(pane, _)| pane == id) => {
-                        if let Err(e) = view.native_view().focus() {
-                            tracing::warn!("focus WebView : {e}");
-                        } else {
-                            self.focused_tabs.insert(window.id(), id);
-                        }
-                    }
-                    _ if b
-                        .tab(id)
-                        .is_some_and(|tab| tab.engine != EngineKind::WebView) =>
-                    {
-                        imagine_platform::focus_chrome(window);
+        let decision = decide_sync_focus(
+            self.focused_tabs.get(&window.id()).copied(),
+            active,
+            hide,
+            chrome_holds_focus,
+            window.has_focus(),
+            active.and_then(|id| b.tab(id)).map(|tab| tab.engine),
+            active.is_some_and(|id| panes.iter().any(|&(pane, _)| pane == id)),
+        );
+        match decision {
+            SyncFocusDecision::Clear => {
+                self.focused_tabs.remove(&window.id());
+            }
+            SyncFocusDecision::FocusWebView(id) => {
+                if let Some(LiveTab::WebView(view)) = self.live.get(&id) {
+                    if let Err(e) = view.native_view().focus() {
+                        tracing::warn!("focus WebView : {e}");
+                    } else {
                         self.focused_tabs.insert(window.id(), id);
                     }
-                    _ => {}
                 }
             }
-        } else {
-            self.focused_tabs.remove(&window.id());
+            SyncFocusDecision::FocusChrome(id) => {
+                imagine_platform::focus_chrome(window);
+                self.focused_tabs.insert(window.id(), id);
+            }
+            SyncFocusDecision::Keep => {}
         }
         created_webview
     }
@@ -1136,6 +1147,39 @@ fn resume_pip_view(view: &mut WebViewTabRenderer) -> bool {
         }
     }
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncFocusDecision {
+    Keep,
+    FocusWebView(TabId),
+    FocusChrome(TabId),
+    Clear,
+}
+
+/// Décide qui reçoit le focus natif lors d'une synchronisation de vues : si la chrome retient
+/// le focus (menu, omnibox, dialogue, navigation clavier), la mémorisation est effacée afin
+/// que la WebView reprenne explicitement le focus dès la fermeture, même sur le même onglet.
+pub(crate) fn decide_sync_focus(
+    focused_tab: Option<TabId>,
+    active: Option<TabId>,
+    hide: bool,
+    chrome_holds_focus: bool,
+    window_has_focus: bool,
+    active_engine: Option<EngineKind>,
+    in_panes: bool,
+) -> SyncFocusDecision {
+    let Some(id) = active.filter(|_| !hide && !chrome_holds_focus) else {
+        return SyncFocusDecision::Clear;
+    };
+    if !window_has_focus || focused_tab == Some(id) {
+        return SyncFocusDecision::Keep;
+    }
+    match active_engine {
+        Some(EngineKind::WebView) if in_panes => SyncFocusDecision::FocusWebView(id),
+        Some(engine) if engine != EngineKind::WebView => SyncFocusDecision::FocusChrome(id),
+        _ => SyncFocusDecision::Keep,
+    }
 }
 
 pub(crate) fn tab_should_hide_in_sync_visible(
@@ -2567,5 +2611,45 @@ mod tests {
         };
         let b = restore_browser_with_id_base(Some(s), AppSettings::default(), Vec::new(), 1, 0);
         assert_eq!(b.active_tab, Some(TabId(1)));
+    }
+
+    #[test]
+    fn webview_regains_native_focus_on_same_tab_after_menu_or_dialog_closes() {
+        // Tab 1 (WebView) reçoit initialement le focus.
+        let initial = decide_sync_focus(
+            None,
+            Some(TabId(1)),
+            false,
+            false,
+            true,
+            Some(EngineKind::WebView),
+            true,
+        );
+        assert_eq!(initial, SyncFocusDecision::FocusWebView(TabId(1)));
+
+        // Un menu/dialogue s'ouvre : la chrome retient le focus -> la mémorisation est purgée.
+        let paused = decide_sync_focus(
+            Some(TabId(1)),
+            Some(TabId(1)),
+            false,
+            true,
+            true,
+            Some(EngineKind::WebView),
+            true,
+        );
+        assert_eq!(paused, SyncFocusDecision::Clear);
+
+        // À la fermeture du menu/dialogue (focused_tab = None), le MÊME onglet WebView
+        // doit recevoir explicitement le focus natif.
+        let restored = decide_sync_focus(
+            None,
+            Some(TabId(1)),
+            false,
+            false,
+            true,
+            Some(EngineKind::WebView),
+            true,
+        );
+        assert_eq!(restored, SyncFocusDecision::FocusWebView(TabId(1)));
     }
 }

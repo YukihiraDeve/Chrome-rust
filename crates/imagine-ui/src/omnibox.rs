@@ -4,10 +4,12 @@ use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, Quad, TextAlign};
 use imagine_search::SuggestionKind;
 
+use crate::components::{self, BadgeTone};
 use crate::draw::{approx_text_width, r, truncate, Painter};
 use crate::layout::RenderInput;
 use crate::pages::newtab_search_text_rect;
 use crate::state::{UiAction, UiState};
+use crate::tokens::TypeScale;
 
 const INPUT_H: f32 = 50.0;
 const ROW_H: f32 = 40.0;
@@ -61,14 +63,20 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
         p.magnifier(
             panel.x + 18.0,
             panel.y + (input_h - 15.0) / 2.0,
-            pal.accent_bright,
+            pal.accent_text,
         );
         46.0
     } else {
         8.0
     };
     let tx = panel.x + text_offset;
-    let badge_w = if panel.width >= 280.0 { 104.0 } else { 0.0 };
+    let badge_w = if panel.width >= 320.0 {
+        118.0
+    } else if panel.width >= 280.0 {
+        104.0
+    } else {
+        0.0
+    };
     let text_w = (panel.width - text_offset - badge_w - 24.0_f32.min(panel.width / 4.0)).max(0.0);
     if ui.omnibox_all_selected && !ui.omnibox_input.is_empty() {
         let sw = ui.omnibox_cursor_x_px.clamp(8.0_f32.min(text_w), text_w);
@@ -103,7 +111,8 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
         1.0,
     );
     if badge_w > 0.0 {
-        p.badge(
+        components::badge(
+            p,
             r(
                 panel.x + panel.width - badge_w - 14.0,
                 panel.y + (input_h - 24.0) / 2.0,
@@ -111,7 +120,7 @@ pub fn draw_omnibox(p: &mut Painter, input: &RenderInput<'_>, panel: imagine_eng
                 24.0,
             ),
             input.browser.settings.search_engine.domain(),
-            11.0,
+            BadgeTone::Info,
         );
     }
 
@@ -135,17 +144,15 @@ pub(crate) fn address_placeholder(input: &RenderInput<'_>) -> String {
     )
 }
 
-/// Dessine la pilule URL flottante en état focus + le panneau de suggestions ancré dessous.
-pub fn draw_compact_omnibox(
+/// Dessine uniquement la pilule URL flottante en état focus.
+pub(crate) fn draw_compact_pill_field(
     p: &mut Painter,
     input: &RenderInput<'_>,
     pill: imagine_engine::Rect,
-    dropdown: imagine_engine::Rect,
 ) {
     let pal = p.pal;
     let ui = input.ui;
 
-    // 1. Pilule URL focus au-dessus du voile sombre.
     if pill.width >= 24.0 && pill.height >= 20.0 {
         let radius = pill.height * 0.5;
         p.push_quad(
@@ -190,7 +197,7 @@ pub fn draw_compact_omnibox(
             p.magnifier(
                 start_x,
                 pill.y + (pill.height - 15.0) * 0.5,
-                pal.accent_bright,
+                pal.accent_text,
             );
         }
         let tx = start_x + icon_space;
@@ -240,18 +247,20 @@ pub fn draw_compact_omnibox(
             0.9,
         );
     }
+}
 
+/// Dessine la pilule URL flottante en état focus + le panneau de suggestions ancré dessous.
+pub fn draw_compact_omnibox(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    pill: imagine_engine::Rect,
+    dropdown: imagine_engine::Rect,
+) {
+    draw_compact_pill_field(p, input, pill);
     draw_compact_dropdown(p, input, dropdown);
 }
 
-pub(crate) fn draw_newtab_omnibox(
-    p: &mut Painter,
-    input: &RenderInput<'_>,
-    bar: Rect,
-    dropdown: Rect,
-) {
-    draw_compact_dropdown(p, input, dropdown);
-
+pub(crate) fn draw_newtab_bar_field(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
     if bar.width < 24.0 || bar.height < 20.0 {
         return;
     }
@@ -273,7 +282,7 @@ pub(crate) fn draw_newtab_omnibox(
     p.magnifier(
         bar.x + 14.0,
         bar.y + (bar.height - 15.0) / 2.0,
-        pal.accent_bright,
+        pal.accent_text,
     );
     let engine = input.browser.settings.search_engine.label();
     let field = newtab_search_text_rect(p, bar, engine);
@@ -320,7 +329,18 @@ pub(crate) fn draw_newtab_omnibox(
     );
 }
 
-fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rect) {
+#[allow(dead_code)]
+pub(crate) fn draw_newtab_omnibox(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    bar: Rect,
+    dropdown: Rect,
+) {
+    draw_compact_dropdown(p, input, dropdown);
+    draw_newtab_bar_field(p, input, bar);
+}
+
+pub(crate) fn draw_compact_dropdown(p: &mut Painter, input: &RenderInput<'_>, dropdown: Rect) {
     if dropdown.width < 24.0 || dropdown.height < 24.0 {
         return;
     }
@@ -380,7 +400,7 @@ fn draw_suggestions(
                 p.quad(row, pal.overlay_selected.with_alpha(0.6), 8.0);
             }
             let icon_color = if selected {
-                pal.accent_bright
+                pal.accent_text
             } else {
                 pal.text_muted
             };
@@ -440,14 +460,14 @@ fn draw_suggestions(
     if show_footer {
         // Le moteur s'affiche s'il laisse la place aux rappels ; à l'étroit, « Compléter »
         // puis « Naviguer » s'effacent pour garder « Rechercher » et « Fermer ».
-        let engine_w = if area.width >= 500.0 { 180.0 } else { 0.0 };
+        let engine_w = if area.width >= 530.0 { 190.0 } else { 0.0 };
         let limit = area.x + area.width - 14.0 - engine_w;
         let mut x = area.x + 14.0;
         let mut hints = vec![
-            ("↵", "Rechercher", 22.0, 68.0),
-            ("↑↓", "Naviguer", 28.0, 56.0),
-            ("Tab", "Compléter", 34.0, 62.0),
-            ("Échap", "Fermer", 42.0, 44.0),
+            ("↵", "Rechercher", 24.0, 72.0),
+            ("↑↓", "Naviguer", 30.0, 58.0),
+            ("Tab", "Compléter", 38.0, 66.0),
+            ("Échap", "Fermer", 50.0, 48.0),
         ];
         for optional in ["Tab", "↑↓"] {
             let needed: f32 = hints.iter().map(|(_, _, kw, lw)| kw + lw + 9.0).sum();
@@ -459,9 +479,14 @@ fn draw_suggestions(
             if x + kw + 5.0 + lw > limit {
                 break;
             }
-            p.badge(r(x, footer_y + 8.0, kw, 20.0), key, 10.5);
+            components::badge(p, r(x, footer_y + 8.0, kw, 20.0), key, BadgeTone::Info);
             x += kw + 5.0;
-            p.label(r(x, footer_y, lw, FOOTER_H), label, 11.5, pal.text_muted);
+            p.label(
+                r(x, footer_y, lw, FOOTER_H),
+                label,
+                TypeScale::CAPTION.size,
+                pal.text_muted,
+            );
             x += lw + 4.0;
         }
         if engine_w > 0.0 {
@@ -471,7 +496,7 @@ fn draw_suggestions(
                     "Moteur par défaut : {}",
                     input.browser.settings.search_engine.label()
                 ),
-                11.5,
+                TypeScale::CAPTION.size,
                 pal.text_muted,
                 FontWeight::Regular,
                 TextAlign::Right,

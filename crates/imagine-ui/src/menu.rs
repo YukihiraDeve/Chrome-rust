@@ -10,7 +10,7 @@ use imagine_core::{
 use imagine_engine::Rect;
 use imagine_gpu::{Color, FontWeight, ImageId, Quad, TextAlign, TextSpan};
 
-use crate::customize::draw_switch;
+use crate::components::{self, ButtonSize, ButtonVariant, ControlState};
 use crate::draw::{approx_text_width, r, safe_text_width, short_host, truncate, Painter};
 use crate::layout::{BookmarkDropdownPanel, MainMenuScrollPanel, RenderInput};
 use crate::pages::{
@@ -20,6 +20,7 @@ use crate::state::{
     BookmarkPopoverState, MainMenuFocus, MainSubmenu, PlatformChrome, SettingsSection, UiAction,
     UiState,
 };
+use crate::tokens::{ControlH, Radius, TypeScale};
 
 const MAIN_W: f32 = 288.0;
 const SUBMENU_W: f32 = 354.0;
@@ -398,6 +399,25 @@ fn text_visible_in(text: &TextSpan, view: Rect) -> bool {
         && (view.x + view.width - text.x) > 0.0
 }
 
+/// Retraits gauche et droit du libellé d'une commande : resserrés dans un sous-menu étroit.
+fn item_padding(row_w: f32) -> (f32, f32) {
+    if row_w >= 200.0 {
+        (34.0, 8.0)
+    } else if row_w >= 96.0 {
+        (29.0, 5.0)
+    } else {
+        (6.0, 8.0)
+    }
+}
+
+/// Libellé court d'un réglage, quand la ligne est trop étroite et trop basse pour le nom complet.
+fn short_toggle_label(label: &str) -> &str {
+    match label {
+        "Masquer automatiquement les onglets" => "Masquer les onglets",
+        _ => label,
+    }
+}
+
 fn row_is_readable(layout: &MenuLayout, row: &Row<'_>, zoom_slot: Option<u8>) -> bool {
     let row_h = row.height() * layout.scale;
     if row_h <= 0.0 || layout.row_w <= 0.0 || layout.view.height <= 0.0 {
@@ -416,12 +436,12 @@ fn row_is_readable(layout: &MenuLayout, row: &Row<'_>, zoom_slot: Option<u8>) ->
                 return false;
             }
             let show_icon = layout.row_w >= 96.0;
-            let padding = if show_icon { 34.0 } else { 6.0 };
-            let label_w = layout.row_w - padding - 8.0;
+            let (padding, end_pad) = item_padding(layout.row_w);
+            let label_w = layout.row_w - padding - end_pad;
             show_icon || label_w >= font
         }
         Row::Toggle { .. } => {
-            let font = 11.5_f32.min(row_h - 4.0);
+            let font = TypeScale::CAPTION.size.min(row_h - 4.0);
             let line_h = (font * 1.3).round();
             row_h >= 14.0 && layout.row_w >= 40.0 && font >= 8.0 && layout.view.height >= line_h
         }
@@ -527,13 +547,16 @@ fn draw_rows(
                 }
             }
             Row::Heading(label) if rc.height >= 14.0 => {
-                let width = (rc.width - 20.0).max(0.0);
-                let wide = label.chars().count() as f32 * 11.5 * 0.5 > width;
-                let size = if rc.height < 16.0 || wide { 10.5 } else { 11.5 };
+                let (left, right) = if rc.width >= 200.0 {
+                    (10.0, 10.0)
+                } else {
+                    (6.0, 4.0)
+                };
+                let width = (rc.width - left - right).max(0.0);
                 row_p.text_ex(
-                    r(rc.x + 10.0, rc.y, width, rc.height),
+                    r(rc.x + left, rc.y, width, rc.height),
                     label,
-                    size,
+                    TypeScale::CAPTION.size,
                     p.pal.text_secondary,
                     FontWeight::SemiBold,
                     TextAlign::Left,
@@ -574,7 +597,9 @@ fn draw_rows(
                 action,
             } => {
                 let focused = matches!(focus, RowFocus::Row(i) if i == row_idx);
-                draw_toggle(&mut row_p, rc, label, shortcut, *value, action, focused);
+                draw_toggle(
+                    &mut row_p, input.ui, rc, label, shortcut, *value, action, focused,
+                );
                 if row_p
                     .list
                     .texts
@@ -628,14 +653,14 @@ fn draw_item(
     if font < 8.0 || row.width < MIN_READABLE_ITEM_W {
         return;
     }
-    let end_font = font.min(11.5);
+    let end_font = font.min(TypeScale::CAPTION.size);
     let show_icon = row.width >= 96.0;
-    let padding = if show_icon { 34.0 } else { 6.0 };
+    let (padding, end_pad) = item_padding(row.width);
     // L'estimation prudente majore la largeur réelle d'environ 20 % : on en garde une partie.
     let fits = |font: f32, width: f32| safe_text_width(label, font) * 0.88 <= width;
     let end_room = (safe_text_width(end, end_font) + 4.0).min(row.width * 0.4);
     // À l'étroit, le nom de la commande compte plus que le rappel de son raccourci.
-    let full_w = row.width - padding - 8.0;
+    let full_w = row.width - padding - end_pad;
     let (end, end_w) = if end == "›" || fits(font, full_w - end_room) || full_w < font {
         (end, end_room)
     } else {
@@ -643,7 +668,7 @@ fn draw_item(
     };
     let label_w = full_w - end_w;
     // Un libellé trop long d'un rien est réduit plutôt que coupé.
-    let font = [font, font.min(12.0), font.min(11.5)]
+    let font = [font, font.min(TypeScale::CAPTION.size)]
         .into_iter()
         .find(|size| fits(*size, label_w))
         .unwrap_or(font);
@@ -672,7 +697,7 @@ fn draw_item(
                 glyph,
                 font + 1.0,
                 if *glyph == "✓" {
-                    pal.accent_bright
+                    pal.accent_text
                 } else {
                     pal.text_secondary
                 },
@@ -720,7 +745,12 @@ fn draw_item(
     }
     if !end.is_empty() && end_w >= 5.0 {
         p.text_ex(
-            r(row.x + row.width - end_w - 8.0, row.y, end_w, row.height),
+            r(
+                row.x + row.width - end_w - end_pad,
+                row.y,
+                end_w,
+                row.height,
+            ),
             end,
             end_font,
             pal.text_secondary,
@@ -806,8 +836,10 @@ pub(crate) fn compact_tabs_shortcut(platform: PlatformChrome) -> &'static str {
     shortcut(platform, "⇧⌘E", "Ctrl+Maj+E")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_toggle(
     p: &mut Painter,
+    ui: &UiState,
     row: Rect,
     label: &str,
     shortcut_label: &str,
@@ -821,21 +853,29 @@ fn draw_toggle(
     }
     let has_shortcut = !shortcut_label.is_empty();
     let long_shortcut = shortcut_label.chars().count() >= 7;
-    let sc_font = (if long_shortcut { 10.5_f32 } else { 11.5_f32 }).min(row.height - 3.0);
+    let sc_font = TypeScale::CAPTION.size.min(row.height - 3.0);
     let sc_w = if has_shortcut && row.width >= 180.0 {
         safe_text_width(shortcut_label, sc_font).min(row.width * 0.25)
     } else {
         0.0
     };
-    let switch_w = if row.width >= 90.0 { 34.0 } else { 0.0 };
-    let switch_h = 20.0;
-    let right_margin = if long_shortcut { 6.0 } else { 8.0 };
-    let gap = if long_shortcut { 6.0 } else { 8.0 };
+    let switch_w = if row.width >= 96.0 {
+        ControlH::SWITCH_W
+    } else {
+        0.0
+    };
+    let switch_h = ControlH::SWITCH_H;
+    let right_margin = if long_shortcut { 4.0 } else { 6.0 };
+    let gap = if long_shortcut { 3.0 } else { 5.0 };
     let right_x = row.x + row.width - right_margin;
     let switch_right = right_x - if sc_w > 0.0 { sc_w + gap } else { 0.0 };
-    let label_x = row.x + if long_shortcut { 8.0 } else { 10.0 };
+    let label_x = row.x + if long_shortcut { 5.0 } else { 8.0 };
     let label_w = (switch_right - switch_w - gap - label_x).max(0.0);
-    let base_font = if long_shortcut { 11.5_f32 } else { 12.5_f32 };
+    let base_font = if long_shortcut {
+        TypeScale::CAPTION.size
+    } else {
+        12.5
+    };
     let font = base_font.min(row.height - 4.0);
     let show_label = label_w >= font && font >= 8.0;
     let show_switch = switch_w > 0.0 && row.height >= switch_h;
@@ -843,9 +883,11 @@ fn draw_toggle(
         return;
     }
     if focused {
-        focus_ring(p, row, 7.0);
+        focus_ring(p, row, Radius::SM);
+    } else if p.is_pressed(action) {
+        p.quad(row, pal.state_pressed, Radius::SM);
     } else if p.is_hovered(action) {
-        p.quad(row, pal.overlay_selected, 7.0);
+        p.quad(row, pal.overlay_selected, Radius::SM);
     }
     p.hit(row, action.clone());
     if sc_w > 0.0 {
@@ -859,7 +901,9 @@ fn draw_toggle(
         );
     }
     if show_switch {
-        draw_switch(
+        let switch_t = ui.motion.toggle_value(action.anim_tag(), value);
+        let state = ControlState::from_ui(ui, action, false, false);
+        components::toggle_switch(
             p,
             r(
                 switch_right - switch_w,
@@ -867,8 +911,9 @@ fn draw_toggle(
                 switch_w,
                 switch_h,
             ),
-            value,
-            true,
+            switch_t,
+            state,
+            None,
         );
     }
     if show_label {
@@ -892,7 +937,7 @@ fn draw_toggle(
         }
         let two_lines = (!has_shortcut || label_w < 130.0)
             && text_w > label_w
-            && wrapped_font >= 8.0
+            && wrapped_font >= TypeScale::CAPTION.size
             && row.height >= 2.0 * line_h + 4.0;
         if two_lines {
             let text_h = 2.0 * line_h;
@@ -909,10 +954,23 @@ fn draw_toggle(
             .multiline();
             p.list.push_text(span);
         } else {
-            let (font, char_factor) = if !has_shortcut && text_w > label_w {
-                (font.min((font * label_w / text_w).floor().max(8.0)), 0.56)
+            let label = if text_w > label_w && !has_shortcut {
+                short_toggle_label(label)
             } else {
-                (font, if long_shortcut { 0.45 } else { 0.48 })
+                label
+            };
+            let text_w = approx_text_width(label, font);
+            let (font, char_factor) = if !has_shortcut && text_w > label_w {
+                (
+                    font.min(
+                        (font * label_w / text_w)
+                            .floor()
+                            .max(TypeScale::CAPTION.size),
+                    ),
+                    0.56,
+                )
+            } else {
+                (font, if long_shortcut { 0.43 } else { 0.48 })
             };
             p.label(
                 r(label_x, row.y, label_w, row.height),
@@ -2128,7 +2186,7 @@ fn draw_folder_rows(
                 let icon_rect = r(rc.x + 6.0, rc.y + (height - 20.0) / 2.0, 20.0, 20.0);
                 let label_x = match icon {
                     Icon::Bookmark(mono) if rc.width >= 70.0 => {
-                        list.monogram(icon_rect, mono, 10.0);
+                        list.monogram(icon_rect, mono, TypeScale::CAPTION.size);
                         icon_rect.x + 30.0
                     }
                     Icon::Folder if rc.width >= 70.0 => {
@@ -2341,7 +2399,7 @@ pub(crate) fn draw_bookmark_popover(
     let check = r(title.x, title.y + (title.height - tick) / 2.0, tick, tick);
     p.quad(check, pal.accent_soft, tick / 2.0);
     if tick >= 10.0 {
-        p.centered(check, "✓", 13.0, pal.accent_bright, FontWeight::SemiBold);
+        p.centered(check, "✓", 13.0, pal.accent_text, FontWeight::SemiBold);
     }
     let heading = if state.is_new {
         "Favori ajouté"
@@ -2367,23 +2425,44 @@ pub(crate) fn draw_bookmark_popover(
 
     form_label(p, body(54.0, 20.0), "Nom");
     let name = body(77.0, 36.0);
-    p.bordered(name, pal.surface_alt, 8.0, pal.accent_bright);
+    let field_focused = input
+        .ui
+        .focused_action
+        .as_ref()
+        .is_none_or(|a| *a == UiAction::FocusBookmarkPopoverTitle);
+    p.push_quad(
+        Quad::rounded(
+            name.x,
+            name.y,
+            name.width,
+            name.height,
+            pal.surface,
+            Radius::SM,
+        )
+        .with_border(pal.border_control, if field_focused { 2.0 } else { 1.0 }),
+    );
+    if field_focused {
+        components::focus_ring(p, name, Radius::SM, input.ui.keyboard_focus_visible);
+    }
     let text = r(name.x + 12.0, name.y, name.width - 24.0, name.height);
     if text.height >= 18.0 {
-        let focus = FieldFocus::new(true, input.ui);
+        let focus = FieldFocus::new(field_focused, input.ui);
         draw_field_text(p, text, &state.title, "Nom du favori", 13.0, focus);
     } else {
         field_label(p, text, &state.title);
     }
+    p.hit(name, UiAction::FocusBookmarkPopoverTitle);
 
     form_label(p, body(124.0, 20.0), "Dossier");
     let selector = body(147.0, 36.0);
-    let selector_fill = if p.is_hovered(&UiAction::TogglePopoverFolderMenu) {
-        pal.surface_hover
+    let selector_fill = if p.is_pressed(&UiAction::TogglePopoverFolderMenu) {
+        pal.state_pressed
+    } else if p.is_hovered(&UiAction::TogglePopoverFolderMenu) {
+        pal.state_hover
     } else {
-        pal.surface_alt
+        pal.surface
     };
-    p.bordered(selector, selector_fill, 8.0, pal.border);
+    p.bordered(selector, selector_fill, Radius::SM, pal.border_control);
     field_label(
         p,
         r(
@@ -2426,38 +2505,45 @@ pub(crate) fn draw_bookmark_popover(
     let footer = body(natural - 53.0, 34.0);
     let mut x = footer.x;
     for (label, action, fraction) in [
-        ("Supprimer", UiAction::RemovePopoverBookmark, 0.31),
+        ("Supprimer", UiAction::RemovePopoverBookmark, 0.33),
         (
             "Plus d’options…",
             UiAction::OpenInternalPage(InternalPage::Bookmarks),
-            0.42,
+            0.40,
         ),
         ("Terminé", UiAction::CloseBookmarkPopover, 0.27),
     ] {
-        let gap = 7.0_f32.min(footer.width * 0.04);
-        let button = r(x, footer.y, footer.width * fraction - gap, footer.height);
-        let (fill, color, border) = match action {
-            UiAction::RemovePopoverBookmark => (pal.overlay_bg, pal.danger, pal.overlay_bg),
-            UiAction::CloseBookmarkPopover => (pal.accent, pal.on_accent, pal.accent),
-            _ => (pal.surface_alt, pal.text_primary, pal.border),
+        let gap = 6.0_f32.min(footer.width * 0.03);
+        let bw = (footer.width * fraction - gap).max(0.0);
+        let button = r(
+            x,
+            footer.y + (footer.height - ControlH::COMPACT) * 0.5,
+            bw,
+            ControlH::COMPACT,
+        );
+        let variant = match action {
+            UiAction::RemovePopoverBookmark => ButtonVariant::Danger,
+            UiAction::CloseBookmarkPopover => ButtonVariant::Primary,
+            _ => ButtonVariant::Secondary,
         };
-        let fill = match (p.is_hovered(&action), &action) {
-            (true, UiAction::CloseBookmarkPopover) => pal.accent_bright,
-            (true, _) => pal.overlay_selected,
-            (false, _) => fill,
-        };
-        p.bordered(button, fill, 8.0, border);
-        let font = 12.0_f32.min(button.height);
+        let state = ControlState::from_ui(input.ui, &action, false, false);
+        let font = TypeScale::CAPTION.size.min(button.height);
         if font >= 8.0 && button.width > font {
-            p.centered(
+            let pad = 8.0_f32.min(button.width * 0.25);
+            let inner_w = (button.width - 2.0 * pad).max(4.0);
+            let label = crate::pages::fit_label(label, inner_w, font);
+            components::button(
+                p,
                 button,
-                &truncate(label, (button.width / (font * 0.54)) as usize),
-                font,
-                color,
-                FontWeight::SemiBold,
+                &label,
+                variant,
+                ButtonSize::Compact,
+                state,
+                Some(action),
             );
+        } else {
+            p.hit(button, action);
         }
-        p.hit(button, action);
         x += footer.width * fraction;
     }
     panel
@@ -2543,8 +2629,8 @@ pub(crate) fn draw_password_picker(
         );
         list.label(
             r(row.x + 10.0, row.y + 22.0, text_w, 18.0),
-            &truncate(domain, (text_w / 6.0) as usize),
-            11.5,
+            &truncate(domain, (text_w / 6.2) as usize),
+            TypeScale::CAPTION.size,
             pal.text_secondary,
         );
     }
@@ -2575,7 +2661,12 @@ fn folders_root(id: i64) -> bool {
 
 fn form_label(p: &mut Painter, row: Rect, text: &str) {
     if row.height >= 8.0 && row.width >= 8.0 {
-        p.label(row, text, 11.5_f32.min(row.height), p.pal.text_secondary);
+        p.label(
+            row,
+            text,
+            TypeScale::CAPTION.size.min(row.height),
+            p.pal.text_secondary,
+        );
     }
 }
 
@@ -2969,7 +3060,7 @@ mod tests {
         assert!(initial.main_menu_panels[0].scroll_limit > 0.0);
         let list = initial.overlay_list.as_ref().unwrap();
         assert!(
-            list.texts.iter().all(|t| t.size >= 10.5),
+            list.texts.iter().all(|t| t.size >= TypeScale::CAPTION.size),
             "tous les libellés visibles restent lisibles"
         );
         // Chaque hitbox interactive (hors fond NoOp / pont KeepSubmenuOpen) possède un texte visible.

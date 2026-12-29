@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use imagine_core::{Bookmark, BrowserState, SplitEdge, TabId, BOOKMARKS_BAR_FOLDER_ID};
 use imagine_engine::Rect;
 use imagine_ui::layout::BOOKMARK_BAR_GAP;
+use imagine_ui::tokens::{damped_spring_step, SPRING_RATE};
 use imagine_ui::{
     BookmarkDragPreview, BookmarkDragSurface, FrameOutput, PlatformChrome, BOOKMARK_MANAGER_ROW_H,
 };
@@ -382,15 +383,24 @@ pub(super) fn advance_bookmark_offsets(
     offsets: &mut HashMap<i64, (f32, f32)>,
     targets: &HashMap<i64, (f32, f32)>,
     dt: f32,
+    reduced_motion: bool,
 ) {
+    if reduced_motion {
+        offsets.clear();
+        for (&id, &target) in targets {
+            if target != (0.0, 0.0) {
+                offsets.insert(id, target);
+            }
+        }
+        return;
+    }
     for &id in targets.keys() {
         offsets.entry(id).or_default();
     }
-    let k = 1.0 - (-18.0 * dt).exp();
     offsets.retain(|id, offset| {
         let target = targets.get(id).copied().unwrap_or_default();
-        offset.0 += (target.0 - offset.0) * k;
-        offset.1 += (target.1 - offset.1) * k;
+        offset.0 = damped_spring_step(offset.0, target.0, SPRING_RATE, dt);
+        offset.1 = damped_spring_step(offset.1, target.1, SPRING_RATE, dt);
         if (target.0 - offset.0).hypot(target.1 - offset.1) < 0.4 {
             *offset = target;
         }
@@ -603,17 +613,23 @@ mod tests {
             let targets = bookmark_drag_offsets(rows, &preview, target);
             assert_eq!(targets, [(2, forward), (3, forward)].into());
             let mut offsets = HashMap::new();
-            advance_bookmark_offsets(&mut offsets, &targets, 0.016);
+            advance_bookmark_offsets(&mut offsets, &targets, 0.016, false);
             let one_frame = offsets[&2];
             assert!(one_frame.0.hypot(one_frame.1) > 0.0);
             assert!(one_frame.0.hypot(one_frame.1) < forward.0.hypot(forward.1));
             for _ in 0..60 {
-                advance_bookmark_offsets(&mut offsets, &targets, 0.016);
+                advance_bookmark_offsets(&mut offsets, &targets, 0.016, false);
             }
             assert_eq!(offsets, targets);
             for _ in 0..60 {
-                advance_bookmark_offsets(&mut offsets, &HashMap::new(), 0.016);
+                advance_bookmark_offsets(&mut offsets, &HashMap::new(), 0.016, false);
             }
+            assert!(offsets.is_empty());
+
+            // En mouvement réduit, le glisser-déposer des favoris passe en 0 ms.
+            advance_bookmark_offsets(&mut offsets, &targets, 0.016, true);
+            assert_eq!(offsets, targets);
+            advance_bookmark_offsets(&mut offsets, &HashMap::new(), 0.016, true);
             assert!(offsets.is_empty());
 
             preview.bookmark_id = 3;

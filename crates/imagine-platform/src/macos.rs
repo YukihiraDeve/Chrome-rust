@@ -347,6 +347,40 @@ pub fn write_clipboard_text(text: &str) -> bool {
     unsafe { pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) }
 }
 
+pub fn open_file(path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    if path.trim().is_empty() || !p.exists() {
+        return Err("Fichier introuvable".into());
+    }
+    let status = Command::new("/usr/bin/open")
+        .arg(p)
+        .status()
+        .map_err(|e| format!("Impossible d’ouvrir le fichier : {e}"))?;
+    if !status.success() {
+        return Err(format!("Impossible d’ouvrir le fichier ({status})."));
+    }
+    Ok(())
+}
+
+pub fn reveal_in_folder(path: &str) -> Result<(), String> {
+    let p = std::path::Path::new(path);
+    if path.trim().is_empty() {
+        return Err("Chemin introuvable".into());
+    }
+    let status = if p.exists() {
+        Command::new("/usr/bin/open").args(["-R"]).arg(p).status()
+    } else if let Some(parent) = p.parent().filter(|d| d.exists()) {
+        Command::new("/usr/bin/open").arg(parent).status()
+    } else {
+        return Err("Dossier introuvable".into());
+    }
+    .map_err(|e| format!("Impossible d’afficher le dossier : {e}"))?;
+    if !status.success() {
+        return Err(format!("Impossible d’afficher le dossier ({status})."));
+    }
+    Ok(())
+}
+
 pub(crate) fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
     MainThreadMarker::new()?;
     let handle = window.window_handle().ok()?;

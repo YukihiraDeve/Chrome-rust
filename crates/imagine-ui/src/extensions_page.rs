@@ -11,22 +11,23 @@ use imagine_core::webextensions::WebExtension;
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, TextAlign};
 
-use crate::customize::draw_switch;
+use crate::components::{self, BadgeTone, ButtonSize, ButtonVariant, ControlState};
 use crate::dialog::{self, clamp_lines, clean, fit_text, wrap_text, LINE_H};
 use crate::draw::{r, safe_text_width, truncate, Painter};
-use crate::layout::RenderInput;
+use crate::layout::{FrameOutput, RenderInput};
 use crate::pages::{accent_button, button, small_button};
 use crate::state::{ExtensionsView, UiAction, UiState};
+use crate::tokens::{ControlH, MaxWidth, Radius, Space, TypeScale};
 
-const RIGHT_SIZE: f32 = 11.5;
+const RIGHT_SIZE: f32 = TypeScale::CAPTION.size;
 /// Retrait du texte d'un droit après sa puce.
 const BULLET_W: f32 = 12.0;
 const ROW_PAD: f32 = 10.0;
 const ROW_GAP: f32 = 8.0;
 const PAGER_H: f32 = 30.0;
-const SWITCH_W: f32 = 40.0;
-const SWITCH_H: f32 = 22.0;
-const BTN_H: f32 = 28.0;
+const SWITCH_W: f32 = ControlH::SWITCH_W;
+const SWITCH_H: f32 = ControlH::SWITCH_H;
+const BTN_H: f32 = ControlH::COMPACT;
 const MODAL_MAX_H: f32 = 480.0;
 const ADD_LABEL: &str = "+ Ajouter un fichier";
 const WEB_LABEL: &str = "WebExtension MV3 expérimentale";
@@ -145,16 +146,24 @@ fn column(rc: Rect, max_w: f32) -> Rect {
     )
 }
 
-fn danger_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
-    let pal = p.pal;
-    let fill = if p.is_hovered(&action) {
-        pal.surface_hover
-    } else {
-        pal.surface_alt
-    };
-    p.bordered(rc, fill, 8.0, pal.border);
-    p.centered(rc, label, 12.0, pal.danger, FontWeight::Medium);
-    p.hit(rc, action);
+fn danger_button(p: &mut Painter, ui: &UiState, rc: Rect, label: &str, action: UiAction) {
+    let size = ButtonSize::Compact;
+    let pad = Space::SM.min(rc.width * 0.25);
+    let fitted = fit_text(
+        label,
+        (rc.width - 2.0 * pad).max(4.0),
+        TypeScale::CHROME.size,
+    );
+    let state = ControlState::from_ui(ui, &action, false, false);
+    components::button(
+        p,
+        rc,
+        &fitted,
+        ButtonVariant::Danger,
+        size,
+        state,
+        Some(action),
+    );
 }
 
 /// Barre « ‹ Précédent · Page n/N · Suivant › ».
@@ -333,6 +342,7 @@ fn paginate(items: &[PaginateItem], avail: f32) -> Vec<Vec<Segment>> {
 #[allow(clippy::too_many_arguments)]
 fn draw_segment(
     p: &mut Painter,
+    ui: &UiState,
     card: Rect,
     m: &ExtensionView<'_>,
     enabled: bool,
@@ -342,7 +352,7 @@ fn draw_segment(
     narrow: bool,
 ) {
     let pal = p.pal;
-    p.bordered(card, pal.surface, 10.0, pal.border);
+    p.bordered(card, pal.surface, Radius::LG, pal.border);
     let inner_x = card.x + 12.0;
     let inner_w = (card.width - 24.0).max(0.0);
     let mut name = format!("{} · {}", clean(m.name), clean(m.version));
@@ -352,6 +362,8 @@ fn draw_segment(
     let remove = UiAction::RequestRemoveExtension(m.id.to_owned());
     let toggle = UiAction::ToggleExtension(m.id.to_owned());
     let state = if enabled { "Activée" } else { "Désactivée" };
+    let switch_t = ui.motion.toggle_value(toggle.anim_tag(), enabled);
+    let toggle_state = ControlState::from_ui(ui, &toggle, false, false);
     let mut y = card.y + ROW_PAD;
     if narrow {
         p.text_ex(
@@ -364,21 +376,21 @@ fn draw_segment(
         );
         y += 26.0;
         let sw = r(inner_x, y + (BTN_H - SWITCH_H) / 2.0, SWITCH_W, SWITCH_H);
-        draw_switch(p, sw, enabled, true);
-        p.hit(sw, toggle);
+        components::toggle_switch(p, sw, switch_t, toggle_state, Some(toggle));
         let btn_w = 84.0_f32.min((inner_w - SWITCH_W - 8.0).max(28.0));
         let btn = r(card.x + card.width - 12.0 - btn_w, y, btn_w, BTN_H);
         let label_w = (btn.x - 8.0 - (sw.x + SWITCH_W + 8.0)).max(0.0);
-        if label_w >= safe_text_width(state, 12.0) {
+        if label_w >= safe_text_width(state, TypeScale::CAPTION.size) {
             p.label(
                 r(sw.x + SWITCH_W + 8.0, y, label_w, BTN_H),
                 state,
-                12.0,
+                TypeScale::CAPTION.size,
                 pal.text_secondary,
             );
         }
         danger_button(
             p,
+            ui,
             btn,
             if btn_w >= 80.0 { "Supprimer…" } else { "×" },
             remove,
@@ -395,7 +407,7 @@ fn draw_segment(
         p.text_ex(
             label,
             state,
-            12.0,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
             FontWeight::Regular,
             TextAlign::Right,
@@ -409,9 +421,8 @@ fn draw_segment(
             FontWeight::SemiBold,
             TextAlign::Left,
         );
-        draw_switch(p, sw, enabled, true);
-        p.hit(sw, toggle);
-        danger_button(p, btn, "Supprimer…", remove);
+        components::toggle_switch(p, sw, switch_t, toggle_state, Some(toggle));
+        danger_button(p, ui, btn, "Supprimer…", remove);
     }
     y += BTN_H;
     if seg.first && !m.description.trim().is_empty() {
@@ -426,7 +437,9 @@ fn draw_segment(
     if seg.first {
         if let Some(new_ver) = update_ver {
             y += 3.0;
-            let upd_w = (safe_text_width("Mettre à jour", 12.5) + 20.0).min(inner_w);
+            let upd_w = (safe_text_width("Mettre à jour", TypeScale::CHROME.size) + 26.0)
+                .max("Mettre à jour".chars().count() as f32 * TypeScale::CHROME.size * 0.54 + 20.0)
+                .min(inner_w);
             let upd_btn = r(card.x + card.width - 12.0 - upd_w, y, upd_w, BTN_H);
             let note_w = (upd_btn.x - 8.0 - inner_x).max(0.0);
             if note_w >= 70.0 {
@@ -512,12 +525,21 @@ fn draw_catalog_segment(
     };
 
     let draw_action = |p: &mut Painter, rc: Rect, label: &str, act: Option<UiAction>| {
-        let fitted = fit_text(label, (rc.width - 10.0).max(8.0), 12.0);
+        let pad = Space::SM.min(rc.width * 0.25);
+        let fitted = fit_text(
+            label,
+            (rc.width - 2.0 * pad).max(6.0),
+            TypeScale::CAPTION.size,
+        );
         match act {
             Some(a) => accent_button(p, rc, &fitted, a),
             None => {
-                p.bordered(rc, pal.badge_bg, 8.0, pal.border);
-                p.centered(rc, &fitted, 12.0, pal.text_secondary, FontWeight::Medium);
+                let tone = if conflict {
+                    BadgeTone::Warning
+                } else {
+                    BadgeTone::Success
+                };
+                components::badge(p, rc, &fitted, tone);
             }
         }
     };
@@ -539,8 +561,8 @@ fn draw_catalog_segment(
             if note_w >= 24.0 {
                 p.label(
                     r(inner_x, y, note_w, BTN_H),
-                    &fit_text(note, note_w, 11.5),
-                    11.5,
+                    &fit_text(note, note_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_secondary,
                 );
             }
@@ -550,14 +572,14 @@ fn draw_catalog_segment(
         let action_rc = r(card.x + card.width - 12.0 - btn_w, y, btn_w, BTN_H);
         let mut right_edge = action_rc.x;
         if let Some(note) = &installed_note {
-            let note_w =
-                (safe_text_width(note, 11.5) + 8.0).min((right_edge - inner_x - 80.0).max(0.0));
+            let note_w = (safe_text_width(note, TypeScale::CAPTION.size) + 8.0)
+                .min((right_edge - inner_x - 80.0).max(0.0));
             if note_w >= 40.0 {
                 let note_rc = r(right_edge - 8.0 - note_w, y, note_w, BTN_H);
                 p.text_ex(
                     note_rc,
-                    &fit_text(note, note_w, 11.5),
-                    11.5,
+                    &fit_text(note, note_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_secondary,
                     FontWeight::Regular,
                     TextAlign::Right,
@@ -593,21 +615,17 @@ fn draw_catalog_segment(
         let full_meta = format!("{cat} · {publisher}{full_tail}");
         let compact_pub = format!("{cat} · {}{full_tail}", truncate(&publisher, 16));
         let short_meta = format!("{cat} · {publisher}{short_tail}");
-        let meta = if inner_w >= safe_text_width(&full_meta, 11.5) {
+        let cap = TypeScale::CAPTION.size;
+        let meta = if inner_w >= safe_text_width(&full_meta, cap) {
             full_meta
-        } else if inner_w >= safe_text_width(&compact_pub, 11.5) {
+        } else if inner_w >= safe_text_width(&compact_pub, cap) {
             compact_pub
-        } else if inner_w >= safe_text_width(&short_meta, 11.5) {
+        } else if inner_w >= safe_text_width(&short_meta, cap) {
             short_meta
         } else {
-            fit_text(&short_meta, inner_w, 11.5)
+            fit_text(&short_meta, inner_w, cap)
         };
-        p.label(
-            r(inner_x, y, inner_w, 16.0),
-            &meta,
-            11.5,
-            pal.text_secondary,
-        );
+        p.label(r(inner_x, y, inner_w, 16.0), &meta, cap, pal.text_secondary);
         y += 16.0;
 
         if !m.description.trim().is_empty() {
@@ -641,12 +659,14 @@ fn draw_catalog_segment(
 fn draw_view_tab(p: &mut Painter, rc: Rect, label: &str, active: bool, action: UiAction) {
     if active {
         let pal = p.pal;
-        let fill = if p.is_hovered(&action) {
-            pal.surface_hover
+        let fill = if p.is_pressed(&action) {
+            pal.state_pressed
+        } else if p.is_hovered(&action) {
+            pal.state_hover
         } else {
             pal.accent_soft
         };
-        p.bordered(rc, fill, 8.0, pal.accent);
+        p.bordered(rc, fill, Radius::SM, pal.accent);
         p.centered(rc, label, 12.0, pal.text_primary, FontWeight::SemiBold);
         p.hit(rc, action);
     } else {
@@ -708,10 +728,18 @@ fn draw_view_tabs(p: &mut Painter, ui: &UiState, rc: Rect) {
     );
 }
 
-pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
+    // La page est paginée : tout son contenu tient dans `rc`, sans défilement.
+    let first_hit = p.hits.len();
+    draw_view(p, input, rc);
+    out.record_page_scroll(rc, 0.0, p.hits[first_hit..].iter().cloned());
+    draw_dialogs(p, input, rc);
+}
+
+fn draw_view(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let pal = p.pal;
     let ui = input.ui;
-    let col = column(rc, 760.0);
+    let col = column(rc, MaxWidth::WIDE);
     let wide = col.width >= 440.0;
     let very_short = rc.height < 160.0;
     let short = rc.height < 360.0;
@@ -727,7 +755,9 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         34.0
     };
     let title_size = if compact_title { 18.0 } else { 22.0 };
-    let add_w = (safe_text_width(ADD_LABEL, 12.5) + 12.0).min(col.width);
+    let add_w = (safe_text_width(ADD_LABEL, TypeScale::CHROME.size) + 24.0)
+        .max(ADD_LABEL.chars().count() as f32 * TypeScale::CHROME.size * 0.54 + 20.0)
+        .min(col.width);
     // Le bouton se place à droite du titre dès qu'il y a la place : gagne une ligne en petite fenêtre.
     let inline_add = col.width - add_w - 8.0 >= safe_text_width("Extensions", title_size);
     let title_w = if inline_add && !ui.extension_private {
@@ -841,11 +871,13 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                     let btn_y = y + h + 8.0;
                     if btn_y + BTN_H <= rc.y + rc.height {
                         let bw =
-                            (safe_text_width("Parcourir le catalogue", 12.5) + 24.0).min(col.width);
+                            (safe_text_width("Parcourir le catalogue", TypeScale::CHROME.size)
+                                + 24.0)
+                                .min(col.width);
                         accent_button(
                             p,
                             r(col.x, btn_y, bw, BTN_H),
-                            &fit_text("Parcourir le catalogue", (bw - 10.0).max(8.0), 12.5),
+                            "Parcourir le catalogue",
                             UiAction::SetExtensionsView(ExtensionsView::Catalog),
                         );
                     }
@@ -878,8 +910,14 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             }
         }
     }
+}
 
-    // ── Fenêtres modales ──
+/// Consentement d'installation et confirmation de suppression.
+fn draw_dialogs(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+    let ui = input.ui;
+    if ui.extension_private {
+        return;
+    }
     // Même priorité que ConfirmInstall dans l’application.
     let pending = ui
         .webextension_pending
@@ -888,19 +926,27 @@ pub(crate) fn draw(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         .or_else(|| ui.extension_pending.as_ref().map(ExtensionView::imagine));
     let remove_id = ui.extension_pending_remove.as_deref();
     if pending.is_some() || remove_id.is_some() {
+        let progress = ui.motion.dialog.clamp(0.0, 1.0);
         let mut modal = p.layer();
         let dismiss = if pending.is_some() {
             UiAction::CancelExtensionInstall
         } else {
             UiAction::CancelRemoveExtension
         };
-        dialog::scrim(&mut modal, rc, 0.0, dismiss);
-        if let Some(m) = pending {
-            draw_consent(&mut modal, input, rc, m);
+        dialog::scrim_alpha(&mut modal, rc, 0.0, progress, dismiss);
+        let after_scrim = modal.hits.len();
+        let mut card_layer = modal.layer();
+        let card_rc = if let Some(m) = pending {
+            draw_consent(&mut card_layer, input, rc, m)
         } else if let Some(id) = remove_id {
-            draw_remove_confirm(&mut modal, input, rc, id);
-        }
-        p.append_as_overlay(modal);
+            draw_remove_confirm(&mut card_layer, input, rc, id)
+        } else {
+            rc
+        };
+        card_layer.multiply_alpha(progress);
+        card_layer.translate_visual(0.0, dialog::modal_slide_y(rc, card_rc, progress));
+        modal.append(card_layer);
+        p.append_modal_overlay(modal, after_scrim);
     }
 }
 
@@ -1000,6 +1046,7 @@ fn draw_list(
         let h = fixed + (seg.to - seg.from) as f32 * LINE_H;
         draw_segment(
             p,
+            ui,
             r(col.x, y, col.width, h),
             ext,
             *enabled,
@@ -1130,7 +1177,7 @@ fn draw_status_lines(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, w
         p.label(
             r(x, y + i as f32 * LINE_H, w, LINE_H),
             line,
-            11.5,
+            TypeScale::CAPTION.size,
             pal.danger,
         );
     }
@@ -1140,11 +1187,11 @@ fn draw_status_lines(p: &mut Painter, input: &RenderInput<'_>, x: f32, y: f32, w
 fn status_lines(status: Option<&str>, w: f32) -> Vec<String> {
     status
         .filter(|s| !s.trim().is_empty())
-        .map(|s| clamp_lines(wrap_text(&clean(s), w, 11.5), 2))
+        .map(|s| clamp_lines(wrap_text(&clean(s), w, TypeScale::CAPTION.size), 2))
         .unwrap_or_default()
 }
 
-fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: ExtensionView<'_>) {
+fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: ExtensionView<'_>) -> Rect {
     let pal = p.pal;
     let ui = input.ui;
     let pad = dialog::padding(rc);
@@ -1154,7 +1201,7 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
     let iw = (width - 2.0 * pad).max(8.0);
 
     let (title, meta, ok_label) = if m.web {
-        let label = if iw >= safe_text_width(WEB_LABEL, 11.5) {
+        let label = if iw >= safe_text_width(WEB_LABEL, TypeScale::CAPTION.size) {
             WEB_LABEL
         } else {
             "MV3 expérimentale"
@@ -1200,7 +1247,7 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
         )
     };
     let meta_lines = clamp_lines(
-        wrap_text(&meta, iw, 11.5),
+        wrap_text(&meta, iw, TypeScale::CAPTION.size),
         if max_h < 300.0 { 1 } else { 2 },
     );
     let desc_cap = (((max_h - 230.0) / LINE_H).floor().clamp(0.0, 3.0)) as usize;
@@ -1231,13 +1278,12 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
     let lines = rights_lines(&m.permissions, iw);
     let all_fit = fixed + lines.len() as f32 * LINE_H <= max_h;
     if rc.width < dialog::MIN_W || (!all_fit && fixed + PAGER_H + 8.0 + LINE_H > max_h) {
-        dialog::too_small(
+        return dialog::too_small(
             p,
             rc,
             "Fenêtre trop petite : agrandissez-la pour examiner les droits avant d’installer.",
             UiAction::CancelExtensionInstall,
         );
-        return;
     }
     let (ranges, card_h) = if all_fit {
         (vec![(0, lines.len())], fixed + lines.len() as f32 * LINE_H)
@@ -1254,7 +1300,12 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
     dialog::title(p, r(card.x + pad, y, iw, 26.0), &title);
     y += 26.0;
     for line in &meta_lines {
-        p.label(r(card.x + pad, y, iw, LINE_H), line, 11.5, pal.text_muted);
+        p.label(
+            r(card.x + pad, y, iw, LINE_H),
+            line,
+            TypeScale::CAPTION.size,
+            pal.text_muted,
+        );
         y += LINE_H;
     }
     y += 6.0;
@@ -1325,9 +1376,10 @@ fn draw_consent(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, m: Extension
         dialog::Tone::Accent,
         Some(ui.dialog_confirm_focused),
     );
+    card
 }
 
-fn draw_remove_confirm(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, id: &str) {
+fn draw_remove_confirm(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, id: &str) -> Rect {
     let iw = (420.0_f32.min(rc.width - 16.0) - 2.0 * dialog::padding(rc)).max(8.0);
     let label = if let Some(e) = input.ui.webextensions.iter().find(|e| e.id == id) {
         format!(
@@ -1359,5 +1411,5 @@ fn draw_remove_confirm(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, id: &
             confirm_focused: input.ui.dialog_confirm_focused,
             too_small: "Fenêtre trop petite : agrandissez-la pour confirmer la suppression.",
         },
-    );
+    )
 }

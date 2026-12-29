@@ -230,6 +230,9 @@ pub struct TextSpan {
     pub weight: FontWeight,
     pub align: TextAlign,
     pub single_line: bool,
+    /// Fenêtre de découpe `[x, y, largeur, hauteur]`, dans le même repère que `x`/`y`. Elle ne
+    /// participe pas à la mise en page : l'animer ne refaçonne jamais le texte.
+    pub clip_rect: Option<[f32; 4]>,
 }
 
 impl TextSpan {
@@ -254,6 +257,7 @@ impl TextSpan {
             weight: FontWeight::Regular,
             align: TextAlign::Left,
             single_line: true,
+            clip_rect: None,
         }
     }
 
@@ -275,6 +279,12 @@ impl TextSpan {
     /// Autorise le retour à la ligne automatique.
     pub fn multiline(mut self) -> Self {
         self.single_line = false;
+        self
+    }
+
+    /// Restreint l'affichage à un rectangle, sans changer la mise en page du texte.
+    pub fn with_clip(mut self, x: f32, y: f32, w: f32, h: f32) -> Self {
+        self.clip_rect = Some([x, y, w, h]);
         self
     }
 }

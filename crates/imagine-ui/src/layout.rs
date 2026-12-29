@@ -1,6 +1,6 @@
 //! Composition d'une frame : chrome (onglets, barre d'outils / sidebar), page, overlay.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use imagine_core::{
@@ -15,17 +15,17 @@ use imagine_gpu::{Color, DrawList, FontWeight, Quad, QuadIcon, TextAlign, TextSp
 use imagine_platform::MemorySnapshot;
 use imagine_search::HistoryEntry;
 
-use crate::dialog;
 use crate::draw::{
     approx_text_width, contains, r, safe_text_width, short_host, truncate, Painter, DISABLED_ALPHA,
 };
 use crate::pages::{accent_button, small_button, text_field, FieldFocus};
 use crate::state::{
     BookmarkDragPreview, BookmarkDragSurface, ContextMenuState, HitBox, MainSubmenu,
-    PlatformChrome, UiAction, UiState, DEFAULT_PIP_ASPECT,
+    PlatformChrome, ToastMessage, ToastTone, UiAction, UiState, DEFAULT_PIP_ASPECT,
 };
 use crate::theme::ThemePalette;
-use crate::{customize, menu, omnibox, pages, split_ui};
+use crate::tokens::{Radius, TypeScale};
+use crate::{components, customize, dialog, menu, omnibox, pages, split_ui};
 
 pub const TAB_BAR_H: f32 = 38.0;
 pub const TOOLBAR_H: f32 = 44.0;
@@ -36,7 +36,7 @@ pub const COMPACT_TOP_SAFE_H: f32 = 56.0;
 pub const COMPACT_TOP_EDGE_TRIGGER_H: f32 = 6.0;
 pub const SPLIT_PANE_HEADER_H: f32 = 48.0;
 pub const SPLIT_PANE_PAD: f32 = 6.0;
-const WIN_BTN_H: f32 = 38.0;
+const WIN_BTN_H: f32 = 46.0;
 const WIN_BTN_V: f32 = 38.0;
 const PROGRESS_H: f32 = 2.5;
 const DOTS_W: f32 = 30.0;
@@ -151,6 +151,24 @@ pub struct FrameOutput {
     pub tab_rects: Vec<(TabId, Rect)>,
     pub hit_boxes: Vec<HitBox>,
     pub overlay_hit_boxes: Vec<HitBox>,
+    /// Borne exacte du défilement de la vue active, `(contenu - viewport).max(0.0)`. Le décalage
+    /// associé est `ui.page_scroll_y` pour les pages internes, `ui.reader_scroll_y` en Mode
+    /// Lecture. Sans page défilable à l'écran, ces trois champs reprennent ceux de Personnaliser.
+    pub page_max_scroll_y: f32,
+    /// Zone de la fenêtre où défile le contenu de la vue active, hors en-têtes fixes.
+    pub page_scroll_viewport: Option<Rect>,
+    /// Cibles focusables du contenu défilant, y compris hors écran : rectangles non découpés, au
+    /// défilement courant, en ordre de lecture. Les commandes fixes (en-tête, recherche) n'y sont
+    /// pas. Vide tant qu'une modale ou un menu confine le focus.
+    pub page_focus_targets: Vec<HitBox>,
+    /// Même contrat pour le panneau Personnaliser, qui défile avec `ui.customize_scroll_y`.
+    pub customize_max_scroll_y: f32,
+    pub customize_scroll_viewport: Option<Rect>,
+    pub customize_focus_targets: Vec<HitBox>,
+    /// Même contrat pour le premier lancement, qui défile avec `OnboardingState::scroll_y`.
+    pub onboarding_max_scroll_y: f32,
+    pub onboarding_scroll_viewport: Option<Rect>,
+    pub onboarding_focus_targets: Vec<HitBox>,
     /// Couche flottante transparente dédiée au chrome compact (lorsque `floating_separate_layer` est actif).
     pub floating_list: Option<DrawList>,
     pub floating_hit_boxes: Vec<HitBox>,
@@ -168,6 +186,7 @@ pub struct FrameOutput {
     /// Rectangle courant de la pilule URL ou de la pastille réduite.
     pub compact_pill_rect: Rect,
     inline_menu_backdrop: Option<(Rect, usize, UiAction)>,
+    pub(crate) modal_hit_start: Option<usize>,
 }
 
 fn hit_in(boxes: &[HitBox], x: f32, y: f32) -> Option<UiAction> {
@@ -199,6 +218,202 @@ impl FrameOutput {
     /// Action sous `(x, y)` dans la couche flottante compacte (coordonnées fenêtre).
     pub fn hit_test_floating(&self, x: f32, y: f32) -> Option<UiAction> {
         hit_in(&self.floating_hit_boxes, x, y)
+    }
+
+    /// Cibles interactives focusables au clavier, confinées au panneau actif et triées en ordre
+    /// de lecture (haut → bas, gauche → droite), hors fonds/scrims et non-contrôles.
+    ///
+    /// Ces cibles sont découpées à l'écran ; [`Self::keyboard_targets`] y ajoute le contenu défilé.
+    pub fn focusable_targets(&self, ui: &UiState) -> Vec<HitBox> {
+        let raw: Vec<&HitBox> = if overlay_confines_focus(ui) {
+            if !self.overlay_hit_boxes.is_empty() {
+                self.overlay_hit_boxes.iter().collect()
+            } else if let Some((_, start, _)) = self.inline_menu_backdrop.as_ref() {
+                self.hit_boxes[*start..].iter().collect()
+            } else {
+                Vec::new()
+            }
+        } else if let Some(start) = self.modal_hit_start {
+            self.hit_boxes[start..].iter().collect()
+        } else {
+            self.floating_hit_boxes
+                .iter()
+                .chain(&self.hit_boxes)
+                .collect()
+        };
+
+        focus_order(raw.into_iter().cloned())
+    }
+
+    /// Ordre de tabulation complet : [`Self::focusable_targets`], où les cibles visibles de chaque
+    /// zone défilante sont remplacées par toutes les siennes. Leurs rectangles ne sont pas
+    /// découpés : [`reveal_scroll`] donne le défilement qui amène une cible hors écran dans la vue.
+    pub fn keyboard_targets(&self, ui: &UiState) -> Vec<HitBox> {
+        let mut targets = self.focusable_targets(ui);
+        for (region, viewport) in [
+            (&self.page_focus_targets, self.page_scroll_viewport),
+            (
+                &self.customize_focus_targets,
+                self.customize_scroll_viewport,
+            ),
+            (
+                &self.onboarding_focus_targets,
+                self.onboarding_scroll_viewport,
+            ),
+        ] {
+            let Some(viewport) = viewport.filter(|_| !region.is_empty()) else {
+                continue;
+            };
+            let is_member = |hb: &HitBox| region.iter().any(|t| t.action == hb.action);
+            // Une commande fixe (navigation latérale) peut partager l'action d'une ligne.
+            let at = targets
+                .iter()
+                .position(|hb| {
+                    let (x, y) = (
+                        hb.rect.x + hb.rect.width / 2.0,
+                        hb.rect.y + hb.rect.height / 2.0,
+                    );
+                    contains(&viewport, x, y) && is_member(hb)
+                })
+                .unwrap_or(targets.len());
+            let at = targets[..at].iter().filter(|hb| !is_member(hb)).count();
+            targets.retain(|hb| !is_member(hb));
+            targets.splice(at..at, region.iter().cloned());
+        }
+        targets
+    }
+
+    /// Décrit la zone défilante de la page active (voir `page_max_scroll_y`).
+    pub(crate) fn record_page_scroll(
+        &mut self,
+        viewport: Rect,
+        content_h: f32,
+        targets: impl IntoIterator<Item = HitBox>,
+    ) {
+        self.page_max_scroll_y = (content_h - viewport.height).max(0.0);
+        self.page_scroll_viewport = Some(viewport);
+        self.page_focus_targets = focus_order(targets);
+    }
+}
+
+/// Décalage de défilement qui amène `target` (non découpé, au défilement `scroll`) dans `viewport`,
+/// avec une petite marge. Une cible déjà visible ne fait rien défiler ; une cible plus haute que la
+/// zone est alignée sur son bord supérieur.
+pub fn reveal_scroll(viewport: Rect, target: Rect, scroll: f32, max_scroll: f32) -> f32 {
+    let margin = 8.0_f32.min((viewport.height - target.height).max(0.0) / 2.0);
+    let above = target.y - margin - viewport.y;
+    let below = target.y + target.height + margin - viewport.y - viewport.height;
+    let delta = if above < 0.0 || target.height > viewport.height {
+        above
+    } else {
+        below.max(0.0)
+    };
+    (scroll + delta).clamp(0.0, max_scroll.max(0.0))
+}
+
+/// Menus et bulles qui confinent le focus à leur panneau.
+fn overlay_confines_focus(ui: &UiState) -> bool {
+    ui.split_popover_open
+        || ui.split_pane_menu.is_some()
+        || ui.bookmark_popover.is_some()
+        || ui.password_picker_open
+        || ui.open_bookmark_folder.is_some()
+}
+
+/// Cibles focusables non vides, une par action (la dernière dessinée gagne), en ordre de lecture.
+pub(crate) fn focus_order(hits: impl IntoIterator<Item = HitBox>) -> Vec<HitBox> {
+    let mut slots: Vec<Option<HitBox>> = Vec::new();
+    let mut by_tag: HashMap<u64, Vec<usize>> = HashMap::new();
+    for hb in hits {
+        if !hb.action.is_focusable() || hb.rect.width <= 0.0 || hb.rect.height <= 0.0 {
+            continue;
+        }
+        let same_tag = by_tag.entry(hb.action.anim_tag()).or_default();
+        same_tag.retain(|&i| {
+            let duplicate = slots[i].as_ref().is_some_and(|old| old.action == hb.action);
+            if duplicate {
+                slots[i] = None;
+            }
+            !duplicate
+        });
+        same_tag.push(slots.len());
+        slots.push(Some(hb));
+    }
+    let mut targets: Vec<HitBox> = slots.into_iter().flatten().collect();
+    sort_reading_order(&mut targets);
+    targets
+}
+
+fn sort_reading_order(boxes: &mut [HitBox]) {
+    if boxes.len() <= 1 {
+        return;
+    }
+    let cy = |rc: &Rect| rc.y + rc.height * 0.5;
+    boxes.sort_by(|a, b| {
+        cy(&a.rect)
+            .total_cmp(&cy(&b.rect))
+            .then_with(|| a.rect.x.total_cmp(&b.rect.x))
+            .then_with(|| a.rect.y.total_cmp(&b.rect.y))
+    });
+    // Regroupe les contrôles d'une même rangée visuelle (ex. onglet + bouton ×, ou barre
+    // d'outils) malgré de légers écarts de centrage vertical, puis trie gauche → droite.
+    let mut start = 0;
+    while start < boxes.len() {
+        let anchor_cy = cy(&boxes[start].rect);
+        let mut end = start + 1;
+        while end < boxes.len() && (cy(&boxes[end].rect) - anchor_cy).abs() <= 10.0 {
+            end += 1;
+        }
+        boxes[start..end].sort_by(|a, b| {
+            a.rect
+                .x
+                .total_cmp(&b.rect.x)
+                .then_with(|| a.rect.y.total_cmp(&b.rect.y))
+                .then_with(|| a.rect.width.total_cmp(&b.rect.width))
+        });
+        start = end;
+    }
+}
+
+/// Libellé accessible d'infobulle pour les boutons icônes sans texte visible.
+pub fn action_tooltip_label(action: &UiAction) -> Option<&'static str> {
+    match action {
+        UiAction::GoBack | UiAction::PaneGoBack(_) => Some("Précédent"),
+        UiAction::GoForward => Some("Suivant"),
+        UiAction::Reload | UiAction::PaneReload(_) => Some("Recharger"),
+        UiAction::StopLoading | UiAction::PaneStopLoading(_) => Some("Arrêter le chargement"),
+        UiAction::GoHome => Some("Accueil"),
+        UiAction::OpenBookmarkPopover | UiAction::ToggleBookmark => Some("Ajouter aux favoris"),
+        UiAction::OpenInternalPage(InternalPage::Downloads) => Some("Téléchargements"),
+        UiAction::ToggleSplitPopover | UiAction::OpenSplitPopoverFromPane => Some("Vue partagée"),
+        UiAction::ToggleReaderMode => Some("Mode Lecture"),
+        UiAction::TogglePip | UiAction::ToggleTabPip(_) => Some("Picture-in-Picture"),
+        UiAction::ClosePip => Some("Fermer Picture-in-Picture"),
+        UiAction::CyclePipCorner => Some("Changer de coin"),
+        UiAction::ToggleMenu | UiAction::TogglePaneMenu(_) => Some("Menu"),
+        UiAction::NewTab => Some("Nouvel onglet"),
+        UiAction::CloseTab(_) | UiAction::CloseSplitPane(_) | UiAction::CloseSplitGroup(_) => {
+            Some("Fermer l’onglet")
+        }
+        UiAction::ToggleCompactTabsPinned | UiAction::TogglePinTab(_) => Some("Épingler"),
+        UiAction::ToggleLayout => Some("Changer de disposition"),
+        UiAction::WindowMinimize => Some("Réduire"),
+        UiAction::WindowMaximize => Some("Agrandir"),
+        UiAction::WindowClose => Some("Fermer"),
+        UiAction::DragCurrentUrl => Some("Glisser l’adresse"),
+        UiAction::ExpandCompactPill => Some("Déplier la barre d’adresse"),
+        UiAction::FindPrev => Some("Occurrence précédente"),
+        UiAction::FindNext => Some("Occurrence suivante"),
+        UiAction::CloseFindInPage => Some("Fermer la recherche"),
+        UiAction::CloseCustomize => Some("Fermer Personnaliser"),
+        UiAction::DeletePassword(_) => Some("Supprimer le mot de passe"),
+        UiAction::DeleteHistoryEntry(_) => Some("Supprimer de l’historique"),
+        UiAction::DeleteBookmark(_) => Some("Supprimer le favori"),
+        UiAction::OpenBookmarkRowMenu(_) => Some("Actions du favori"),
+        UiAction::ToggleMoveBookmarksMenu => Some("Plus d’actions"),
+        UiAction::ClearBookmarkSelection => Some("Désélectionner"),
+        UiAction::RemoveShortcut(_) => Some("Supprimer le raccourci"),
+        _ => None,
     }
 }
 
@@ -621,7 +836,6 @@ struct ChromeLayout {
     bookmarks: Option<Rect>,
     find: Option<Rect>,
     password: Option<Rect>,
-    toast_dock: Option<Rect>,
     customize: Option<Rect>,
 }
 
@@ -701,21 +915,6 @@ fn chrome_layout(
     let bookmarks = dock(bookmarks_visible, BOOKMARKS_BAR_H, false);
     let find = dock(input.ui.find_open, FIND_BAR_H, compact);
     let password = dock(input.ui.pending_password.is_some(), PASSWORD_BAR_H, compact);
-
-    let toast_dock_h = if content.width < 450.0 { 54.0 } else { 38.0 };
-    // Une WebView native couvrirait le message : il a sa propre bande au-dessus d'elle.
-    let toast_dock = (input.ui.toast.is_some()
-        && content.height >= toast_dock_h
-        && active_tab.is_some_and(|t| t.engine == EngineKind::WebView))
-    .then(|| {
-        content.height -= toast_dock_h;
-        r(
-            content.x,
-            content.y + content.height,
-            content.width,
-            toast_dock_h,
-        )
-    });
     let customize =
         (input.ui.customize_open && content.width > 0.0 && content.height > 0.0).then(|| {
             let width = customize::CUSTOMIZE_PANEL_W
@@ -747,7 +946,6 @@ fn chrome_layout(
         bookmarks,
         find,
         password,
-        toast_dock,
         customize,
     }
 }
@@ -837,12 +1035,16 @@ fn extensions_manager_visible(input: &RenderInput<'_>) -> bool {
 
 pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     let settings = &input.browser.settings;
-    let pal = ThemePalette::for_theme_and_accent(input.theme, effective_accent(input))
-        .with_chrome_translucency(
-            input.chrome_translucent_effective,
-            settings.chrome_opacity,
-            input.platform,
-        );
+    let pal = ThemePalette::for_theme_accent_platform(
+        input.theme,
+        effective_accent(input),
+        input.platform,
+    )
+    .with_chrome_translucency(
+        input.chrome_translucent_effective,
+        settings.chrome_opacity,
+        input.platform,
+    );
     let (w, h) = (input.width.max(1.0), input.height.max(1.0));
     let content_rect = r(0.0, 0.0, w, h);
     let mut out = FrameOutput {
@@ -878,6 +1080,15 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         tab_rects: Vec::new(),
         hit_boxes: Vec::new(),
         overlay_hit_boxes: Vec::new(),
+        page_max_scroll_y: 0.0,
+        page_scroll_viewport: None,
+        page_focus_targets: Vec::new(),
+        customize_max_scroll_y: 0.0,
+        customize_scroll_viewport: None,
+        customize_focus_targets: Vec::new(),
+        onboarding_max_scroll_y: 0.0,
+        onboarding_scroll_viewport: None,
+        onboarding_focus_targets: Vec::new(),
         floating_list: None,
         floating_hit_boxes: Vec::new(),
         floating_hit_regions: Vec::new(),
@@ -888,11 +1099,10 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         compact_hover_keep_rects: Vec::new(),
         compact_pill_rect: Rect::default(),
         inline_menu_backdrop: None,
+        modal_hit_start: None,
     };
     if let Some(state) = &input.ui.onboarding {
-        let painter = crate::onboarding::draw(input, state);
-        out.main_list = painter.list;
-        out.hit_boxes = painter.hits;
+        crate::onboarding::draw(input, state, &mut out);
         out.content_rect = Rect::default();
         return out;
     }
@@ -922,7 +1132,8 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     } else {
         pal.chrome_bg
     };
-    let mut p = Painter::new(clear, pal, input.ui.hovered_action.clone());
+    let mut p = Painter::new(clear, pal, input.ui.hovered_action.clone())
+        .with_pressed(input.ui.pressed_action.clone());
 
     let compact_metrics = compact.then(|| CompactMetrics::compute(input, w));
     let tabs_anim = compact_metrics
@@ -997,14 +1208,8 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         draw_find_bar(&mut p, input, rect);
     }
     if let (Some(pending), Some(rect)) = (&input.ui.pending_password, chrome.password) {
-        draw_pending_password(&mut p, pending, rect);
+        draw_pending_password(&mut p, pending, rect, input.ui.motion.password_bar);
     }
-    let toast_area = if let Some(rect) = chrome.toast_dock {
-        p.quad(rect, pal.chrome_bg, 0.0);
-        r(rect.x, rect.y + 3.0, rect.width, rect.height - 6.0)
-    } else {
-        r(0.0, h - 64.0, w, 32.0)
-    };
     out.tab_drop_content = chrome.content;
     out.content_rect = chrome.content;
     out.customize_panel_rect = chrome.customize;
@@ -1033,8 +1238,9 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         customize::draw_customize(&mut p, input, panel, &mut out);
     }
 
-    let floating = compact_metrics.as_ref().map(|metrics| {
-        let mut fp = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
+    let mut floating = compact_metrics.as_ref().map(|metrics| {
+        let mut fp = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone())
+            .with_pressed(input.ui.pressed_action.clone());
         if tabs_anim > 0.01 {
             draw_compact_tab_bar(&mut fp, input, w, tabs_anim, &mut out);
             out.compact_hover_keep_rects
@@ -1074,7 +1280,30 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
     } else {
         anchor
     };
-    let overlay = build_overlay(input, pal, anchor, content_rect, &mut out);
+    let interactive_or_drag = has_interactive_or_drag_overlay(input, &out);
+    if let Some((metrics, fp)) = floating.as_mut() {
+        if input.ui.split_drop_edge.is_none() && !out.split_active {
+            draw_compact_chrome(fp, input, w, h, metrics, interactive_or_drag, &mut out);
+        }
+    }
+    let floating_hits = floating.as_ref().map_or(&[][..], |(_, fp)| &fp.hits);
+    let mut overlay = build_overlay(
+        input,
+        pal,
+        anchor,
+        content_rect,
+        compact_metrics.as_ref(),
+        &p.hits,
+        floating_hits,
+        &mut out,
+    );
+    out.modal_hit_start = p.modal_hit_start;
+    apply_keyboard_focus_ring(
+        input,
+        &mut p,
+        floating.as_mut().map(|(_, fp)| fp),
+        overlay.as_mut(),
+    );
     let split_drop_overlay = !input.overlay_opaque
         && (input.ui.split_drop_edge.is_some()
             || (input.ui.dragging_tab.is_some() && input.ui.split_drop_cursor.is_some()))
@@ -1082,12 +1311,9 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
             .as_ref()
             .is_some_and(|overlay| overlay.dismiss == UiAction::NoOp);
     let inline_overlay = input.inline_overlay && !split_drop_overlay;
-    if let Some((metrics, mut fp)) = floating {
+    if let Some((_, fp)) = floating {
         if input.ui.split_drop_edge.is_none() {
-            if !out.split_active {
-                draw_compact_chrome(&mut fp, input, w, h, metrics, overlay.is_some(), &mut out);
-            }
-            if let Some(ov) = &overlay {
+            if let Some(ov) = overlay.as_ref().filter(|ov| ov.dismiss != UiAction::NoOp) {
                 out.compact_hover_keep_rects.push(ov.panel);
             }
         }
@@ -1127,11 +1353,7 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
                     0.08
                 };
                 let mut scrim = Painter::new(Color::TRANSPARENT, pal, None);
-                scrim.quad(
-                    r(0.0, 0.0, w, h),
-                    Color::from_hex_alpha(0x000000, alpha),
-                    0.0,
-                );
+                scrim.quad(r(0.0, 0.0, w, h), pal.scrim.with_alpha(alpha), 0.0);
                 p.append_as_overlay(scrim);
             }
             if ctx {
@@ -1164,11 +1386,13 @@ pub fn build_frame(input: &RenderInput<'_>) -> FrameOutput {
         }
         out.overlay_panels = panels;
     }
-    if let Some(msg) = &input.ui.toast {
-        draw_toast(&mut p, msg, toast_area);
-    }
     out.main_list = p.list;
     out.hit_boxes = p.hits;
+    if out.modal_hit_start.is_some() || overlay_confines_focus(input.ui) {
+        // Rien derrière une modale ou une bulle ne doit recevoir le focus.
+        out.page_focus_targets.clear();
+        out.customize_focus_targets.clear();
+    }
     out
 }
 
@@ -1188,7 +1412,13 @@ fn bookmark_bar_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction)
         pal.surface_alt
     };
     p.bordered(rc, fill, 7.0, pal.border);
-    p.centered(rc, label, 11.5, pal.text_secondary, FontWeight::Medium);
+    p.centered(
+        rc,
+        label,
+        TypeScale::CAPTION.size,
+        pal.text_secondary,
+        FontWeight::Medium,
+    );
     p.hit(rc, action);
 }
 
@@ -1399,7 +1629,12 @@ fn draw_bookmark_chip(p: &mut Painter, chip: Rect, label: &str, mono: &str, badg
     p.monogram(
         r(x, chip.y + (chip.height - badge) / 2.0, badge, badge),
         mono,
-        10.0,
+        // Seule l'initiale d'une pastille de 16 px passe sous 12 px.
+        if badge >= 20.0 {
+            TypeScale::CAPTION.size
+        } else {
+            10.0
+        },
     );
     let text_x = x + badge + 4.0;
     let text_w = chip.x + chip.width - 6.0 - text_x;
@@ -1486,6 +1721,117 @@ pub(crate) fn draw_bookmark_slot(p: &mut Painter, slot: Rect) {
     }
 }
 
+fn has_interactive_or_drag_overlay(input: &RenderInput<'_>, out: &FrameOutput) -> bool {
+    input.ui.pending_confirmation.is_some()
+        || input.ui.context_menu.is_some()
+        || input.ui.omnibox_open
+        || (out.split_button_rect.is_some() && input.ui.split_popover_open)
+        || (out.split_active && input.ui.split_pane_menu.is_some())
+        || input.ui.bookmark_popover.is_some()
+        || (input.ui.password_picker_open && !input.data.matching_passwords.is_empty())
+        || input.ui.open_bookmark_folder.is_some()
+        || input.ui.menu_open
+        || (out.split_active && input.ui.split_dragging_divider.is_some())
+        || input
+            .ui
+            .split_drop_edge
+            .filter(|_| !input.overlay_opaque)
+            .is_some()
+        || (input.ui.dragging_tab.is_some()
+            && input.ui.split_drop_cursor.is_some()
+            && !input.overlay_opaque)
+        || input.ui.bookmark_drag.is_some()
+}
+
+fn focus_ring_radius(quads: &[Quad], rect: Rect, action: &UiAction) -> f32 {
+    if let Some(q) = quads.iter().rev().find(|q| {
+        (q.x - rect.x).abs() <= 1.5
+            && (q.y - rect.y).abs() <= 1.5
+            && (q.width - rect.width).abs() <= 2.5
+            && (q.height - rect.height).abs() <= 2.5
+    }) {
+        return q.corner_radius;
+    }
+    match action {
+        UiAction::OpenOmnibox
+        | UiAction::ExpandCompactPill
+        | UiAction::ToggleSplitPopover
+        | UiAction::ResetZoom
+        | UiAction::InstallUpdate
+        | UiAction::LookupOsKeychain
+        | UiAction::AutofillPassword(_)
+        | UiAction::TogglePasswordPicker => (rect.height * 0.5).min(Radius::FULL),
+        UiAction::ActivateTab(_) | UiAction::ActivateSplitPane(_) => 10.0,
+        UiAction::ToggleSelectBookmark(_) | UiAction::ToggleSelectAllBookmarks => Radius::SM,
+        _ if (rect.width - 32.0).abs() < 0.5 && (rect.height - 32.0).abs() < 0.5 => 16.0,
+        _ => Radius::MD,
+    }
+}
+
+fn apply_keyboard_focus_ring(
+    input: &RenderInput<'_>,
+    p: &mut Painter,
+    floating: Option<&mut Painter>,
+    overlay: Option<&mut Overlay>,
+) {
+    if !input.ui.keyboard_focus_visible {
+        return;
+    }
+    let Some(focused) = &input.ui.focused_action else {
+        return;
+    };
+    if !focused.is_focusable() {
+        return;
+    }
+    if let Some(ov) = overlay.filter(|ov| ov.dismiss != UiAction::NoOp) {
+        if let Some(rect) = ov
+            .painter
+            .hits
+            .iter()
+            .rfind(|h| &h.action == focused)
+            .map(|h| h.rect)
+        {
+            let radius = focus_ring_radius(&ov.painter.list.quads, rect, focused);
+            components::focus_ring(&mut ov.painter, rect, radius, true);
+        }
+        return;
+    }
+    if let Some(start) = p.modal_hit_start {
+        if let Some(rect) = p.hits[start..]
+            .iter()
+            .rfind(|h| &h.action == focused)
+            .map(|h| h.rect)
+        {
+            let radius = focus_ring_radius(&p.list.overlay_quads, rect, focused);
+            let mut layer = p.layer();
+            components::focus_ring(&mut layer, rect, radius, true);
+            p.append_as_overlay(layer);
+        }
+        return;
+    }
+    if let Some(fp) = floating {
+        if let Some(rect) = fp
+            .hits
+            .iter()
+            .rfind(|h| &h.action == focused)
+            .map(|h| h.rect)
+        {
+            let radius = focus_ring_radius(&fp.list.quads, rect, focused);
+            components::focus_ring(fp, rect, radius, true);
+            return;
+        }
+    }
+    if let Some(rect) = p
+        .hits
+        .iter()
+        .rfind(|h| &h.action == focused)
+        .map(|h| h.rect)
+    {
+        let radius = focus_ring_radius(&p.list.quads, rect, focused);
+        components::focus_ring(p, rect, radius, true);
+    }
+}
+
 struct Overlay {
     rect: Rect,
     panel: Rect,
@@ -1494,13 +1840,48 @@ struct Overlay {
     dismiss: UiAction,
 }
 
-/// Construit l'overlay (omnibox / menu) en coordonnées fenêtre ; renvoie son `Rect` englobant
-/// (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
+fn active_tooltip_target<'a>(
+    input: &'a RenderInput<'_>,
+    has_modal_or_menu: bool,
+) -> Option<(&'a UiAction, &'static str)> {
+    if has_modal_or_menu
+        || input.ui.content_fullscreen
+        || input.ui.onboarding.is_some()
+        || input.ui.modal_form_open()
+        || input.ui.extension_pending.is_some()
+        || input.ui.webextension_pending.is_some()
+        || input.ui.extension_pending_remove.is_some()
+    {
+        return None;
+    }
+    if input.ui.hover_tooltip_visible {
+        return input
+            .ui
+            .hovered_action
+            .as_ref()
+            .and_then(|a| action_tooltip_label(a).map(|label| (a, label)));
+    }
+    if input.ui.keyboard_focus_visible {
+        return input
+            .ui
+            .focused_action
+            .as_ref()
+            .and_then(|a| action_tooltip_label(a).map(|label| (a, label)));
+    }
+    None
+}
+
+/// Construit l'overlay (omnibox / menu / toast / infobulle) en coordonnées fenêtre ; renvoie son
+/// `Rect` englobant (ombre incluse, sauf en mode opaque), le panneau exact et le `Painter`.
+#[allow(clippy::too_many_arguments)]
 fn build_overlay(
     input: &RenderInput<'_>,
     pal: ThemePalette,
     anchor: Anchor,
     viewport: Rect,
+    compact_metrics: Option<&CompactMetrics>,
+    main_hits: &[HitBox],
+    floating_hits: &[HitBox],
     out: &mut FrameOutput,
 ) -> Option<Overlay> {
     let (w, h) = (viewport.width, viewport.height);
@@ -1510,9 +1891,22 @@ fn build_overlay(
     } else {
         imagine_gpu::Color::TRANSPARENT
     };
-    let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone());
+    let mut op = Painter::new(clear, pal, input.ui.hovered_action.clone())
+        .with_pressed(input.ui.pressed_action.clone());
     let mut panels = Vec::new();
+    let animate_entry = |op: &mut Painter, progress: f32, panel_y: f32, mut anim: Painter| {
+        let t = progress.clamp(0.0, 1.0);
+        if t < 1.0 {
+            anim.multiply_alpha(t);
+            if !input.overlay_opaque {
+                let slide_y = -((1.0 - t) * 6.0).round().min(panel_y.max(0.0));
+                anim.translate_visual(0.0, slide_y);
+            }
+        }
+        op.append(anim);
+    };
     if let Some(pending) = &input.ui.pending_confirmation {
+        let progress = input.ui.motion.dialog.clamp(0.0, 1.0);
         // Prioritaire sur tout autre panneau. Sans transparence, seule la carte est affichée.
         if !input.overlay_opaque {
             // Dans sa propre fenêtre, le voile suit les coins arrondis de la fenêtre principale.
@@ -1521,26 +1915,57 @@ fn build_overlay(
                 (false, PlatformChrome::MacOs) => 16.0,
                 (false, PlatformChrome::Windows) => 8.0,
             };
-            dialog::scrim(&mut op, viewport, radius, UiAction::CancelConfirmation);
+            dialog::scrim_alpha(
+                &mut op,
+                viewport,
+                radius,
+                progress,
+                UiAction::CancelConfirmation,
+            );
         }
-        let card =
-            dialog::draw_pending(&mut op, viewport, pending, input.ui.dialog_confirm_focused);
+        let mut card_layer = op.layer();
+        let card = dialog::draw_pending(
+            &mut card_layer,
+            viewport,
+            pending,
+            input.ui.dialog_confirm_focused,
+        );
+        if progress < 1.0 {
+            card_layer.multiply_alpha(progress);
+            card_layer.translate_visual(0.0, dialog::modal_slide_y(viewport, card, progress));
+        }
+        op.append(card_layer);
         panels.push((card, 14.0));
+        let mut rect = if input.overlay_opaque { card } else { viewport };
+        if let Some(toast) = &input.ui.toast {
+            if let Some((toast_panel, toast_env)) =
+                draw_toast(&mut op, input, toast, out.content_rect, compact_metrics)
+            {
+                panels.push((toast_panel, 14.0));
+                if input.overlay_opaque {
+                    rect = rect_union(rect, toast_env);
+                }
+            }
+        }
         return Some(Overlay {
-            rect: if input.overlay_opaque { card } else { viewport },
+            rect,
             panel: card,
             panels,
             painter: op,
             dismiss: UiAction::CancelConfirmation,
         });
     }
-    let (panel, bounds, dismiss) = if let Some(menu) = &input.ui.context_menu {
+    let menu_progress = input.ui.motion.main_menu;
+    let omnibox_progress = input.ui.motion.omnibox;
+    let primary = if let Some(menu) = &input.ui.context_menu {
         let panel = context_menu_rect(menu, w, h);
-        draw_context_menu(&mut op, menu, panel);
+        let mut anim = op.layer();
+        draw_context_menu(&mut anim, menu, panel);
+        animate_entry(&mut op, menu_progress, panel.y, anim);
         panels.push((panel, 12.0));
-        (panel, panel, UiAction::CloseContextMenu)
+        Some((panel, panel, UiAction::CloseContextMenu))
     } else if input.ui.omnibox_open {
-        match anchor {
+        Some(match anchor {
             Anchor::NewTabSearch(bar) => {
                 let y = bar.y + bar.height + omnibox::COMPACT_DROPDOWN_GAP;
                 let avail_h = (h - y - 8.0).max(36.0);
@@ -1548,7 +1973,10 @@ fn build_overlay(
                     .min(avail_h)
                     .min(h);
                 let dropdown = r(bar.x, clamp_safe(y, 0.0, h - dh), bar.width, dh);
-                omnibox::draw_newtab_omnibox(&mut op, input, bar, dropdown);
+                let mut anim = op.layer();
+                omnibox::draw_compact_dropdown(&mut anim, input, dropdown);
+                animate_entry(&mut op, omnibox_progress, dropdown.y, anim);
+                omnibox::draw_newtab_bar_field(&mut op, input, bar);
                 panels.push((bar, bar.height * 0.5));
                 panels.push((dropdown, 14.0));
                 let bounds = rect_union(bar, dropdown);
@@ -1561,7 +1989,10 @@ fn build_overlay(
                     .min(avail_h)
                     .min(h);
                 let dropdown = r(pill.x, clamp_safe(y, 0.0, h - dh), pill.width, dh);
-                omnibox::draw_compact_omnibox(&mut op, input, pill, dropdown);
+                omnibox::draw_compact_pill_field(&mut op, input, pill);
+                let mut anim = op.layer();
+                omnibox::draw_compact_dropdown(&mut anim, input, dropdown);
+                animate_entry(&mut op, omnibox_progress, dropdown.y, anim);
                 panels.push((pill, pill.height * 0.5));
                 panels.push((dropdown, 14.0));
                 let bounds = rect_union(pill, dropdown);
@@ -1585,7 +2016,9 @@ fn build_overlay(
                     width,
                     height,
                 );
-                omnibox::draw_omnibox(&mut op, input, panel);
+                let mut anim = op.layer();
+                omnibox::draw_omnibox(&mut anim, input, panel);
+                animate_entry(&mut op, omnibox_progress, panel.y, anim);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
@@ -1600,22 +2033,28 @@ fn build_overlay(
                     width,
                     height,
                 );
-                omnibox::draw_omnibox(&mut op, input, panel);
+                let mut anim = op.layer();
+                omnibox::draw_omnibox(&mut anim, input, panel);
+                animate_entry(&mut op, omnibox_progress, panel.y, anim);
                 panels.push((panel, 14.0));
                 (panel, panel, UiAction::CloseOmnibox)
             }
-        }
+        })
     } else if let Some(button) = out
         .split_button_rect
         .filter(|_| input.ui.split_popover_open)
     {
-        let panel = split_ui::draw_popover(&mut op, input, button, viewport, out.split_active);
+        let mut anim = op.layer();
+        let panel = split_ui::draw_popover(&mut anim, input, button, viewport, out.split_active);
+        animate_entry(&mut op, menu_progress, panel.y, anim);
         panels.push((panel, split_ui::SPLIT_POPOVER_RADIUS));
-        (panel, panel, UiAction::ToggleSplitPopover)
+        Some((panel, panel, UiAction::ToggleSplitPopover))
     } else if let Some((tab, anchor)) = input.ui.split_pane_menu.filter(|_| out.split_active) {
-        let panel = split_ui::draw_pane_menu(&mut op, input, tab, anchor, viewport);
+        let mut anim = op.layer();
+        let panel = split_ui::draw_pane_menu(&mut anim, input, tab, anchor, viewport);
+        animate_entry(&mut op, menu_progress, panel.y, anim);
         panels.push((panel, split_ui::PANE_MENU_RADIUS));
-        (panel, panel, UiAction::TogglePaneMenu(tab))
+        Some((panel, panel, UiAction::TogglePaneMenu(tab)))
     } else if let Some(popover) = &input.ui.bookmark_popover {
         let bar = match anchor {
             Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => {
@@ -1624,10 +2063,17 @@ fn build_overlay(
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
-        let panel =
-            menu::draw_bookmark_popover(&mut op, input, popover, bookmark_star_rect(bar), viewport);
+        let mut anim = op.layer();
+        let panel = menu::draw_bookmark_popover(
+            &mut anim,
+            input,
+            popover,
+            bookmark_star_rect(bar),
+            viewport,
+        );
+        animate_entry(&mut op, menu_progress, panel.y, anim);
         panels.push((panel, 12.0));
-        (panel, panel, UiAction::CloseBookmarkPopover)
+        Some((panel, panel, UiAction::CloseBookmarkPopover))
     } else if input.ui.password_picker_open && !input.data.matching_passwords.is_empty() {
         let bar = match anchor {
             Anchor::Horizontal { bar, .. } | Anchor::NewTabSearch(bar) | Anchor::SplitPane(bar) => {
@@ -1636,30 +2082,34 @@ fn build_overlay(
             Anchor::Vertical => sidebar_address_rect(),
             Anchor::Compact { pill, .. } => pill,
         };
-        let (panel, scroll) = menu::draw_password_picker(&mut op, input, bar, viewport);
+        let mut anim = op.layer();
+        let (panel, scroll) = menu::draw_password_picker(&mut anim, input, bar, viewport);
+        animate_entry(&mut op, menu_progress, panel.y, anim);
         out.password_picker_scroll = Some((panel, scroll));
         panels.push((panel, 12.0));
-        (panel, panel, UiAction::TogglePasswordPicker)
+        Some((panel, panel, UiAction::TogglePasswordPicker))
     } else if let Some((folder_id, anchor_x)) = input.ui.open_bookmark_folder {
         let dropdowns = &mut out.bookmark_dropdown_panels;
         let y = classic_toolbar_frame(input, w).top + TOOLBAR_H + BOOKMARKS_BAR_H + 3.0;
+        let mut anim = op.layer();
         let (panel, bounds) = menu::draw_bookmark_folder_dropdown(
-            &mut op,
+            &mut anim,
             input,
             folder_id,
             (anchor_x, y),
             viewport,
             dropdowns,
         );
+        animate_entry(&mut op, menu_progress, bounds.y, anim);
         panels.extend(dropdowns.iter().map(|p| (p.rect, 12.0)));
-        (
+        Some((
             panel,
             bounds,
             UiAction::OpenBookmarkBarFolder {
                 folder_id,
                 anchor_x,
             },
-        )
+        ))
     } else if input.ui.menu_open {
         let (vertical, dots) = match anchor {
             Anchor::Vertical => (true, sidebar_menu_rect(h)),
@@ -1669,8 +2119,9 @@ fn build_overlay(
                 (false, toolbar_menu_rect(toolbar.width, toolbar.top))
             }
         };
+        let mut anim = op.layer();
         let (panel, bounds) = menu::draw_menu(
-            &mut op,
+            &mut anim,
             input,
             dots,
             vertical,
@@ -1678,12 +2129,13 @@ fn build_overlay(
             &mut panels,
             &mut out.main_menu_panels,
         );
+        animate_entry(&mut op, menu_progress, bounds.y, anim);
         out.main_menu_rect = panels.first().map(|(rect, _)| *rect);
-        (panel, bounds, UiAction::ToggleMenu)
+        Some((panel, bounds, UiAction::ToggleMenu))
     } else if let Some(drag) = input.ui.split_dragging_divider.filter(|_| out.split_active) {
         let badge = split_ui::draw_ratio(&mut op, viewport, drag);
         panels.push((badge, 10.0));
-        (badge, badge, UiAction::NoOp)
+        Some((badge, badge, UiAction::NoOp))
     } else if let Some(edge) = input.ui.split_drop_edge.filter(|_| !input.overlay_opaque) {
         let (_, target) = split_drop_layout(out.tab_drop_content, edge, out.compact_active);
         if target.width <= 0.0 || target.height <= 0.0 {
@@ -1694,6 +2146,13 @@ fn build_overlay(
         let chip = split_ui::draw_drop_chip(&mut op, input, viewport);
         if let Some(chip) = chip {
             panels.push((chip, 9.0));
+        }
+        if let Some(toast) = &input.ui.toast {
+            if let Some((toast_panel, _)) =
+                draw_toast(&mut op, input, toast, out.content_rect, compact_metrics)
+            {
+                panels.push((toast_panel, 14.0));
+            }
         }
         let bounds = chip.map_or(panel, |c| rect_union(panel, c));
         return Some(Overlay {
@@ -1709,6 +2168,13 @@ fn build_overlay(
     {
         let chip = split_ui::draw_drop_chip(&mut op, input, viewport)?;
         panels.push((chip, 10.0));
+        if let Some(toast) = &input.ui.toast {
+            if let Some((toast_panel, _)) =
+                draw_toast(&mut op, input, toast, out.content_rect, compact_metrics)
+            {
+                panels.push((toast_panel, 14.0));
+            }
+        }
         return Some(Overlay {
             rect: r(0.0, 0.0, w, h),
             panel: chip,
@@ -1736,10 +2202,50 @@ fn build_overlay(
             return None;
         }
         panels.push((panel, 12.0));
-        (panel, panel, UiAction::NoOp)
+        Some((panel, panel, UiAction::NoOp))
     } else {
-        return None;
+        None
     };
+
+    let has_primary = primary.is_some();
+    let mut passive_panel: Option<Rect> = None;
+    let mut passive_bounds: Option<Rect> = None;
+
+    if let Some(toast) = &input.ui.toast {
+        if let Some((toast_panel, toast_env)) =
+            draw_toast(&mut op, input, toast, out.content_rect, compact_metrics)
+        {
+            panels.push((toast_panel, 14.0));
+            passive_panel = Some(toast_panel);
+            passive_bounds = Some(toast_env);
+        }
+    }
+
+    if let Some((action, label)) = active_tooltip_target(input, has_primary) {
+        if let Some(anchor_hit) = floating_hits
+            .iter()
+            .chain(main_hits)
+            .rfind(|h| &h.action == action)
+        {
+            let tip_rc = components::tooltip_rect(anchor_hit.rect, viewport, label);
+            if tip_rc.width > 0.0 && tip_rc.height > 0.0 {
+                components::tooltip(&mut op, tip_rc, label);
+                panels.push((tip_rc, Radius::SM));
+                passive_panel = Some(passive_panel.map_or(tip_rc, |p| rect_union(p, tip_rc)));
+                passive_bounds = Some(passive_bounds.map_or(tip_rc, |b| rect_union(b, tip_rc)));
+            }
+        }
+    }
+
+    let (panel, bounds, dismiss) = match (primary, passive_panel, passive_bounds) {
+        (Some((panel, bounds, dismiss)), _, Some(extra_bounds)) => {
+            (panel, rect_union(bounds, extra_bounds), dismiss)
+        }
+        (Some((panel, bounds, dismiss)), _, None) => (panel, bounds, dismiss),
+        (None, Some(panel), Some(bounds)) => (panel, bounds, UiAction::NoOp),
+        (None, _, _) => return None,
+    };
+
     let x0 = (bounds.x - pad).max(0.0);
     let y0 = (bounds.y - pad).max(0.0);
     let x1 = (bounds.x + bounds.width + pad).min(w);
@@ -1839,7 +2345,8 @@ impl CompactMetrics {
         let bubble_y = pill_rect.y + (pill_rect.height - 32.0) * 0.5;
         let reload_rect = r(pill_rect.x - 8.0 - 32.0, bubble_y, 32.0, 32.0);
         let back_rect = r(reload_rect.x - 6.0 - 32.0, bubble_y, 32.0, 32.0);
-        let dots_rect = r(pill_rect.x + pill_rect.width + 8.0, bubble_y, 32.0, 32.0);
+        let dots_x = (pill_rect.x + pill_rect.width + 8.0).min((w - 32.0).max(0.0));
+        let dots_rect = r(dots_x, bubble_y, 32.0, 32.0);
 
         Self {
             tabs_anim,
@@ -1885,9 +2392,10 @@ pub(crate) fn compact_glass_fill(
     hovered: bool,
     alpha_scale: f32,
 ) -> Color {
+    let pal = ThemePalette::for_theme(input.theme);
     let base = match input.theme {
-        ResolvedTheme::Light => Color::from_hex(0xFFFFFF),
-        ResolvedTheme::Dark => Color::from_hex(0x222226),
+        ResolvedTheme::Light => pal.toolbar_bg,
+        ResolvedTheme::Dark => pal.surface,
     };
     let alpha = compact_glass_base_alpha(input);
     let alpha = (alpha + if hovered { 0.08 } else { 0.0 }).min(1.0) * alpha_scale;
@@ -1907,8 +2415,8 @@ pub(crate) fn compact_glass_border(
         return pal.border_strong.with_alpha(alpha_scale);
     }
     match input.theme {
-        ResolvedTheme::Light => Color::from_hex_alpha(0x18181B, 0.16 * alpha_scale),
-        ResolvedTheme::Dark => Color::from_hex_alpha(0xFFFFFF, 0.16 * alpha_scale),
+        ResolvedTheme::Light => pal.text_primary.with_alpha(0.16 * alpha_scale),
+        ResolvedTheme::Dark => pal.on_close_hover.with_alpha(0.16 * alpha_scale),
     }
 }
 
@@ -2231,13 +2739,14 @@ fn draw_compact_chrome(
         }
 
         // Barre de progression fine en bas de la pilule pendant le chargement.
-        if tab.is_some_and(|t| t.is_loading) && input.ui.load_progress > 0.0 {
+        if tab.is_some() && input.ui.load_progress > 0.0 && input.ui.load_progress_alpha > 0.0 {
             let pad = pill_r * 0.7;
             let max_pw = (pill.width - 2.0 * pad).max(0.0);
             let pw = max_pw * input.ui.load_progress.clamp(0.05, 1.0);
             p.quad(
                 r(pill.x + pad, pill.y + pill.height - 2.5, pw, 2.0),
-                pal.accent_bright,
+                pal.accent_bright
+                    .with_alpha(pal.accent_bright.a * input.ui.load_progress_alpha),
                 1.0,
             );
         }
@@ -2365,7 +2874,7 @@ fn draw_compact_tab_bar(
         p.quad(pin_rc, pal.surface_hover.with_alpha(alpha), 8.0);
     }
     let pin_color = if settings.compact_tabs_pinned {
-        pal.accent.with_alpha(alpha)
+        pal.accent_text.with_alpha(alpha)
     } else if p.is_hovered(&pin_action) {
         pal.text_primary.with_alpha(alpha)
     } else {
@@ -2404,18 +2913,30 @@ fn draw_tab(
             pal.accent_bright.with_alpha(alpha),
         );
     } else if active {
+        let ind = input.ui.motion.tab_indicator.clamp(0.0, 1.0);
         p.push_quad(
             Quad::rounded(
                 rc.x,
                 rc.y,
                 rc.width,
                 rc.height,
-                pal.surface.with_alpha(alpha),
+                pal.surface.with_alpha(alpha * ind),
                 10.0,
             )
-            .with_border(pal.border.with_alpha(alpha), 1.0)
-            .with_shadow(pal.shadow.with_alpha(pal.shadow.a * 0.45 * alpha), 8.0, 2.0),
+            .with_border(pal.border.with_alpha(alpha * ind), 1.0)
+            .with_shadow(
+                pal.shadow.with_alpha(pal.shadow.a * 0.45 * alpha * ind),
+                8.0,
+                2.0,
+            ),
         );
+        if rc.width >= 16.0 {
+            p.quad(
+                r(rc.x + 8.0, rc.y + rc.height - 2.0, rc.width - 16.0, 2.0),
+                pal.accent.with_alpha(alpha * ind),
+                1.0,
+            );
+        }
     } else if p.is_hovered(&action) {
         p.quad(rc, pal.surface_hover.with_alpha(0.8 * alpha), 10.0);
     }
@@ -2522,22 +3043,26 @@ fn draw_compact_hint(
         .min(w - 24.0)
         .max(160.0);
     let hint = r(((w - total_w) * 0.5).round(), h - 54.0, total_w, 38.0);
-    let (bg, border, fg) = match input.theme {
-        ResolvedTheme::Light => (
-            Color::from_hex_alpha(0x18181B, 0.94),
-            Color::from_hex_alpha(0xFFFFFF, 0.10),
-            Color::from_hex(0xFAFAFA),
-        ),
-        ResolvedTheme::Dark => (
-            Color::from_hex_alpha(0x27272A, 0.96),
-            p.pal.border_strong,
-            Color::from_hex(0xFAFAFA),
-        ),
+    let (bg, border, fg) = {
+        let light = ThemePalette::for_theme(ResolvedTheme::Light);
+        let dark = ThemePalette::for_theme(ResolvedTheme::Dark);
+        match input.theme {
+            ResolvedTheme::Light => (
+                light.text_primary.with_alpha(0.94),
+                dark.on_close_hover.with_alpha(0.10),
+                dark.text_primary,
+            ),
+            ResolvedTheme::Dark => (
+                dark.badge_bg.with_alpha(0.96),
+                p.pal.border_strong,
+                dark.text_primary,
+            ),
+        }
     };
     p.push_quad(
-        Quad::rounded(hint.x, hint.y, hint.width, hint.height, bg, 12.0)
+        Quad::rounded(hint.x, hint.y, hint.width, hint.height, bg, Radius::LG)
             .with_border(border, 1.0)
-            .with_shadow(Color::from_hex_alpha(0x000000, 0.28), 20.0, 6.0),
+            .with_shadow(p.pal.shadow, 20.0, 6.0),
     );
     p.hit(hint, UiAction::NoOp);
 
@@ -2557,7 +3082,7 @@ fn draw_compact_hint(
         hint.height - 8.0,
     );
     if p.is_hovered(&UiAction::DismissCompactHint) {
-        p.quad(ok, Color::from_hex_alpha(0xFFFFFF, 0.14), 6.0);
+        p.quad(ok, fg.with_alpha(0.14), Radius::SM);
     }
     p.centered(ok, "OK", 12.5, fg, FontWeight::SemiBold);
     p.quad(
@@ -2580,7 +3105,8 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     p.quad(panel, pal.toolbar_bg, 0.0);
     p.separator_h(panel.x, panel.y + panel.height - 1.0, panel.width);
     p.hit(panel, UiAction::NoOp);
-    p.magnifier(
+    let mut inner = p.layer();
+    inner.magnifier(
         panel.x + 14.0,
         panel.y + (panel.height - 15.0) / 2.0,
         pal.text_muted,
@@ -2594,7 +3120,7 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
             let label = format!("{cur} / {total}");
             let width = (approx_text_width(&label, 12.0) + 12.0).max(62.0);
             let color = if total == 0 {
-                pal.accent_bright
+                pal.accent_text
             } else {
                 pal.text_secondary
             };
@@ -2604,7 +3130,7 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     let field_width = (panel.width - 38.0 - counter_width - 3.0 * 28.0 - 12.0).clamp(60.0, 420.0);
     let field = r(panel.x + 38.0, panel.y + 5.0, field_width, 28.0);
     text_field(
-        p,
+        &mut inner,
         field,
         q,
         "Rechercher dans la page",
@@ -2613,7 +3139,7 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     );
     if let Some((label, width, color)) = counter {
         let rect = r(field.x + field.width + 4.0, field.y, width, field.height);
-        p.text_ex(
+        inner.text_ex(
             rect,
             &label,
             12.0,
@@ -2624,32 +3150,40 @@ fn draw_find_bar(p: &mut Painter, input: &RenderInput<'_>, panel: Rect) {
     }
     let bx = field.x + field.width + counter_width + 6.0;
     let by = panel.y + 5.0;
-    p.icon_button(
+    inner.icon_button(
         r(bx, by, 28.0, 28.0),
         "▲",
         pal.text_secondary,
         UiAction::FindPrev,
     );
-    p.icon_button(
+    inner.icon_button(
         r(bx + 28.0, by, 28.0, 28.0),
         "▼",
         pal.text_secondary,
         UiAction::FindNext,
     );
-    p.icon_button(
+    inner.icon_button(
         r(bx + 56.0, by, 28.0, 28.0),
         "×",
         pal.text_secondary,
         UiAction::CloseFindInPage,
     );
+    inner.multiply_alpha(input.ui.motion.find_bar.clamp(0.0, 1.0));
+    p.append(inner);
 }
 
 /// Bannière « Enregistrer le mot de passe ? » dockée sous la chrome.
-fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPassword, panel: Rect) {
+fn draw_pending_password(
+    p: &mut Painter,
+    pending: &crate::state::PendingPassword,
+    panel: Rect,
+    progress: f32,
+) {
     let pal = p.pal;
     p.quad(panel, pal.surface, 0.0);
     p.separator_h(panel.x, panel.y + panel.height - 1.0, panel.width);
     p.hit(panel, UiAction::NoOp);
+    let mut inner = p.layer();
     let bh = 28.0;
     let by = panel.y + (panel.height - bh) / 2.0;
     let ok = r(panel.x + panel.width - 12.0 - 100.0, by, 100.0, bh);
@@ -2660,7 +3194,7 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
         short_host(&pending.origin)
     );
     let tw = (later.x - panel.x - 28.0).max(0.0);
-    p.text_ex(
+    inner.text_ex(
         r(panel.x + 16.0, panel.y, tw, panel.height),
         &truncate(&msg, (tw / 7.0) as usize),
         13.0,
@@ -2668,49 +3202,144 @@ fn draw_pending_password(p: &mut Painter, pending: &crate::state::PendingPasswor
         FontWeight::Medium,
         imagine_gpu::TextAlign::Left,
     );
-    small_button(p, later, "Plus tard", UiAction::DismissPendingPassword);
-    accent_button(p, ok, "Enregistrer", UiAction::SavePendingPassword);
+    small_button(
+        &mut inner,
+        later,
+        "Plus tard",
+        UiAction::DismissPendingPassword,
+    );
+    accent_button(&mut inner, ok, "Enregistrer", UiAction::SavePendingPassword);
+    inner.multiply_alpha(progress.clamp(0.0, 1.0));
+    p.append(inner);
 }
 
-fn draw_toast(p: &mut Painter, msg: &str, area: Rect) {
+fn draw_toast(
+    p: &mut Painter,
+    input: &RenderInput<'_>,
+    toast: &ToastMessage,
+    content_rect: Rect,
+    compact_metrics: Option<&CompactMetrics>,
+) -> Option<(Rect, Rect)> {
+    let area = if content_rect.width >= 32.0 && content_rect.height >= 20.0 {
+        content_rect
+    } else {
+        r(0.0, 0.0, input.width.max(1.0), input.height.max(1.0))
+    };
     if area.width < 32.0 {
-        return;
+        return None;
     }
     let pal = p.pal;
-    let tw = (approx_text_width(msg, 12.5) + 40.0)
-        .max(120.0)
-        .min(area.width - 12.0);
-    let rc = r(area.x + (area.width - tw) / 2.0, area.y, tw, area.height);
-    let mut t = Painter::new(Color::TRANSPARENT, pal, None);
-    t.push_quad(
-        Quad::rounded(rc.x, rc.y, rc.width, rc.height, pal.overlay_bg, 14.0)
-            .with_border(pal.border_strong, 1.0)
-            .with_shadow(pal.shadow, 18.0, 6.0),
-    );
-    if rc.height > 32.0 {
-        let text = TextSpan::new(
-            rc.x + 10.0,
-            rc.y + 7.0,
-            rc.width - 20.0,
-            rc.height - 14.0,
-            msg,
-            12.5,
-            pal.text_primary,
-        )
-        .with_weight(FontWeight::Medium)
-        .with_align(TextAlign::Center)
-        .multiline();
-        t.list.push_text(text);
+    let progress = input.ui.motion.toast.clamp(0.0, 1.0);
+    let pad_x = 12.0;
+    let chip_size = 20.0;
+    let gap = 8.0;
+    let max_w = (area.width - 24.0).max(120.0).min(area.width);
+    let natural_w = pad_x * 2.0 + chip_size + gap + safe_text_width(&toast.text, 12.5) + 4.0;
+    let tw = natural_w.max(140.0).min(max_w);
+    let inner_text_w = (tw - pad_x * 2.0 - chip_size - gap).max(24.0);
+    let lines = dialog::clamp_lines(dialog::wrap_text(&toast.text, inner_text_w, 12.5), 2);
+    let single_line = lines.len() <= 1;
+    let th = if single_line {
+        36.0
     } else {
-        t.centered(
-            rc,
-            &truncate(msg, ((tw - 24.0) / 7.0) as usize),
-            12.5,
-            pal.text_primary,
-            FontWeight::Medium,
-        );
+        (16.0 + lines.len() as f32 * 16.0).max(48.0)
     }
-    p.append_as_overlay(t);
+    .min(area.height.max(28.0));
+
+    let base_top = if let Some(m) = compact_metrics {
+        if input.browser.active_split_group().is_none() {
+            (m.pill_rect.y + m.pill_rect.height + 10.0).max(area.y + 12.0)
+        } else {
+            area.y + 12.0
+        }
+    } else {
+        area.y + 12.0
+    };
+    let max_top = (area.y + area.height - th - 4.0).max(area.y);
+    let rest_y = base_top.min(max_top).round();
+    let rest_x = (area.x + (area.width - tw) * 0.5).round();
+    let rest_rc = r(rest_x, rest_y, tw, th);
+    let slide_y = if input.overlay_opaque {
+        0.0
+    } else {
+        -((1.0 - progress) * 6.0).round()
+    };
+    let rc = r(
+        rest_rc.x,
+        rest_rc.y + slide_y,
+        rest_rc.width,
+        rest_rc.height,
+    );
+    let fixed_envelope = r(
+        rest_rc.x,
+        (rest_rc.y - 6.0).max(0.0),
+        rest_rc.width,
+        rest_rc.height + 6.0,
+    );
+
+    let (chip_bg, chip_fg, border) = match toast.tone {
+        ToastTone::Info => (
+            pal.accent_soft,
+            pal.text_primary,
+            pal.accent.with_alpha(0.40),
+        ),
+        ToastTone::Success => (pal.success_soft, pal.success, pal.success.with_alpha(0.45)),
+        ToastTone::Warning => (pal.badge_bg, pal.warning, pal.warning.with_alpha(0.55)),
+        ToastTone::Error => (pal.danger_bg, pal.on_danger, pal.danger.with_alpha(0.55)),
+    };
+    let bg = pal.overlay_bg.with_alpha(pal.overlay_bg.a * progress);
+    let bd = border.with_alpha(border.a * progress);
+    let shadow = pal.shadow.with_alpha(pal.shadow.a * progress);
+    p.push_quad(
+        Quad::rounded(rc.x, rc.y, rc.width, rc.height, bg, 14.0)
+            .with_border(bd, 1.0)
+            .with_shadow(shadow, 24.0, 8.0),
+    );
+    let chip = r(
+        rc.x + pad_x,
+        rc.y + (rc.height - chip_size) * 0.5,
+        chip_size,
+        chip_size,
+    );
+    p.quad(chip, chip_bg.with_alpha(chip_bg.a * progress), Radius::FULL);
+    p.centered(
+        chip,
+        toast.tone.symbol(),
+        11.5,
+        chip_fg.with_alpha(chip_fg.a * progress),
+        FontWeight::Bold,
+    );
+
+    let tx = chip.x + chip_size + gap;
+    let text_color = pal.text_primary.with_alpha(pal.text_primary.a * progress);
+    if single_line {
+        let shown = lines.first().map_or("", String::as_str);
+        p.text_ex(
+            r(tx, rc.y, inner_text_w, rc.height),
+            shown,
+            12.5,
+            text_color,
+            FontWeight::Medium,
+            TextAlign::Left,
+        );
+    } else {
+        let body = lines.join("\n");
+        let text = TextSpan::new(
+            tx,
+            rc.y + 8.0,
+            inner_text_w,
+            (rc.height - 16.0).max(16.0),
+            body,
+            12.5,
+            text_color,
+        )
+        .with_line_height(16.0)
+        .with_weight(FontWeight::Medium)
+        .with_align(TextAlign::Left)
+        .multiline();
+        p.list.push_text(text);
+    }
+    Some((rc, fixed_envelope))
 }
 
 const MENU_W: f32 = 248.0;
@@ -2811,7 +3440,7 @@ fn draw_context_menu(p: &mut Painter, menu: &ContextMenuState, panel: Rect) {
             p.text_ex(
                 heading,
                 "Ouvrir en vue partagée",
-                11.5,
+                TypeScale::CAPTION.size,
                 pal.text_secondary,
                 FontWeight::SemiBold,
                 TextAlign::Left,
@@ -2950,11 +3579,37 @@ pub(crate) fn tab_title(tab: &TabMeta) -> String {
 }
 
 pub(crate) fn draw_window_controls(p: &mut Painter, right: f32, top: f32, bw: f32, bh: f32) {
-    let c = p.pal.text_secondary;
+    let pal = p.pal;
     let x0 = right - 3.0 * bw;
-    p.icon_button(r(x0, top, bw, bh), "—", c, UiAction::WindowMinimize);
-    p.icon_button(r(x0 + bw, top, bw, bh), "□", c, UiAction::WindowMaximize);
-    p.icon_button(r(x0 + 2.0 * bw, top, bw, bh), "×", c, UiAction::WindowClose);
+    for (idx, glyph, action, is_close) in [
+        (0.0, "—", UiAction::WindowMinimize, false),
+        (1.0, "□", UiAction::WindowMaximize, false),
+        (2.0, "×", UiAction::WindowClose, true),
+    ] {
+        let rc = r(x0 + idx * bw, top, bw, bh);
+        let hovered = p.is_hovered(&action);
+        let pressed = p.is_pressed(&action);
+        let (bg, fg) = if is_close {
+            if pressed {
+                (pal.close_hover_bg.with_alpha(0.88), pal.on_close_hover)
+            } else if hovered {
+                (pal.close_hover_bg, pal.on_close_hover)
+            } else {
+                (Color::TRANSPARENT, pal.text_secondary)
+            }
+        } else if pressed {
+            (pal.state_pressed, pal.text_primary)
+        } else if hovered {
+            (pal.state_hover, pal.text_primary)
+        } else {
+            (Color::TRANSPARENT, pal.text_secondary)
+        };
+        if bg.a > 0.0 {
+            p.quad(rc, bg, 0.0);
+        }
+        p.centered(rc, glyph, 14.0, fg, FontWeight::Medium);
+        p.hit(rc, action);
+    }
 }
 
 fn visible_range(total: usize, active: usize, capacity: usize) -> Range<usize> {
@@ -3255,7 +3910,7 @@ pub(crate) fn draw_bookmark_star(
         .active_tab_meta()
         .is_some_and(|t| is_web_url(&t.url));
     let (glyph, color) = if input.data.active_bookmarked {
-        ("★", pal.accent)
+        ("★", pal.accent_text)
     } else {
         ("☆", pal.text_muted)
     };
@@ -3365,7 +4020,13 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
                 )
                 .with_border(pal.border_strong, 1.0),
             );
-            p.centered(key, "Clé", 11.0, pal.text_muted, FontWeight::Medium);
+            p.centered(
+                key,
+                "Clé",
+                TypeScale::CAPTION.size,
+                pal.text_muted,
+                FontWeight::Medium,
+            );
             p.hit(key, action);
         }
         if let Some((label, action, width)) = fill_button {
@@ -3384,7 +4045,13 @@ fn draw_address_bar(p: &mut Painter, input: &RenderInput<'_>, bar: Rect) {
                 )
                 .with_border(pal.accent_bright, 1.0),
             );
-            p.centered(fill, &label, 11.5, pal.accent_bright, FontWeight::Medium);
+            p.centered(
+                fill,
+                &label,
+                TypeScale::CAPTION.size,
+                pal.accent_text,
+                FontWeight::Medium,
+            );
             p.hit(fill, action);
         }
     }
@@ -3560,7 +4227,7 @@ fn draw_toolbar(
         p.centered(
             rc,
             &format!("{} %", (t.zoom_factor * 100.0).round()),
-            11.0,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
             FontWeight::Medium,
         );
@@ -3583,7 +4250,7 @@ fn draw_toolbar(
         p.bordered(rc, fill, 8.0, pal.border);
         let active = tab.is_some_and(|t| t.engine == EngineKind::Reader);
         let c = if active {
-            pal.accent_bright
+            pal.accent_text
         } else {
             pal.text_secondary
         };
@@ -3598,7 +4265,7 @@ fn draw_toolbar(
             p.quad(rc, pal.surface_hover, 7.0);
         }
         let color = if active_is_pip {
-            pal.accent
+            pal.accent_text
         } else {
             pal.text_secondary
         };
@@ -3607,11 +4274,12 @@ fn draw_toolbar(
     }
 
     // Barre de progression façon Safari.
-    if tab.is_some_and(|t| t.is_loading) && input.ui.load_progress > 0.0 {
+    if tab.is_some() && input.ui.load_progress > 0.0 && input.ui.load_progress_alpha > 0.0 {
         let pw = full_w * input.ui.load_progress.clamp(0.05, 1.0);
         p.quad(
             r(0.0, top + TOOLBAR_H - PROGRESS_H, pw, PROGRESS_H),
-            pal.accent_bright,
+            pal.accent_bright
+                .with_alpha(pal.accent_bright.a * input.ui.load_progress_alpha),
             0.0,
         );
     }
@@ -3813,7 +4481,7 @@ fn draw_sidebar_folders(p: &mut Painter, input: &RenderInput<'_>, top: f32, bott
     p.text_ex(
         r(18.0, top, SIDEBAR_W - 36.0, 22.0),
         "Dossiers",
-        11.5,
+        TypeScale::CAPTION.size,
         pal.text_secondary,
         FontWeight::SemiBold,
         TextAlign::Left,
@@ -3914,10 +4582,29 @@ fn draw_content(
             };
             p.centered(rc, &msg, 14.0, pal.text_muted, FontWeight::Medium);
         }
-        pages::draw_page(p, input, t, rc, out);
-        if vertical && t.is_loading && input.ui.load_progress > 0.0 {
+        if t.engine == EngineKind::WebView {
+            pages::draw_page(p, input, t, rc, out);
+        } else {
+            let mut page_p = p.layer();
+            pages::draw_page(&mut page_p, input, t, rc, out);
+            let transition = input.ui.motion.page_transition.clamp(0.0, 1.0);
+            if transition < 1.0 {
+                let slide_y = ((1.0 - transition) * 4.0).round();
+                page_p.multiply_alpha(transition);
+                page_p.translate_visual(0.0, slide_y);
+                pages::append_page_view(p, page_p, rc);
+            } else {
+                p.append(page_p);
+            }
+        }
+        if vertical && input.ui.load_progress > 0.0 && input.ui.load_progress_alpha > 0.0 {
             let pw = (rc.width - 16.0) * input.ui.load_progress.clamp(0.05, 1.0);
-            p.quad(r(rc.x + 8.0, rc.y, pw, 2.5), pal.accent_bright, 1.25);
+            p.quad(
+                r(rc.x + 8.0, rc.y, pw, 2.5),
+                pal.accent_bright
+                    .with_alpha(pal.accent_bright.a * input.ui.load_progress_alpha),
+                1.25,
+            );
         }
     }
 }

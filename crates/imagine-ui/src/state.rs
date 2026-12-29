@@ -234,6 +234,7 @@ pub enum UiAction {
     OnboardingBack,
     OnboardingSkip,
     OnboardingFinish,
+    OnboardingDismiss,
     OnboardingSelectImportSource(OnboardingImportSource),
     OnboardingToggleImportBookmarks,
     OnboardingToggleImportHistory,
@@ -290,6 +291,7 @@ pub enum UiAction {
     CycleStartupBehavior,
     ClearBrowsingData,
     FocusSettingsSearch,
+    FocusBookmarkPopoverTitle,
     OpenBookmarkPopover,
     CloseBookmarkPopover,
     RemovePopoverBookmark,
@@ -320,6 +322,7 @@ pub enum UiAction {
     FocusAddBookmarkField(u8),
     SubmitAddBookmarkModal,
     OpenNewFolderModal,
+    FocusNewFolderField,
     CancelNewFolderModal,
     SubmitNewFolderModal,
     DeleteBookmarkFolder(i64),
@@ -371,6 +374,10 @@ pub enum UiAction {
     SetExtensionsView(ExtensionsView),
     /// Demande l'installation ou la mise à jour vérifiée de l'extension du catalogue `id`.
     InstallCatalogExtension(String),
+    OpenDownload(u64),
+    OpenDownloadFolder(u64),
+    RetryDownload(u64),
+    RemoveDownload(u64),
     /// Exécute l'action destructive décrite par `UiState::pending_confirmation`.
     ConfirmPendingAction,
     /// Referme la confirmation sans rien effacer.
@@ -393,6 +400,128 @@ impl UiAction {
                 | Self::ClearHistory
                 | Self::ClearBrowsingData
         )
+    }
+
+    /// Vrai si l'action correspond à un contrôle interactif atteignable par `Tab`.
+    pub fn is_focusable(&self) -> bool {
+        !matches!(
+            self,
+            Self::NoOp
+                | Self::StartWindowDrag
+                | Self::StartSplitDividerDrag(_)
+                | Self::KeepSubmenuOpen
+                | Self::HoverMainSubmenu(_)
+                | Self::HoverBookmarkSubfolder(_)
+                | Self::DragCurrentUrl
+        )
+    }
+
+    /// Vrai si l'action représente un champ de saisie de texte (hors Omnibox).
+    pub fn is_text_input(&self) -> bool {
+        matches!(
+            self,
+            Self::FocusBookmarkPopoverTitle
+                | Self::FocusAddBookmarkField(_)
+                | Self::FocusNewFolderField
+                | Self::FocusAddPasswordField(_)
+                | Self::FocusAddShortcutTitle
+                | Self::FocusAddShortcutUrl
+                | Self::OpenFindInPage
+                | Self::FocusHistorySearch
+                | Self::FocusSettingsSearch
+                | Self::FocusBookmarksSearch
+        )
+    }
+
+    /// Empreinte stable de l'action pour indexer les transitions (`Toggle`, `Hover`).
+    pub fn anim_tag(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(self).hash(&mut h);
+        match self {
+            Self::ActivateTab(id)
+            | Self::CloseTab(id)
+            | Self::ActivateSplitPane(id)
+            | Self::ToggleTabPip(id)
+            | Self::HibernateTab(id)
+            | Self::TogglePinTab(id) => id.0.hash(&mut h),
+            Self::ToggleExtension(id)
+            | Self::InstallCatalogExtension(id)
+            | Self::RemoveShortcut(id) => id.hash(&mut h),
+            Self::OpenBookmark { id, .. }
+            | Self::DeleteBookmark(id)
+            | Self::OpenBookmarkRowMenu(id)
+            | Self::ToggleSelectBookmark(id)
+            | Self::SelectBookmarkFolder(id)
+            | Self::ToggleSidebarFolder(id) => id.hash(&mut h),
+            Self::SetTheme(m) => std::mem::discriminant(m).hash(&mut h),
+            Self::SetAccent(a) => std::mem::discriminant(a).hash(&mut h),
+            Self::SetLayout(l) => std::mem::discriminant(l).hash(&mut h),
+            Self::SetBookmarksBarMode(m) => std::mem::discriminant(m).hash(&mut h),
+            Self::OpenInternalPage(p) => std::mem::discriminant(p).hash(&mut h),
+            Self::OpenSettingsSection(s) => std::mem::discriminant(s).hash(&mut h),
+            _ => {}
+        }
+        h.finish()
+    }
+}
+
+/// Nature sémantique d'un message toast (couleur, icône et durée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastTone {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl ToastTone {
+    pub const fn duration(self) -> std::time::Duration {
+        match self {
+            Self::Info | Self::Success => std::time::Duration::from_millis(2400),
+            Self::Warning | Self::Error => std::time::Duration::from_millis(4000),
+        }
+    }
+
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Info => "i",
+            Self::Success => "✓",
+            Self::Warning => "!",
+            Self::Error => "✕",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastMessage {
+    pub text: String,
+    pub tone: ToastTone,
+}
+
+impl ToastMessage {
+    pub fn new(text: impl Into<String>, tone: ToastTone) -> Self {
+        Self {
+            text: text.into(),
+            tone,
+        }
+    }
+
+    pub fn info(text: impl Into<String>) -> Self {
+        Self::new(text, ToastTone::Info)
+    }
+
+    pub fn success(text: impl Into<String>) -> Self {
+        Self::new(text, ToastTone::Success)
+    }
+
+    pub fn warning(text: impl Into<String>) -> Self {
+        Self::new(text, ToastTone::Warning)
+    }
+
+    pub fn error(text: impl Into<String>) -> Self {
+        Self::new(text, ToastTone::Error)
     }
 }
 
@@ -461,6 +590,69 @@ pub struct SplitDividerDragVisual {
     pub ratio_pair: (u8, u8),
     pub snapped: bool,
     pub anchor: (f32, f32),
+}
+
+/// Capacité fixe d'export des interrupteurs animés dans [`MotionSnapshot`].
+pub const MAX_TOGGLE_ANIMATIONS: usize = 16;
+
+/// Valeurs d'animation transmises à l'interface pour l'image courante.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionSnapshot {
+    pub main_menu: f32,
+    pub omnibox: f32,
+    pub dialog: f32,
+    pub toast: f32,
+    pub find_bar: f32,
+    pub password_bar: f32,
+    pub page_transition: f32,
+    pub tab_indicator: f32,
+    pub toggles: [(u64, f32); MAX_TOGGLE_ANIMATIONS],
+    pub toggle_count: u8,
+}
+
+impl Default for MotionSnapshot {
+    fn default() -> Self {
+        Self {
+            main_menu: 1.0,
+            omnibox: 1.0,
+            dialog: 1.0,
+            toast: 1.0,
+            find_bar: 1.0,
+            password_bar: 1.0,
+            page_transition: 1.0,
+            tab_indicator: 1.0,
+            toggles: [(0, 0.0); MAX_TOGGLE_ANIMATIONS],
+            toggle_count: 0,
+        }
+    }
+}
+
+impl MotionSnapshot {
+    /// Progression `[0.0, 1.0]` de l'interrupteur `key`, ou valeur posée selon `on`.
+    pub fn toggle_value(&self, key: u64, on: bool) -> f32 {
+        let count = usize::from(self.toggle_count).min(self.toggles.len());
+        self.toggles[..count]
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map_or(if on { 1.0 } else { 0.0 }, |&(_, v)| v.clamp(0.0, 1.0))
+    }
+
+    pub fn clear_toggles(&mut self) {
+        self.toggle_count = 0;
+    }
+
+    pub fn set_toggle(&mut self, key: u64, value: f32) {
+        let count = usize::from(self.toggle_count).min(self.toggles.len());
+        let clamped = value.clamp(0.0, 1.0);
+        if let Some(slot) = self.toggles[..count].iter_mut().find(|(k, _)| *k == key) {
+            slot.1 = clamped;
+            return;
+        }
+        if count < self.toggles.len() {
+            self.toggles[count] = (key, clamped);
+            self.toggle_count = (count + 1) as u8;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -533,9 +725,12 @@ pub struct UiState {
     pub add_shortcut_url: String,
     pub add_shortcut_focus_url: bool,
     pub hovered_action: Option<UiAction>,
+    pub hover_tooltip_visible: bool,
     pub reader_scroll_y: f32,
     /// Progression de chargement animée, 0.0..=1.0.
     pub load_progress: f32,
+    /// Opacité de sortie de la barre de progression (1.0 pendant le chargement, 1.0→0.0 au fondu).
+    pub load_progress_alpha: f32,
     pub find_open: bool,
     pub find_query: String,
     pub find_results: Option<(usize, usize)>,
@@ -550,7 +745,7 @@ pub struct UiState {
     /// Champ actif : 0 = site, 1 = identifiant, 2 = mot de passe.
     pub add_password_field: u8,
     pub pending_password: Option<PendingPassword>,
-    pub toast: Option<String>,
+    pub toast: Option<ToastMessage>,
     pub context_menu: Option<ContextMenuState>,
     /// Rangée d'onglets temporairement révélée (Compact, ou Classique à onglets masqués).
     pub compact_tabs_revealed: bool,
@@ -594,6 +789,14 @@ pub struct UiState {
     pub dialog_confirm_focused: bool,
     /// Tout le contenu du champ en cours de saisie est sélectionné (Cmd/Ctrl+A).
     pub field_all_selected: bool,
+    /// Action enfoncée au pointeur, déclenchée seulement au relâchement sur la même zone.
+    pub pressed_action: Option<UiAction>,
+    /// Contrôle actuellement focusé au clavier (parcours Tab / Maj+Tab).
+    pub focused_action: Option<UiAction>,
+    /// Vrai après une navigation clavier, masqué au prochain clic souris.
+    pub keyboard_focus_visible: bool,
+    /// Instantané des progressions d'animation calculées par `MotionEngine`.
+    pub motion: MotionSnapshot,
 }
 
 impl Default for UiState {
@@ -662,8 +865,10 @@ impl Default for UiState {
             add_shortcut_url: String::new(),
             add_shortcut_focus_url: false,
             hovered_action: None,
+            hover_tooltip_visible: false,
             reader_scroll_y: 0.0,
             load_progress: 0.0,
+            load_progress_alpha: 1.0,
             find_open: false,
             find_query: String::new(),
             find_results: None,
@@ -701,6 +906,10 @@ impl Default for UiState {
             pending_confirmation: None,
             dialog_confirm_focused: false,
             field_all_selected: false,
+            pressed_action: None,
+            focused_action: None,
+            keyboard_focus_visible: false,
+            motion: MotionSnapshot::default(),
         }
     }
 }
@@ -741,6 +950,8 @@ impl UiState {
     }
 
     pub fn close_all_menus(&mut self) {
+        self.pressed_action = None;
+        self.hover_tooltip_visible = false;
         self.omnibox_from_newtab = false;
         self.split_popover_open = false;
         self.split_pane_menu = None;
@@ -753,6 +964,38 @@ impl UiState {
         self.close_confirmation();
     }
 
+    pub fn show_toast(&mut self, text: impl Into<String>, tone: ToastTone) {
+        self.toast = Some(ToastMessage::new(text, tone));
+    }
+
+    pub fn show_info_toast(&mut self, text: impl Into<String>) {
+        self.show_toast(text, ToastTone::Info);
+    }
+
+    pub fn show_success_toast(&mut self, text: impl Into<String>) {
+        self.show_toast(text, ToastTone::Success);
+    }
+
+    pub fn show_warning_toast(&mut self, text: impl Into<String>) {
+        self.show_toast(text, ToastTone::Warning);
+    }
+
+    pub fn show_error_toast(&mut self, text: impl Into<String>) {
+        self.show_toast(text, ToastTone::Error);
+    }
+
+    pub fn clear_focus(&mut self) {
+        self.focused_action = None;
+        self.keyboard_focus_visible = false;
+    }
+
+    pub fn modal_form_open(&self) -> bool {
+        self.add_bookmark_modal_open
+            || self.new_folder_modal_open
+            || self.add_password_open
+            || self.add_shortcut_open
+    }
+
     /// Suspend un effacement : rien n'est supprimé tant que `ConfirmPendingAction` n'arrive pas.
     pub fn request_confirmation(&mut self, pending: PendingConfirmation) {
         self.close_omnibox();
@@ -760,11 +1003,32 @@ impl UiState {
         self.move_bookmarks_menu_open = false;
         self.pending_confirmation = Some(pending);
         self.hovered_action = None;
+        self.hover_tooltip_visible = false;
+        self.focused_action = None;
     }
 
     pub fn close_confirmation(&mut self) {
         self.pending_confirmation = None;
         self.dialog_confirm_focused = false;
+        self.pressed_action = None;
+    }
+
+    pub fn is_pressed(&self, action: &UiAction) -> bool {
+        self.pressed_action.as_ref() == Some(action)
+    }
+
+    pub fn begin_press(&mut self, action: UiAction) {
+        self.pressed_action = Some(action);
+    }
+
+    /// Termine l'appui en cours : ne renvoie l'action que si le relâchement reste dessus.
+    pub fn release_press(&mut self, hit: Option<&UiAction>) -> Option<UiAction> {
+        let pressed = self.pressed_action.take()?;
+        (hit == Some(&pressed)).then_some(pressed)
+    }
+
+    pub fn cancel_press(&mut self) -> bool {
+        self.pressed_action.take().is_some()
     }
 
     /// Actions `(annuler, confirmer)` de la boîte de confirmation ouverte, s'il y en a une.
@@ -859,6 +1123,7 @@ impl UiState {
 
     pub fn open_omnibox(&mut self, initial: &str) {
         self.close_all_menus();
+        self.focused_action = None;
         self.omnibox_open = true;
         self.omnibox_from_newtab = false;
         self.omnibox_input = clean(initial);
@@ -878,6 +1143,7 @@ impl UiState {
     pub fn open_context_menu(&mut self, menu: ContextMenuState) {
         self.close_omnibox();
         self.close_all_menus();
+        self.focused_action = None;
         self.context_menu = Some(menu);
     }
 
@@ -1045,31 +1311,56 @@ impl UiState {
 
     /// Champ simple en cours de saisie. L'Omnibox, qui gère son propre curseur, est à part.
     pub fn active_text_field(&mut self) -> Option<&mut String> {
-        if let Some(popover) = self.bookmark_popover.as_mut() {
-            return Some(&mut popover.title);
+        let focus = self.focused_action.as_ref();
+        if self.bookmark_popover.is_some() {
+            return (focus.is_none() || focus == Some(&UiAction::FocusBookmarkPopoverTitle))
+                .then(|| &mut self.bookmark_popover.as_mut().unwrap().title);
         }
-        Some(if self.add_bookmark_modal_open {
-            match self.add_bookmark_field {
+        if self.add_bookmark_modal_open {
+            if !focus.is_none_or(|a| matches!(a, UiAction::FocusAddBookmarkField(_))) {
+                return None;
+            }
+            return Some(match self.add_bookmark_field {
                 0 => &mut self.add_bookmark_title,
                 _ => &mut self.add_bookmark_url,
+            });
+        }
+        if self.new_folder_modal_open {
+            return focus
+                .is_none_or(|a| *a == UiAction::FocusNewFolderField)
+                .then_some(&mut self.new_folder_name);
+        }
+        if self.add_password_open {
+            if !focus.is_none_or(|a| matches!(a, UiAction::FocusAddPasswordField(_))) {
+                return None;
             }
-        } else if self.new_folder_modal_open {
-            &mut self.new_folder_name
-        } else if self.add_password_open {
-            match self.add_password_field {
+            return Some(match self.add_password_field {
                 0 => &mut self.add_password_origin,
                 1 => &mut self.add_password_user,
                 _ => &mut self.add_password_secret,
+            });
+        }
+        if self.add_shortcut_open {
+            if !focus.is_none_or(|a| {
+                matches!(
+                    a,
+                    UiAction::FocusAddShortcutTitle | UiAction::FocusAddShortcutUrl
+                )
+            }) {
+                return None;
             }
-        } else if self.add_shortcut_open {
-            if self.add_shortcut_focus_url {
+            return Some(if self.add_shortcut_focus_url {
                 &mut self.add_shortcut_url
             } else {
                 &mut self.add_shortcut_title
-            }
-        } else if self.find_open {
-            &mut self.find_query
-        } else if self.history_search_focused {
+            });
+        }
+        if self.find_open {
+            return focus
+                .is_none_or(|a| *a == UiAction::OpenFindInPage)
+                .then_some(&mut self.find_query);
+        }
+        Some(if self.history_search_focused {
             &mut self.history_search
         } else if self.settings_search_focused {
             &mut self.settings_search
@@ -1145,5 +1436,37 @@ impl UiState {
     pub fn clear_sensitive(&mut self) {
         self.revealed_password = None;
         self.add_password_secret.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn press_release_triggers_same_action_and_cancels_otherwise() {
+        let mut ui = UiState::default();
+        assert!(!ui.is_pressed(&UiAction::Reload));
+
+        ui.begin_press(UiAction::Reload);
+        assert!(ui.is_pressed(&UiAction::Reload));
+        assert_eq!(
+            ui.release_press(Some(&UiAction::Reload)),
+            Some(UiAction::Reload)
+        );
+        assert_eq!(ui.pressed_action, None);
+
+        ui.begin_press(UiAction::Reload);
+        assert_eq!(ui.release_press(Some(&UiAction::GoBack)), None);
+        assert_eq!(ui.pressed_action, None);
+
+        ui.begin_press(UiAction::Reload);
+        assert_eq!(ui.release_press(None), None);
+        assert_eq!(ui.pressed_action, None);
+
+        ui.begin_press(UiAction::NewTab);
+        assert!(ui.cancel_press());
+        assert!(!ui.cancel_press());
+        assert_eq!(ui.pressed_action, None);
     }
 }

@@ -9,6 +9,7 @@ use imagine_core::{
 use imagine_engine::Rect;
 use imagine_gpu::{FontWeight, TextAlign};
 
+use crate::components::{self, ControlState};
 use crate::dialog;
 use crate::draw::{contains, r, Painter};
 use crate::layout::{
@@ -20,7 +21,8 @@ use crate::pages::{
     page_intersection, page_painter, search_field, search_key, small_button, split_page,
     FieldFocus, PAGE_NAV_BREAKPOINT,
 };
-use crate::state::{BookmarkDragSurface, PlatformChrome, UiAction};
+use crate::state::{BookmarkDragSurface, HitBox, PlatformChrome, UiAction, UiState};
+use crate::tokens::{MaxWidth, Radius, TypeScale};
 
 const BAR: i64 = BOOKMARKS_BAR_FOLDER_ID;
 const OTHER: i64 = OTHER_BOOKMARKS_FOLDER_ID;
@@ -449,7 +451,7 @@ fn nav_row(
             p,
             r(row.x + 18.0, row.y, 18.0, row.height),
             if active || targeted {
-                pal.accent_bright
+                pal.accent_text
             } else {
                 pal.text_secondary
             },
@@ -473,7 +475,7 @@ fn nav_row(
         p.text_ex(
             r(row.x + row.width - 34.0, row.y, 24.0, row.height),
             &count.to_string(),
-            11.0,
+            TypeScale::CAPTION.size,
             pal.text_secondary,
             FontWeight::Regular,
             TextAlign::Right,
@@ -498,7 +500,12 @@ fn draw_folder(
     if view.width < 18.0 || view.height < 10.0 {
         return;
     }
-    let col = inset_x(view, if view.width < 420.0 { 12.0 } else { 23.0 });
+    let side = if view.width < 420.0 { 12.0 } else { 23.0 };
+    let mut col = inset_x(view, side);
+    if col.width > MaxWidth::WIDE {
+        col.x += (col.width - MaxWidth::WIDE) * 0.5;
+        col.width = MaxWidth::WIDE;
+    }
     let tools_inline = col.width >= 665.0;
     let short_view = !tools_inline && view.height < 260.0;
     let header_h = if tools_inline {
@@ -590,6 +597,12 @@ fn draw_folder(
         );
     }
 
+    // L'en-tête ne compte parmi les cibles défilantes que s'il défile avec la liste.
+    let mut targets = if fixed_header {
+        Vec::new()
+    } else {
+        p.hits.clone()
+    };
     let mut body = page_painter(p, input);
     let body_y = view.y + leading_h - scroll;
     if menu_h > 0.0 {
@@ -617,9 +630,14 @@ fn draw_folder(
             input.ui.bookmarks_search.trim(),
             empty_compact,
         );
+        targets.extend(body.hits.iter().cloned());
     } else {
-        draw_table(&mut body, input, list, model, scroll_view, out);
+        let rows = draw_table(&mut body, input, list, model, scroll_view, out);
+        // Les lignes affichées sont aussi dans `body` : leur version non découpée passe après.
+        targets.extend(body.hits.iter().cloned());
+        targets.extend(rows);
     }
+    out.record_page_scroll(scroll_view, scroll_h, targets);
     append_page_view(p, body, scroll_view);
 }
 
@@ -645,8 +663,8 @@ fn draw_header(
         let step = r(x, crumb_y, width, 19.0);
         p.label(
             step,
-            &fit_label(&label, width, 11.5),
-            11.5,
+            &fit_label(&label, width, TypeScale::CAPTION.size),
+            TypeScale::CAPTION.size,
             pal.text_secondary,
         );
         p.hit(step, UiAction::SelectBookmarkFolder(id));
@@ -869,18 +887,21 @@ fn draw_menu(
         );
         for (i, &(id, depth)) in model.tree.order.iter().enumerate() {
             let y = first + MENU_ROW_H * (i + 1) as f32;
+            let indent = (depth as f32 * 14.0).min(inner.width / 3.0);
+            let row = r(inner.x + indent, y, inner.width - indent, MENU_ROW_H);
+            let action = UiAction::MoveSelectedBookmarksToFolder(id);
             if y + MENU_ROW_H <= clip.y || y >= clip.y + clip.height {
+                p.hit(row, action);
                 continue;
             }
-            let indent = (depth as f32 * 14.0).min(inner.width / 3.0);
             nav_row(
                 p,
-                r(inner.x + indent, y, inner.width - indent, MENU_ROW_H),
+                row,
                 model.tree.name(input, id),
                 false,
                 false,
                 None,
-                UiAction::MoveSelectedBookmarksToFolder(id),
+                action,
             );
         }
     } else {
@@ -985,8 +1006,8 @@ fn draw_empty(
         FontWeight::Regular,
     );
     let gap = 8.0_f32.min(rc.width / 12.0);
-    let add_w = 126.0_f32.min((rc.width - gap) * 0.46);
-    let import_w = 148.0_f32.min(rc.width - gap - add_w);
+    let add_w = 158.0_f32.min((rc.width - gap) * 0.46);
+    let import_w = 178.0_f32.min(rc.width - gap - add_w);
     let x = center - (add_w + gap + import_w) / 2.0;
     let btn_y = if compact {
         detail_y + 28.0
@@ -997,13 +1018,13 @@ fn draw_empty(
     accent_button(
         p,
         r(x, btn_y, add_w, btn_h),
-        &fit_label("Ajouter un favori", add_w - 7.0, 12.5),
+        "Ajouter un favori",
         UiAction::OpenAddBookmarkModal,
     );
     small_button(
         p,
         r(x + add_w + gap, btn_y, import_w, btn_h),
-        &fit_label("Importer des favoris", import_w - 7.0, 12.0),
+        "Importer des favoris",
         UiAction::OpenInternalPage(InternalPage::Import),
     );
 }
@@ -1045,29 +1066,48 @@ impl TableColumns {
             more,
         }
     }
-}
 
-fn checkbox(p: &mut Painter, area: Rect, state: &str, action: UiAction) {
-    let pal = p.pal;
-    let sz = 14.0_f32.min(area.width);
-    let rect = r(area.x + 1.0, area.y + (area.height - sz) / 2.0, sz, sz);
-    let fill = if state.is_empty() {
-        pal.content_bg
-    } else {
-        pal.accent_bright
-    };
-    let border = if state.is_empty() {
-        pal.text_muted
-    } else {
-        fill
-    };
-    p.bordered(rect, fill, 3.0, border);
-    if !state.is_empty() {
-        p.centered(rect, state, 12.0, pal.on_accent, FontWeight::Bold);
+    /// Boutons « Supprimer » et « ⋯ » d'une ligne de favori.
+    fn row_buttons(&self, row: Rect) -> (Rect, Rect) {
+        let width = self.more.width / 2.0;
+        (
+            r(self.more.x, row.y, width, row.height),
+            r(self.more.x + width, row.y, width, row.height),
+        )
     }
-    p.hit(area, action);
 }
 
+fn checkbox(p: &mut Painter, ui: &UiState, area: Rect, state: &str, action: UiAction) {
+    let ctrl = ControlState::from_ui(ui, &action, false, false);
+    if state == "−" {
+        let pal = p.pal;
+        let rect = r(
+            area.x,
+            area.y + (area.height - components::CHECKBOX_SIZE) * 0.5,
+            components::CHECKBOX_SIZE,
+            components::CHECKBOX_SIZE,
+        );
+        let fill = if ctrl.hovered || ctrl.pressed {
+            pal.accent_bright
+        } else {
+            pal.accent
+        };
+        p.quad(rect, fill, Radius::SM);
+        p.centered(
+            rect,
+            state,
+            TypeScale::CAPTION.size,
+            pal.on_accent,
+            FontWeight::Bold,
+        );
+        p.hit(area, action);
+    } else {
+        components::checkbox(p, area, state == "✓", ctrl, None);
+        p.hit(area, action);
+    }
+}
+
+/// Ne dessine que les lignes visibles, et renvoie les cibles non découpées de toutes les lignes.
 fn draw_table(
     p: &mut Painter,
     input: &RenderInput<'_>,
@@ -1075,7 +1115,7 @@ fn draw_table(
     model: &BookmarkView<'_>,
     clip: Rect,
     out: &mut FrameOutput,
-) {
+) -> Vec<HitBox> {
     let pal = p.pal;
     let head = TableColumns::new(rc, TABLE_HEADER_H);
     let any_selected = model
@@ -1094,19 +1134,30 @@ fn draw_table(
         } else {
             ""
         };
-        checkbox(p, head.check, state, UiAction::ToggleSelectAllBookmarks);
+        checkbox(
+            p,
+            input.ui,
+            head.check,
+            state,
+            UiAction::ToggleSelectAllBookmarks,
+        );
     }
     for (col, label) in [
         (head.name, "Nom"),
         (head.address, "Adresse"),
         (head.date, "Ajouté le"),
     ] {
-        p.label(col, label, 11.5, pal.text_secondary);
+        p.label(col, label, TypeScale::CAPTION.size, pal.text_secondary);
     }
     let top = rc.y + TABLE_HEADER_H;
+    let mut targets = Vec::with_capacity(model.folders.len() + 4 * model.bookmarks.len());
     p.separator_h(rc.x, top, rc.width);
     for (i, &id) in model.folders.iter().enumerate() {
         let row = r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0);
+        targets.push(HitBox {
+            rect: row,
+            action: UiAction::SelectBookmarkFolder(id),
+        });
         let visible = page_intersection(row, clip);
         if visible.height == 0.0 {
             continue;
@@ -1137,8 +1188,21 @@ fn draw_table(
             r(rc.x, top + i as f32 * ROW_H + 1.0, rc.width, ROW_H - 2.0),
         )
     }));
+    for (bookmark, &(_, row)) in model.bookmarks.iter().zip(positions.iter()) {
+        let cols = TableColumns::new(row, row.height);
+        let (remove, more) = cols.row_buttons(row);
+        targets.extend(
+            [
+                (row, bookmark_action(bookmark)),
+                (cols.check, UiAction::ToggleSelectBookmark(bookmark.id)),
+                (remove, UiAction::DeleteBookmark(bookmark.id)),
+                (more, UiAction::OpenBookmarkRowMenu(bookmark.id)),
+            ]
+            .map(|(rect, action)| HitBox { rect, action }),
+        );
+    }
     if clip.width == 0.0 || clip.height == 0.0 {
-        return;
+        return targets;
     }
     let bottom = clip.y + clip.height;
     let visible = if input.ui.bookmark_anim_surface == Some(BookmarkDragSurface::Manager)
@@ -1186,6 +1250,7 @@ fn draw_table(
         rows.hit(row, action);
         checkbox(
             &mut rows,
+            input.ui,
             cols.check,
             if selected { "✓" } else { "" },
             check,
@@ -1198,9 +1263,7 @@ fn draw_table(
             &french_date(bookmark.created_at_ms),
             Some(&extract_monogram(&bookmark.url, &bookmark.title)),
         );
-        let width = cols.more.width / 2.0;
-        let remove_rect = r(cols.more.x, row.y, width, row.height);
-        let more_rect = r(cols.more.x + width, row.y, width, row.height);
+        let (remove_rect, more_rect) = cols.row_buttons(row);
         rows.icon_button(
             remove_rect,
             "×",
@@ -1217,6 +1280,7 @@ fn draw_table(
         draw_bookmark_slot(&mut rows, slot);
     }
     append_page_view(p, rows, clip);
+    targets
 }
 
 fn row_text(
@@ -1234,7 +1298,13 @@ fn row_text(
         if let Some(mono) = monogram {
             let icon = r(col.name.x, rc.y + (rc.height - 22.0) / 2.0, 22.0, 22.0);
             p.quad(icon, pal.surface_alt, 6.0);
-            p.centered(icon, mono, 10.5, pal.text_primary, FontWeight::SemiBold);
+            p.centered(
+                icon,
+                mono,
+                TypeScale::CAPTION.size,
+                pal.text_primary,
+                FontWeight::SemiBold,
+            );
         } else {
             folder_icon(p, r(col.name.x, rc.y, 22.0, rc.height), pal.text_secondary);
         }
@@ -1316,12 +1386,19 @@ pub(crate) fn french_date(timestamp_ms: u64) -> String {
 fn draw_modal(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let ui = input.ui;
     let form = if ui.add_bookmark_modal_open {
-        let field = |i: u8, label, placeholder, value| dialog::FormField {
-            label,
-            placeholder,
-            value,
-            focus: FieldFocus::new(ui.add_bookmark_field == i, ui),
-            action: UiAction::FocusAddBookmarkField(i),
+        let field = |i: u8, label, placeholder, value| {
+            let active = ui.add_bookmark_field == i
+                && ui
+                    .focused_action
+                    .as_ref()
+                    .is_none_or(|a| matches!(a, UiAction::FocusAddBookmarkField(_)));
+            dialog::FormField {
+                label,
+                placeholder,
+                value,
+                focus: FieldFocus::new(active, ui),
+                action: UiAction::FocusAddBookmarkField(i),
+            }
         };
         dialog::Form {
             title: "Ajouter un favori",
@@ -1333,20 +1410,24 @@ fn draw_modal(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             submit: ("Ajouter", UiAction::SubmitAddBookmarkModal),
         }
     } else {
+        let active = ui
+            .focused_action
+            .as_ref()
+            .is_none_or(|a| *a == UiAction::FocusNewFolderField);
         dialog::Form {
             title: "Nouveau dossier",
             fields: vec![dialog::FormField {
                 label: "Nom du dossier",
                 placeholder: "Nom du dossier",
                 value: &ui.new_folder_name,
-                focus: FieldFocus::new(true, ui),
-                action: UiAction::NoOp,
+                focus: FieldFocus::new(active, ui),
+                action: UiAction::FocusNewFolderField,
             }],
             cancel: UiAction::CancelNewFolderModal,
             submit: ("Créer", UiAction::SubmitNewFolderModal),
         }
     };
-    dialog::draw_form(p, rc, form);
+    dialog::draw_form(p, rc, form, ui.motion.dialog);
 }
 
 #[cfg(test)]

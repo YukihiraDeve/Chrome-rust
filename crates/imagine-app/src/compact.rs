@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use imagine_core::{EngineKind, TabId};
 use imagine_engine::Rect;
+use imagine_ui::tokens::{ease_out_cubic, MotionDuration};
 use imagine_ui::{UiState, COMPACT_TOP_EDGE_TRIGGER_H};
 
 /// Délai avant masquage automatique de la barre d'onglets compacte après sortie du survol.
@@ -16,7 +17,7 @@ const CLASSIC_TABS_ENTRY_H: f32 = 10.0;
 /// Hauteur logique (incluse) jusqu'où un survol déjà armé garde son délai sans le relancer.
 const CLASSIC_TABS_HOLD_H: f32 = 14.0;
 /// Durée des transitions ease-out de la barre d'onglets et de la pastille URL.
-pub const ANIM_DURATION: Duration = Duration::from_millis(280);
+pub const ANIM_DURATION: Duration = MotionDuration::SLOW;
 /// Marge confortable autour de la pastille réduite pour déclencher sa ré-expansion.
 pub const PILL_HOVER_MARGIN: f32 = 8.0;
 /// Seuil de défilement (mode Lecture) pour passer en pastille réduite.
@@ -134,7 +135,7 @@ impl AnimTrack {
         }
         let elapsed = now.saturating_duration_since(self.started_at);
         let t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
+        let eased = ease_out_cubic(t);
         let next = if t >= 1.0 {
             self.active = false;
             self.target

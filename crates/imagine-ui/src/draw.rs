@@ -73,11 +73,22 @@ pub(crate) fn char_em(c: char) -> f32 {
     }
 }
 
+pub(crate) fn intersect_clip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let x = a[0].max(b[0]);
+    let y = a[1].max(b[1]);
+    let right = (a[0] + a[2]).min(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
+    [x, y, (right - x).max(0.0), (bottom - y).max(0.0)]
+}
+
 pub struct Painter {
     pub list: DrawList,
     pub hits: Vec<HitBox>,
     pub pal: ThemePalette,
     hovered: Option<UiAction>,
+    pub(crate) pressed: Option<UiAction>,
+    clip_rect: Option<[f32; 4]>,
+    pub(crate) modal_hit_start: Option<usize>,
 }
 
 impl Painter {
@@ -87,16 +98,29 @@ impl Painter {
             hits: Vec::new(),
             pal,
             hovered,
+            pressed: None,
+            clip_rect: None,
+            modal_hit_start: None,
         }
+    }
+
+    pub fn with_pressed(mut self, pressed: Option<UiAction>) -> Self {
+        self.pressed = pressed;
+        self
     }
 
     pub fn is_hovered(&self, action: &UiAction) -> bool {
         self.hovered.as_ref() == Some(action)
     }
 
-    /// Calque transparent (même palette, même survol) à fusionner avec `append_as_overlay`.
+    pub fn is_pressed(&self, action: &UiAction) -> bool {
+        self.pressed.as_ref() == Some(action)
+    }
+
+    /// Calque transparent (même palette, même survol et appui) à fusionner avec `append_as_overlay`.
     pub fn layer(&self) -> Self {
         Self::new(Color::TRANSPARENT, self.pal, self.hovered.clone())
+            .with_pressed(self.pressed.clone())
     }
 
     pub fn quad(&mut self, rc: Rect, fill: Color, radius: f32) {
@@ -118,6 +142,49 @@ impl Painter {
         self.hits.push(HitBox { rect, action });
     }
 
+    /// Applique une fenêtre de découpe aux textes dessinés dans `f` (intersectée si imbriquée).
+    pub fn with_clip(&mut self, rect: Rect, f: impl FnOnce(&mut Self)) {
+        let next = [rect.x, rect.y, rect.width.max(0.0), rect.height.max(0.0)];
+        let prev = self.clip_rect;
+        self.clip_rect = Some(match prev {
+            Some(outer) => intersect_clip(outer, next),
+            None => next,
+        });
+        f(self);
+        self.clip_rect = prev;
+    }
+
+    /// Conserve les zones de clic de `f` sans rien laisser à l'écran : les lignes hors du viewport
+    /// restent ainsi atteignables au clavier sans alourdir la scène.
+    pub(crate) fn targets_only(&mut self, f: impl FnOnce(&mut Self)) {
+        let list = &self.list;
+        let main = (list.quads.len(), list.images.len(), list.texts.len());
+        let overlay = (
+            list.overlay_quads.len(),
+            list.overlay_images.len(),
+            list.overlay_texts.len(),
+        );
+        f(self);
+        let list = &mut self.list;
+        list.quads.truncate(main.0);
+        list.images.truncate(main.1);
+        list.texts.truncate(main.2);
+        list.overlay_quads.truncate(overlay.0);
+        list.overlay_images.truncate(overlay.1);
+        list.overlay_texts.truncate(overlay.2);
+    }
+
+    /// Empile un bloc de texte en lui appliquant la fenêtre de découpe courante (`with_clip`).
+    pub(crate) fn push_text(&mut self, mut span: TextSpan) {
+        if let Some(outer) = self.clip_rect {
+            span.clip_rect = Some(match span.clip_rect {
+                Some(inner) => intersect_clip(outer, inner),
+                None => outer,
+            });
+        }
+        self.list.push_text(span);
+    }
+
     /// Texte vertical-centré dans `rc`.
     pub fn text_ex(
         &mut self,
@@ -131,15 +198,33 @@ impl Painter {
         if s.is_empty() {
             return;
         }
-        let span = TextSpan::new(rc.x, rc.y, rc.width, rc.height, s, size, color)
+        let mut span = TextSpan::new(rc.x, rc.y, rc.width, rc.height, s, size, color)
             .with_weight(weight)
             .with_align(align);
+        span.clip_rect = self.clip_rect;
         let y = (rc.y + (rc.height - span.line_height) * 0.5).round();
         self.list.push_text(TextSpan {
             y,
             max_height: span.line_height,
             ..span
         });
+    }
+
+    /// Texte vertical-centré dans `rc`, découpé dans `rc` sans refaçonnage.
+    pub fn text_clipped(
+        &mut self,
+        rc: Rect,
+        s: &str,
+        size: f32,
+        color: Color,
+        weight: FontWeight,
+        align: TextAlign,
+    ) {
+        self.with_clip(rc, |p| p.text_ex(rc, s, size, color, weight, align));
+    }
+
+    pub fn label_clipped(&mut self, rc: Rect, s: &str, size: f32, color: Color) {
+        self.text_clipped(rc, s, size, color, FontWeight::Regular, TextAlign::Left);
     }
 
     pub fn label(&mut self, rc: Rect, s: &str, size: f32, color: Color) {
@@ -261,9 +346,18 @@ impl Painter {
 
     /// Ajoute `other` (coordonnées déjà dans le même repère) au-dessus.
     pub fn append(&mut self, other: Painter) {
+        let hit_base = self.hits.len();
         self.list.quads.extend(other.list.quads);
         self.list.images.extend(other.list.images);
         self.list.texts.extend(other.list.texts);
+        self.list.overlay_quads.extend(other.list.overlay_quads);
+        self.list.overlay_images.extend(other.list.overlay_images);
+        self.list.overlay_texts.extend(other.list.overlay_texts);
+        if self.modal_hit_start.is_none() {
+            if let Some(start) = other.modal_hit_start {
+                self.modal_hit_start = Some(hit_base + start);
+            }
+        }
         self.hits.extend(other.hits);
     }
 
@@ -275,15 +369,38 @@ impl Painter {
         self.hits.extend(other.hits);
     }
 
-    /// Décale quads, images, textes et zones de clic.
-    pub fn translate(&mut self, dx: f32, dy: f32) {
-        for q in &mut self.list.quads {
+    /// Ajoute une modale dans la couche overlay en mémorisant le début de ses cibles interactives (hors voile).
+    pub(crate) fn append_modal_overlay(&mut self, other: Painter, after_scrim: usize) {
+        self.modal_hit_start = Some(self.hits.len() + after_scrim);
+        self.append_as_overlay(other);
+    }
+
+    /// Décale les éléments visuels (quads, images, textes et clips) sans déplacer les hit-boxes.
+    pub fn translate_visual(&mut self, dx: f32, dy: f32) {
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        for q in self
+            .list
+            .quads
+            .iter_mut()
+            .chain(&mut self.list.overlay_quads)
+        {
             q.x += dx;
             q.y += dy;
         }
-        for t in &mut self.list.texts {
+        for t in self
+            .list
+            .texts
+            .iter_mut()
+            .chain(&mut self.list.overlay_texts)
+        {
             t.x += dx;
             t.y += dy;
+            if let Some(clip) = &mut t.clip_rect {
+                clip[0] += dx;
+                clip[1] += dy;
+            }
         }
         for image in self
             .list
@@ -294,6 +411,45 @@ impl Painter {
             image.x += dx;
             image.y += dy;
         }
+    }
+
+    /// Multiplie l'opacité de tous les quads, images et textes par `alpha` sans refaçonner.
+    pub fn multiply_alpha(&mut self, alpha: f32) {
+        let a = alpha.clamp(0.0, 1.0);
+        if (a - 1.0).abs() <= 1e-5 {
+            return;
+        }
+        for q in self
+            .list
+            .quads
+            .iter_mut()
+            .chain(&mut self.list.overlay_quads)
+        {
+            q.fill = q.fill.with_alpha(q.fill.a * a);
+            q.border_color = q.border_color.with_alpha(q.border_color.a * a);
+            q.shadow_color = q.shadow_color.with_alpha(q.shadow_color.a * a);
+        }
+        for t in self
+            .list
+            .texts
+            .iter_mut()
+            .chain(&mut self.list.overlay_texts)
+        {
+            t.color = t.color.with_alpha(t.color.a * a);
+        }
+        for image in self
+            .list
+            .images
+            .iter_mut()
+            .chain(&mut self.list.overlay_images)
+        {
+            image.opacity = (image.opacity * a).clamp(0.0, 1.0);
+        }
+    }
+
+    /// Décale quads, images, textes (y compris leurs clips) et zones de clic.
+    pub fn translate(&mut self, dx: f32, dy: f32) {
+        self.translate_visual(dx, dy);
         for h in &mut self.hits {
             h.rect.x += dx;
             h.rect.y += dy;
@@ -400,5 +556,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn painter_translate_shifts_text_and_overlay_clip_rects() {
+        let pal = ThemePalette::for_theme(ResolvedTheme::Light);
+        let mut p = Painter::new(pal.content_bg, pal, None);
+        p.with_clip(r(10.0, 20.0, 80.0, 24.0), |p| {
+            p.label(
+                r(10.0, 20.0, 120.0, 24.0),
+                "Contenu",
+                14.0,
+                pal.text_primary,
+            );
+        });
+        let mut ov = p.layer();
+        ov.with_clip(r(32.0, 42.0, 60.0, 16.0), |ov| {
+            ov.label(
+                r(30.0, 40.0, 100.0, 20.0),
+                "Overlay",
+                13.0,
+                pal.text_primary,
+            );
+        });
+        p.append_as_overlay(ov);
+        p.translate(-5.0, 15.0);
+
+        let main = &p.list.texts[0];
+        assert_eq!(main.x, 5.0);
+        assert_eq!(main.clip_rect, Some([5.0, 35.0, 80.0, 24.0]));
+        let overlay = &p.list.overlay_texts[0];
+        assert_eq!(overlay.x, 25.0);
+        assert_eq!(overlay.clip_rect, Some([27.0, 57.0, 60.0, 16.0]));
+    }
+
+    #[test]
+    fn painter_with_clip_intersects_nested_clips_and_restores_state() {
+        let pal = ThemePalette::for_theme(ResolvedTheme::Dark);
+        let mut p = Painter::new(pal.content_bg, pal, None);
+        p.with_clip(r(10.0, 10.0, 100.0, 50.0), |p| {
+            p.label_clipped(
+                r(50.0, 20.0, 80.0, 60.0),
+                "Imbriqué",
+                14.0,
+                pal.text_primary,
+            );
+            p.label(r(15.0, 15.0, 60.0, 20.0), "Parent", 14.0, pal.text_primary);
+        });
+        p.label(r(0.0, 0.0, 60.0, 20.0), "Libre", 14.0, pal.text_primary);
+
+        assert_eq!(p.list.texts[0].clip_rect, Some([50.0, 20.0, 60.0, 40.0]));
+        assert_eq!(p.list.texts[1].clip_rect, Some([10.0, 10.0, 100.0, 50.0]));
+        assert_eq!(p.list.texts[2].clip_rect, None);
     }
 }

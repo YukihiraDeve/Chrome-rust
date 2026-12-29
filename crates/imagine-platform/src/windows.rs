@@ -28,11 +28,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowLongPtrW, IsWindow, IsWindowVisible, IsZoomed,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWLP_HWNDPARENT,
     GWL_EXSTYLE, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY, WM_NCHITTEST,
-    WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_SYSMENU, WS_THICKFRAME,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, SPI_GETCLIENTAREAANIMATION, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_NCDESTROY,
+    WM_NCHITTEST, WM_STYLECHANGING, WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GlobalFree, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, HANDLE,
@@ -165,6 +165,7 @@ pub fn spellcheck_word(word: &str, max_suggestions: usize) -> Option<Vec<String>
 }
 
 const FRAME_SUBCLASS_ID: usize = 0x494D_4652; // "IMFR"
+const OVERLAY_PASSTHROUGH_SUBCLASS_ID: usize = 0x494D_4F50; // "IMOP"
 
 fn floating_overlays() -> &'static Mutex<HashMap<isize, isize>> {
     static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
@@ -431,6 +432,55 @@ pub fn set_window_frame(window: &Window, x: f64, y: f64, width: f64, height: f64
             height.max(1.0).round() as i32,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Rend l'overlay transparent (ou non) au test de clic de la souris.
+///
+/// Passe par une sous-classe plutôt que par `Window::set_cursor_hittest` : winit
+/// ajouterait `WS_EX_LAYERED`, incompatible avec la composition DirectComposition
+/// (`with_no_redirection_bitmap`).
+pub fn set_overlay_click_through(overlay: &Window, click_through: bool) {
+    let Some(hwnd) = window_hwnd(overlay) else {
+        return;
+    };
+    // SAFETY: HWND winit valide, sur le thread UI qui a créé la fenêtre. Réinstaller ou
+    // retirer deux fois la même paire procédure/ID est sans effet.
+    unsafe {
+        if click_through {
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(overlay_passthrough_subclass_proc),
+                OVERLAY_PASSTHROUGH_SUBCLASS_ID,
+                0,
+            );
+        } else {
+            let _ = RemoveWindowSubclass(
+                hwnd,
+                Some(overlay_passthrough_subclass_proc),
+                OVERLAY_PASSTHROUGH_SUBCLASS_ID,
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_passthrough_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    _ref_data: usize,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    // SAFETY: les appels de sous-classement utilisent la fenêtre et l'ID fournis au callback.
+    unsafe {
+        if msg == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(overlay_passthrough_subclass_proc), uid);
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
     }
 }
 
@@ -963,6 +1013,70 @@ pub fn focus_chrome(window: &Window) {
     unsafe {
         SetFocus(hwnd.0);
     }
+}
+
+pub fn open_file(path: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if path.trim().is_empty() || !p.exists() {
+        return Err("Fichier introuvable".into());
+    }
+    let wide: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` est une chaîne UTF-16 terminée par NUL ; `ShellExecuteW` lance l'action par défaut.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err("Impossible d’ouvrir le fichier".into());
+    }
+    Ok(())
+}
+
+pub fn reveal_in_folder(path: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let p = Path::new(path);
+    if path.trim().is_empty() {
+        return Err("Chemin introuvable".into());
+    }
+    if p.exists() {
+        // `raw_arg` : `arg` entourerait tout l'argument de guillemets dès qu'il contient un
+        // espace, forme que l'Explorateur ne comprend pas.
+        if let Some(raw) = crate::format_explorer_select_arg(path) {
+            std::process::Command::new("explorer.exe")
+                .raw_arg(raw)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("Impossible d’afficher le dossier : {e}"))?;
+            return Ok(());
+        }
+    }
+    let Some(parent) = p.parent().filter(|d| d.exists()) else {
+        return Err("Dossier introuvable".into());
+    };
+    let wide: Vec<u16> = parent.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` est une chaîne UTF-16 terminée par NUL vers un dossier existant.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            windows::core::PCWSTR(wide.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize <= 32 {
+        return Err("Impossible d’afficher le dossier".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

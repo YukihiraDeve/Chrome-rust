@@ -1,14 +1,18 @@
 //! Pages internes (`NewTab`, `Memory`, `Settings`, `History`, `Bookmarks`, `Passwords`, `Downloads`, `Extensions`) et Mode Lecture, dessinées dans `content_rect`.
 
-use imagine_core::{DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, TabMeta};
+use imagine_core::{
+    DownloadItem, DownloadStatus, EngineKind, InternalPage, Lifecycle, MemoryPressure, TabMeta,
+};
 use imagine_engine::{ReaderBlock, ReaderDocument, Rect};
 use imagine_gpu::{Color, FontWeight, ImageId, ImageQuad, Quad, TextAlign, TextSpan};
 use imagine_platform::format_bytes;
 
+use crate::components::{self, BadgeTone, ButtonSize, ButtonVariant, ControlState};
 use crate::dialog;
-use crate::draw::{approx_text_width, counted, r, short_host, truncate, Painter, DISABLED_ALPHA};
+use crate::draw::{approx_text_width, counted, r, short_host, truncate, Painter};
 use crate::layout::{FrameOutput, RenderInput};
-use crate::state::{PlatformChrome, UiAction};
+use crate::state::{HitBox, PlatformChrome, UiAction};
+use crate::tokens::{ControlH, MaxWidth, Radius, Space, TypeScale};
 use crate::{bookmarks_page, settings_page};
 
 pub(crate) fn draw_page(
@@ -20,14 +24,14 @@ pub(crate) fn draw_page(
 ) {
     match tab.engine {
         EngineKind::Native => match InternalPage::from_url(&tab.url) {
-            Some(InternalPage::Memory) => draw_memory(p, input, rc),
+            Some(InternalPage::Memory) => draw_memory(p, input, rc, out),
             Some(InternalPage::Settings) => draw_settings(p, input, rc, out),
-            Some(InternalPage::History) => draw_history(p, input, rc),
+            Some(InternalPage::History) => draw_history(p, input, rc, out),
             Some(InternalPage::Bookmarks) => bookmarks_page::draw(p, input, rc, out),
-            Some(InternalPage::Passwords) => draw_passwords(p, input, rc),
-            Some(InternalPage::Downloads) => draw_downloads(p, input, rc),
-            Some(InternalPage::Extensions) => crate::extensions_page::draw(p, input, rc),
-            Some(InternalPage::Import) => draw_import(p, input, rc),
+            Some(InternalPage::Passwords) => draw_passwords(p, input, rc, out),
+            Some(InternalPage::Downloads) => draw_downloads(p, input, rc, out),
+            Some(InternalPage::Extensions) => crate::extensions_page::draw(p, input, rc, out),
+            Some(InternalPage::Import) => draw_import(p, input, rc, out),
             Some(InternalPage::SplitPicker) => draw_split_picker(p, input, tab, rc),
             _ => draw_newtab(p, input, rc, Some(tab.id) == input.browser.active_tab),
         },
@@ -49,7 +53,7 @@ pub(crate) fn draw_page(
             } else {
                 0.0
             });
-            draw_reader(p, doc, scroll, rc);
+            draw_reader(p, doc, scroll, rc, out);
         }
         EngineKind::WebView => {}
     }
@@ -95,8 +99,8 @@ fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc
     let list_y = field.y + field.height + 16.0;
     p.text_ex(
         r(col.x, list_y, col.width, 20.0),
-        &fit_label("Onglets ouverts", col.width, 11.5),
-        11.5,
+        &fit_label("Onglets ouverts", col.width, TypeScale::CAPTION.size),
+        TypeScale::CAPTION.size,
         pal.text_secondary,
         FontWeight::SemiBold,
         TextAlign::Left,
@@ -161,8 +165,8 @@ fn draw_split_picker(p: &mut Painter, input: &RenderInput<'_>, tab: &TabMeta, rc
         );
         p.text_ex(
             domain_rect,
-            &fit_label(&url.domain, domain_w, 11.0),
-            11.0,
+            &fit_label(&url.domain, domain_w, TypeScale::CAPTION.size),
+            TypeScale::CAPTION.size,
             pal.text_secondary,
             FontWeight::Regular,
             TextAlign::Right,
@@ -226,17 +230,18 @@ fn show_newtab_shortcuts(input: &RenderInput<'_>) -> bool {
 
 /// Dessine le badge du moteur et renvoie la zone de texte disponible.
 pub(crate) fn newtab_search_text_rect(p: &mut Painter, bar: Rect, engine: &str) -> Rect {
-    let badge_width = (approx_text_width(engine, 11.0) + 22.0).max(62.0);
+    let badge_width = (approx_text_width(engine, TypeScale::CAPTION.size) + 22.0).max(66.0);
     let badge_space = if bar.width >= badge_width + 56.0 {
-        p.pill_badge(
+        components::badge(
+            p,
             r(
                 bar.x + bar.width - badge_width - 12.0,
-                bar.y + (bar.height - 26.0) / 2.0,
+                bar.y + (bar.height - 24.0) / 2.0,
                 badge_width,
-                26.0,
+                24.0,
             ),
             engine,
-            11.0,
+            BadgeTone::Info,
         );
         badge_width + 20.0
     } else {
@@ -337,7 +342,8 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
         } else {
             48.0
         };
-        let per_row = (((rc.width - margin + gap) / (tw + gap)).floor() as usize).max(1);
+        let grid_w = rc.width.min(MaxWidth::CONTENT);
+        let per_row = (((grid_w - margin + gap) / (tw + gap)).floor() as usize).max(1);
         let mut y = bar.y + bar.height + top_gap;
         let avail_h = (rc.y + rc.height - y).max(0.0);
         let max_rows = if avail_h >= th {
@@ -419,7 +425,7 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
                         p.centered(
                             r(tile.x + tw - 16.0, tile.y + 2.0, 14.0, 14.0),
                             "★",
-                            10.0,
+                            TypeScale::CAPTION.size,
                             pal.text_muted,
                             FontWeight::Regular,
                         );
@@ -465,20 +471,41 @@ fn draw_newtab(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, active: bool)
                         label: "Nom",
                         placeholder: "Nom du site",
                         value: &ui.add_shortcut_title,
-                        focus: FieldFocus::new(!ui.add_shortcut_focus_url, ui),
+                        focus: FieldFocus::new(
+                            !ui.add_shortcut_focus_url
+                                && ui.focused_action.as_ref().is_none_or(|a| {
+                                    matches!(
+                                        a,
+                                        UiAction::FocusAddShortcutTitle
+                                            | UiAction::FocusAddShortcutUrl
+                                    )
+                                }),
+                            ui,
+                        ),
                         action: UiAction::FocusAddShortcutTitle,
                     },
                     dialog::FormField {
                         label: "Adresse",
                         placeholder: "https://",
                         value: &ui.add_shortcut_url,
-                        focus: FieldFocus::new(ui.add_shortcut_focus_url, ui),
+                        focus: FieldFocus::new(
+                            ui.add_shortcut_focus_url
+                                && ui.focused_action.as_ref().is_none_or(|a| {
+                                    matches!(
+                                        a,
+                                        UiAction::FocusAddShortcutTitle
+                                            | UiAction::FocusAddShortcutUrl
+                                    )
+                                }),
+                            ui,
+                        ),
                         action: UiAction::FocusAddShortcutUrl,
                     },
                 ],
                 cancel: UiAction::CancelAddShortcut,
                 submit: ("Ajouter", UiAction::SubmitAddShortcut),
             },
+            input.ui.motion.dialog,
         );
     }
 }
@@ -531,7 +558,7 @@ pub(crate) fn badge_slots(
     const GAP: f32 = 4.0;
     let sizes: Vec<f32> = badges
         .iter()
-        .map(|b| (approx_text_width(b, 10.5) + 14.0).min(width.max(0.0)))
+        .map(|b| (approx_text_width(b, TypeScale::CAPTION.size) + 14.0).min(width.max(0.0)))
         .collect();
     let total: f32 = sizes.iter().sum::<f32>() + GAP * badges.len().saturating_sub(1) as f32;
     let two_lines = total > width;
@@ -557,19 +584,27 @@ pub(crate) fn badge_slots(
 }
 
 fn column(rc: Rect, max_w: f32) -> Rect {
-    let w = max_w.min(rc.width - 48.0).max(100.0).min(rc.width);
+    let side = if rc.width < 360.0 {
+        Space::LG
+    } else {
+        Space::XL
+    };
+    let w = max_w
+        .min((rc.width - 2.0 * side).max(0.0))
+        .max(100.0_f32.min(rc.width))
+        .min(rc.width);
     r(
         rc.x + (rc.width - w) / 2.0,
         rc.y + 28.0,
         w,
-        rc.height - 28.0,
+        (rc.height - 28.0).max(0.0),
     )
 }
 
-fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     let pal = p.pal;
     let short = rc.height < 360.0;
-    let mut col = column(rc, 960.0);
+    let mut col = column(rc, MaxWidth::WIDE);
     if short {
         let top = 12.0_f32.min(rc.height * 0.1);
         col.y = rc.y + top;
@@ -592,9 +627,9 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let m = &input.memory;
     let stacked_actions = col.width < 360.0;
     let btn_w = if stacked_actions {
-        ((col.width - 8.0) * 0.5).clamp(40.0, 130.0)
+        ((col.width - 8.0) * 0.5).clamp(40.0, 156.0)
     } else {
-        130.0
+        156.0
     };
     let action_y = if stacked_actions {
         p.label(
@@ -607,26 +642,25 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     } else {
         col.y + title_h
     };
-    let free = r(col.x + col.width - btn_w, action_y, btn_w, 30.0);
-    let eco = r(free.x - 8.0 - btn_w, free.y, btn_w, free.height);
+    let free = r(
+        col.x + col.width - btn_w,
+        action_y,
+        btn_w,
+        ControlH::COMPACT,
+    );
+    let eco = r(free.x - 8.0 - btn_w, free.y, btn_w, ControlH::COMPACT);
     let eco_on = input.browser.settings.memory_policy.max_live_webviews <= 1;
     let eco_text = if eco_on {
         "Mode Éco activé"
     } else {
         "Mode Éco désactivé"
     };
-    let eco_label = fit_label(eco_text, btn_w - 8.0, 12.0);
     if eco_on {
-        accent_button(p, eco, &eco_label, UiAction::ToggleEcoMode);
+        accent_button(p, eco, eco_text, UiAction::ToggleEcoMode);
     } else {
-        small_button(p, eco, &eco_label, UiAction::ToggleEcoMode);
+        small_button(p, eco, eco_text, UiAction::ToggleEcoMode);
     }
-    accent_button(
-        p,
-        free,
-        &fit_label("Libérer la RAM", btn_w - 8.0, 12.0),
-        UiAction::HibernateAllBackground,
-    );
+    accent_button(p, free, "Libérer la RAM", UiAction::HibernateAllBackground);
     if !stacked_actions {
         let metric_w = (eco.x - col.x - 8.0).max(0.0);
         p.label(
@@ -671,8 +705,8 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 let lbl_w = (c.width - 24.0 - val_w - 6.0).max(0.0);
                 p.label(
                     r(c.x + 12.0, c.y, lbl_w, c.height),
-                    &fit_label(label, lbl_w, 11.5),
-                    11.5,
+                    &fit_label(label, lbl_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_muted,
                 );
                 p.text_ex(
@@ -687,8 +721,8 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 let inner_w = (c.width - 20.0).max(0.0);
                 p.label(
                     r(c.x + 10.0, c.y + 4.0, inner_w, 18.0),
-                    &fit_label(label, inner_w, 11.5),
-                    11.5,
+                    &fit_label(label, inner_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_muted,
                 );
                 p.text_ex(
@@ -742,20 +776,27 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let hdr = r(col.x, ty, col.width, hdr_h);
     let (cols, pin_w, hib_w) = memory_columns(col);
     if stacked_rows || two_line_rows {
-        p.label(hdr, "Onglets", 11.5, pal.text_muted);
+        p.label(hdr, "Onglets", TypeScale::CAPTION.size, pal.text_muted);
     } else {
-        for (x, w, name) in [
-            (cols[0], cols[1] - cols[0], "Onglet"),
-            (cols[1], cols[2] - cols[1], "Moteur"),
-            (cols[2], cols[3] - cols[2], "État"),
-            (cols[3], cols[4] - cols[3], "Protection"),
-            (cols[4], cols[5] - cols[4], "RAM"),
+        for (x, w, name, align) in [
+            (cols[0], cols[1] - cols[0], "Onglet", TextAlign::Left),
+            (cols[1], cols[2] - cols[1], "Moteur", TextAlign::Left),
+            (cols[2], cols[3] - cols[2], "État", TextAlign::Left),
+            (cols[3], cols[4] - cols[3], "Protection", TextAlign::Left),
+            (
+                cols[4],
+                (cols[5] - cols[4] - 12.0).max(0.0),
+                "RAM",
+                TextAlign::Right,
+            ),
         ] {
-            p.label(
+            p.text_ex(
                 r(x, hdr.y, w, hdr.height),
-                &fit_label(name, w - 2.0, 11.5),
-                11.5,
+                &fit_label(name, w - 2.0, TypeScale::CAPTION.size),
+                TypeScale::CAPTION.size,
                 pal.text_muted,
+                FontWeight::Regular,
+                align,
             );
         }
     }
@@ -763,153 +804,206 @@ fn draw_memory(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let rows_top = hdr.y + hdr.height + 4.0;
     let row_h = if stacked_rows { 76.0 } else { 48.0 };
     let avail_h = (rc.y + rc.height - rows_top).max(0.0);
+    let view = r(col.x, rows_top, col.width, avail_h);
     let total_h = input.browser.tabs.len() as f32 * row_h;
     let max_scroll = (total_h - avail_h).max(0.0);
     let scroll = input.ui.page_scroll_y.clamp(0.0, max_scroll);
-    for (idx, t) in input.browser.tabs.iter().enumerate() {
-        let y = rows_top + idx as f32 * row_h - scroll;
-        if y < rows_top - 0.5 || y + row_h > rc.y + rc.height {
-            continue;
-        }
-        let row = r(col.x, y, col.width, row_h);
-        let title = if t.title.is_empty() {
-            t.url.as_str()
-        } else {
-            t.title.as_str()
-        };
-        let active = input.browser.active_tab == Some(t.id);
-        if active {
-            p.quad(row, pal.surface, 8.0);
-        }
-        let sensitive = t.is_sensitive_page();
-        let badges = protection_badges(t, sensitive);
-        let pin_label = if t.protection.pinned {
-            "Désépingler"
-        } else {
-            "Épingler"
-        };
-        let can = t.engine != EngineKind::Native
-            && !active
-            && !sensitive
-            && t.lifecycle != Lifecycle::Hibernated;
-        // Une page sensible n'est jamais mise en veille : action désactivée et libellé explicite.
-        let hib_action = can.then_some(UiAction::HibernateTab(t.id));
-        let hib_label = |w: f32| match sensitive {
-            true => "Protégée",
-            false if w >= 104.0 => "Mettre en veille",
-            false => "Veille",
-        };
+    let mut rows_p = page_painter(p, input);
+    rows_p.with_clip(view, |rows_p| {
+        let draw_row = |rows_p: &mut Painter, t: &TabMeta, y: f32| {
+            let row = r(col.x, y, col.width, row_h);
+            let title = if t.title.is_empty() {
+                t.url.as_str()
+            } else {
+                t.title.as_str()
+            };
+            let active = input.browser.active_tab == Some(t.id);
+            if active {
+                rows_p.quad(row, pal.surface, Radius::MD);
+            }
+            let sensitive = t.is_sensitive_page();
+            let badges = protection_badges(t, sensitive);
+            let pin_label = if t.protection.pinned {
+                "Désépingler"
+            } else {
+                "Épingler"
+            };
+            let can = t.engine != EngineKind::Native
+                && !active
+                && !sensitive
+                && t.lifecycle != Lifecycle::Hibernated;
+            // Une page sensible n'est jamais mise en veille : action désactivée et libellé explicite.
+            let hib_action = can.then_some(UiAction::HibernateTab(t.id));
+            let hib_label = |w: f32| match sensitive {
+                true => "Protégée",
+                false if w >= 104.0 => "Mettre en veille",
+                false => "Veille",
+            };
 
-        if stacked_rows {
-            let ram = format_bytes(t.approx_ram_bytes);
-            let ram_w = (approx_text_width(&ram, 11.5) + 8.0).min(col.width * 0.4);
-            let title_w = (col.width - 16.0 - ram_w - 6.0).max(0.0);
-            p.label(
-                r(col.x + 8.0, y + 4.0, title_w, 20.0),
-                &fit_label(title, title_w, 12.5),
-                12.5,
-                pal.text_primary,
-            );
-            p.text_ex(
-                r(col.x + col.width - 8.0 - ram_w, y + 4.0, ram_w, 20.0),
-                &fit_label(&ram, ram_w, 11.5),
-                11.5,
-                pal.text_secondary,
-                FontWeight::Regular,
-                TextAlign::Right,
-            );
-            let mut meta = format!(
-                "{} · {}",
-                engine_label(t.engine),
-                lifecycle_label(t.lifecycle)
-            );
-            for badge in &badges {
-                meta.push_str(" · ");
-                meta.push_str(badge);
+            if stacked_rows {
+                let ram = format_bytes(t.approx_ram_bytes);
+                let ram_w =
+                    (approx_text_width(&ram, TypeScale::CAPTION.size) + 8.0).min(col.width * 0.4);
+                let title_w = (col.width - 16.0 - ram_w - 6.0).max(0.0);
+                rows_p.label_clipped(
+                    r(col.x + 8.0, y + 4.0, title_w, 20.0),
+                    &fit_label(title, title_w, 12.5),
+                    12.5,
+                    pal.text_primary,
+                );
+                rows_p.text_clipped(
+                    r(col.x + col.width - 8.0 - ram_w, y + 4.0, ram_w, 20.0),
+                    &fit_label(&ram, ram_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
+                    pal.text_secondary,
+                    FontWeight::Regular,
+                    TextAlign::Right,
+                );
+                let mut meta = format!(
+                    "{} · {}",
+                    engine_label(t.engine),
+                    lifecycle_label(t.lifecycle)
+                );
+                for badge in &badges {
+                    meta.push_str(" · ");
+                    meta.push_str(badge);
+                }
+                rows_p.label_clipped(
+                    r(col.x + 8.0, y + 22.0, col.width - 16.0, 16.0),
+                    &fit_label(&meta, col.width - 16.0, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
+                    pal.text_muted,
+                );
+                let bw = ((col.width - 22.0) * 0.48).clamp(32.0, 84.0);
+                let hib = r(
+                    col.x + col.width - 8.0 - bw,
+                    y + 42.0,
+                    bw,
+                    ControlH::COMPACT,
+                );
+                let pin = r(hib.x - 6.0 - bw, y + 42.0, bw, ControlH::COMPACT);
+                let pin_action = Some(UiAction::TogglePinTab(t.id));
+                button(rows_p, pin, pin_label, TypeScale::CAPTION.size, pin_action);
+                button(
+                    rows_p,
+                    hib,
+                    hib_label(bw),
+                    TypeScale::CAPTION.size,
+                    hib_action,
+                );
+            } else if two_line_rows {
+                let ram = format_bytes(t.approx_ram_bytes);
+                let avail_text_w = (cols[5] - cols[0] - 20.0).max(0.0);
+                let ram_w = (approx_text_width(&ram, TypeScale::CAPTION.size) + 8.0)
+                    .min(avail_text_w * 0.4);
+                let title_w = (avail_text_w - ram_w - 8.0).max(0.0);
+                rows_p.label_clipped(
+                    r(cols[0] + 8.0, y + 5.0, title_w, 20.0),
+                    &fit_label(title, title_w, 12.5),
+                    12.5,
+                    pal.text_primary,
+                );
+                rows_p.text_clipped(
+                    r(cols[0] + 8.0 + avail_text_w - ram_w, y + 5.0, ram_w, 20.0),
+                    &fit_label(&ram, ram_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
+                    pal.text_secondary,
+                    FontWeight::Regular,
+                    TextAlign::Right,
+                );
+                // Du plus utile au moins utile : seule la fin est coupée si la place manque.
+                let mut details = vec![lifecycle_label(t.lifecycle)];
+                details.extend(&badges);
+                details.push(engine_label(t.engine));
+                rows_p.label_clipped(
+                    r(cols[0] + 8.0, y + 24.0, avail_text_w, 16.0),
+                    &fit_label(&details.join(" · "), avail_text_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
+                    pal.text_muted,
+                );
+                let pin = r(cols[5], y + 10.0, pin_w, ControlH::COMPACT);
+                let pin_action = Some(UiAction::TogglePinTab(t.id));
+                button(rows_p, pin, pin_label, TypeScale::CAPTION.size, pin_action);
+                let hib = r(cols[5] + pin_w + 6.0, y + 10.0, hib_w, ControlH::COMPACT);
+                button(
+                    rows_p,
+                    hib,
+                    hib_label(hib_w),
+                    TypeScale::CAPTION.size,
+                    hib_action,
+                );
+            } else {
+                let w0 = (cols[1] - cols[0] - 12.0).max(0.0);
+                rows_p.label_clipped(
+                    r(cols[0] + 10.0, y, w0, 48.0),
+                    &fit_label(title, w0, 13.0),
+                    13.0,
+                    pal.text_primary,
+                );
+                let w1 = (cols[2] - cols[1] - 4.0).max(0.0);
+                rows_p.label_clipped(
+                    r(cols[1], y, w1, 48.0),
+                    &fit_label(engine_label(t.engine), w1, 12.5),
+                    12.5,
+                    pal.text_secondary,
+                );
+                let w2 = (cols[3] - cols[2] - 4.0).max(0.0);
+                rows_p.label_clipped(
+                    r(cols[2], y, w2, 48.0),
+                    &fit_label(lifecycle_label(t.lifecycle), w2, 12.5),
+                    12.5,
+                    pal.text_secondary,
+                );
+                for (b, slot) in
+                    badge_slots(&badges, cols[3], (cols[4] - cols[3] - 4.0).max(0.0), y)
+                {
+                    let tone = match b {
+                        SENSITIVE_BADGE | "Capture" => BadgeTone::Warning,
+                        _ => BadgeTone::Info,
+                    };
+                    components::badge(rows_p, slot, b, tone);
+                }
+                let w4 = (cols[5] - cols[4] - 12.0).max(0.0);
+                rows_p.text_clipped(
+                    r(cols[4], y, w4, 48.0),
+                    &fit_label(&format_bytes(t.approx_ram_bytes), w4, 12.5),
+                    12.5,
+                    pal.text_secondary,
+                    FontWeight::Regular,
+                    TextAlign::Right,
+                );
+                // Actions.
+                let pin = r(cols[5], y + 10.0, pin_w, ControlH::COMPACT);
+                let pin_action = Some(UiAction::TogglePinTab(t.id));
+                button(rows_p, pin, pin_label, TypeScale::CAPTION.size, pin_action);
+                let hib = r(cols[5] + pin_w + 6.0, y + 10.0, hib_w, ControlH::COMPACT);
+                button(
+                    rows_p,
+                    hib,
+                    hib_label(hib_w),
+                    TypeScale::CAPTION.size,
+                    hib_action,
+                );
             }
-            p.label(
-                r(col.x + 8.0, y + 22.0, col.width - 16.0, 16.0),
-                &fit_label(&meta, col.width - 16.0, 11.0),
-                11.0,
-                pal.text_muted,
-            );
-            let bw = ((col.width - 22.0) * 0.48).clamp(32.0, 84.0);
-            let hib = r(col.x + col.width - 8.0 - bw, y + 42.0, bw, 28.0);
-            let pin = r(hib.x - 6.0 - bw, y + 42.0, bw, 28.0);
-            let pin_action = Some(UiAction::TogglePinTab(t.id));
-            button(p, pin, pin_label, 11.5, pin_action);
-            button(p, hib, hib_label(bw), 11.5, hib_action);
-        } else if two_line_rows {
-            let text_w = (cols[5] - cols[0] - 20.0).max(0.0);
-            p.label(
-                r(cols[0] + 8.0, y + 5.0, text_w, 20.0),
-                &fit_label(title, text_w, 12.5),
-                12.5,
-                pal.text_primary,
-            );
-            // Du plus utile au moins utile : seule la fin est coupée si la place manque.
-            let ram = format_bytes(t.approx_ram_bytes);
-            let mut details = vec![ram.as_str(), lifecycle_label(t.lifecycle)];
-            details.extend(&badges);
-            details.push(engine_label(t.engine));
-            p.label(
-                r(cols[0] + 8.0, y + 24.0, text_w, 16.0),
-                &fit_label(&details.join(" · "), text_w, 11.0),
-                11.0,
-                pal.text_muted,
-            );
-            let pin = r(cols[5], y + 9.0, pin_w, 30.0);
-            let pin_action = Some(UiAction::TogglePinTab(t.id));
-            button(p, pin, pin_label, 11.5, pin_action);
-            let hib = r(cols[5] + pin_w + 6.0, y + 9.0, hib_w, 30.0);
-            button(p, hib, hib_label(hib_w), 11.5, hib_action);
-        } else {
-            let w0 = (cols[1] - cols[0] - 12.0).max(0.0);
-            p.label(
-                r(cols[0] + 10.0, y, w0, 48.0),
-                &fit_label(title, w0, 13.0),
-                13.0,
-                pal.text_primary,
-            );
-            let w1 = (cols[2] - cols[1] - 4.0).max(0.0);
-            p.label(
-                r(cols[1], y, w1, 48.0),
-                &fit_label(engine_label(t.engine), w1, 12.5),
-                12.5,
-                pal.text_secondary,
-            );
-            let w2 = (cols[3] - cols[2] - 4.0).max(0.0);
-            p.label(
-                r(cols[2], y, w2, 48.0),
-                &fit_label(lifecycle_label(t.lifecycle), w2, 12.5),
-                12.5,
-                pal.text_secondary,
-            );
-            for (b, slot) in badge_slots(&badges, cols[3], (cols[4] - cols[3] - 4.0).max(0.0), y) {
-                p.badge(slot, b, 10.5);
+            rows_p.separator_h(col.x, y + row_h - 1.0, col.width);
+        };
+        for (idx, t) in input.browser.tabs.iter().enumerate() {
+            let y = rows_top + idx as f32 * row_h - scroll;
+            if y + row_h <= view.y || y >= view.y + view.height {
+                rows_p.targets_only(|rows_p| draw_row(rows_p, t, y));
+            } else {
+                draw_row(rows_p, t, y);
             }
-            let w4 = (cols[5] - cols[4] - 4.0).max(0.0);
-            p.label(
-                r(cols[4], y, w4, 48.0),
-                &fit_label(&format_bytes(t.approx_ram_bytes), w4, 12.5),
-                12.5,
-                pal.text_secondary,
-            );
-            // Actions.
-            let pin = r(cols[5], y + 9.0, pin_w, 30.0);
-            let pin_action = Some(UiAction::TogglePinTab(t.id));
-            button(p, pin, pin_label, 11.5, pin_action);
-            let hib = r(cols[5] + pin_w + 6.0, y + 9.0, hib_w, 30.0);
-            button(p, hib, hib_label(hib_w), 11.5, hib_action);
         }
-        p.separator_h(col.x, y + row_h - 1.0, col.width);
-    }
+    });
+    out.record_page_scroll(view, total_h, rows_p.hits.iter().cloned());
+    append_page_view(p, rows_p, view);
 }
 
 /// Positions x des colonnes du tableau (6 bornes) et largeurs des 2 boutons d'action.
 fn memory_columns(col: Rect) -> ([f32; 6], f32, f32) {
     if col.width < 560.0 {
-        let (pin_w, hib_w) = (74.0, 68.0);
+        let (pin_w, hib_w) = (90.0, 78.0);
         let actions = pin_w + 6.0 + hib_w;
         let rest = (col.width - actions).max(0.0);
         (
@@ -1059,28 +1153,70 @@ fn draw_field(
     search: Option<&str>,
 ) {
     let pal = p.pal;
-    let border = if focus == FieldFocus::None {
-        pal.border
-    } else {
-        pal.accent_bright
+    let focused = focus != FieldFocus::None;
+    let state = ControlState {
+        hovered: false,
+        pressed: false,
+        focused,
+        keyboard_focus_visible: false,
+        disabled: false,
     };
-    p.bordered(rc, pal.surface_alt, 8.0, border);
-    let mut field = inset_x(rc, 12.0);
-    if search.is_some() && field.width >= 24.0 && field.height >= 18.0 {
+
+    if search.is_none() {
+        let pad = Space::SM.min(rc.width * 0.25);
+        let inner_w = (rc.width - 2.0 * pad).max(0.0);
+        let fitted_placeholder = fit_label(placeholder, inner_w, TypeScale::BODY.size);
+        if value.is_empty() {
+            components::text_field(p, rc, "", &fitted_placeholder, state, None);
+            if focused {
+                let lh = TypeScale::BODY.size + 4.0;
+                p.quad(
+                    r(rc.x + pad - 2.0, rc.y + (rc.height - lh) * 0.5, 1.5, lh),
+                    pal.text_primary,
+                    0.0,
+                );
+            }
+        } else if focus == FieldFocus::AllSelected {
+            components::text_field(p, rc, "", "", state, None);
+            let inner = r(rc.x + pad, rc.y, inner_w, rc.height);
+            let lh = TypeScale::BODY.size + 4.0;
+            p.quad(
+                r(
+                    inner.x - 2.0,
+                    rc.y + (rc.height - lh) * 0.5,
+                    inner.width + 4.0,
+                    lh,
+                ),
+                pal.accent_soft,
+                Radius::SM,
+            );
+            let shown = field_text(value, inner.width, TypeScale::BODY.size, focus);
+            p.label_clipped(inner, &shown, TypeScale::BODY.size, pal.text_primary);
+        } else {
+            let shown = field_text(value, inner_w, TypeScale::BODY.size, focus);
+            components::text_field(p, rc, &shown, &fitted_placeholder, state, None);
+        }
+        return;
+    }
+
+    components::text_field(p, rc, "", "", state, None);
+    let mut field = inset_x(rc, Space::MD);
+    if field.width >= 24.0 && field.height >= 18.0 {
         p.magnifier(field.x, rc.y + (rc.height - 14.0) / 2.0, pal.text_secondary);
         field = r(field.x + 23.0, field.y, field.width - 23.0, field.height);
     }
-    if let Some(shortcut) = search.filter(|s| !s.is_empty() && field.width >= 102.0) {
-        let width = if shortcut == "⌘F" { 28.0 } else { 42.0 };
-        p.badge(
+    if let Some(shortcut) = search.filter(|s| !s.is_empty() && field.width >= 106.0) {
+        let width = if shortcut == "⌘F" { 32.0 } else { 48.0 };
+        components::badge(
+            p,
             r(
                 field.x + field.width - width,
-                rc.y + (rc.height - 18.0) / 2.0,
+                rc.y + (rc.height - 20.0) / 2.0,
                 width,
-                18.0,
+                20.0,
             ),
             shortcut,
-            10.0,
+            BadgeTone::Info,
         );
         field.width -= width + 9.0;
     }
@@ -1136,9 +1272,10 @@ pub(crate) fn draw_field_text(
     );
 }
 
-/// Découpe la scène et ses zones de clic au rectangle de défilement.
+/// Découpe la scène et ses zones de clic au rectangle de défilement (y compris via `clip_rect`).
 pub(crate) fn append_page_view(p: &mut Painter, content: Painter, view: Rect) {
     let list = content.list;
+    let view_clip = [view.x, view.y, view.width.max(0.0), view.height.max(0.0)];
     let layers = [
         (
             list.quads,
@@ -1193,22 +1330,34 @@ pub(crate) fn append_page_view(p: &mut Painter, content: Painter, view: Rect) {
                 && image.y + image.h <= view.y + view.height
         }));
         for mut text in texts {
-            if text.x >= view.x
-                && text.y >= view.y
-                && text.y + text.max_height <= view.y + view.height
-            {
-                text.max_width = text.max_width.min(view.x + view.width - text.x);
-                if text.max_width > 0.0 {
-                    out_texts.push(text);
-                }
+            let clip = match text.clip_rect {
+                Some(outer) => crate::draw::intersect_clip(outer, view_clip),
+                None => view_clip,
+            };
+            let left = text.x.max(clip[0]);
+            let top = text.y.max(clip[1]);
+            let right = (text.x + text.max_width).min(clip[0] + clip[2]);
+            let bottom = (text.y + text.max_height).min(clip[1] + clip[3]);
+            if right > left && bottom > top {
+                text.clip_rect = Some(clip);
+                out_texts.push(text);
             }
         }
     }
-    for hit in content.hits {
+    let modal_hit_start = content.modal_hit_start;
+    let hit_base = p.hits.len();
+    let mut kept_before_modal = 0usize;
+    for (idx, hit) in content.hits.into_iter().enumerate() {
         let visible = page_intersection(hit.rect, view);
         if visible.width > 0.0 && visible.height > 0.0 {
+            if modal_hit_start.is_some_and(|s| idx < s) {
+                kept_before_modal += 1;
+            }
             p.hit(visible, hit.action);
         }
+    }
+    if p.modal_hit_start.is_none() && modal_hit_start.is_some() {
+        p.modal_hit_start = Some(hit_base + kept_before_modal);
     }
 }
 
@@ -1225,6 +1374,7 @@ pub(crate) fn page_intersection(a: Rect, b: Rect) -> Rect {
 
 pub(crate) fn page_painter(p: &Painter, input: &RenderInput<'_>) -> Painter {
     Painter::new(Color::TRANSPARENT, p.pal, input.ui.hovered_action.clone())
+        .with_pressed(input.ui.pressed_action.clone())
 }
 
 pub(crate) fn bookmark_outline(p: &mut Painter, rc: Rect, color: Color) {
@@ -1286,12 +1436,33 @@ fn page_header(p: &mut Painter, col: Rect, title: &str, subtitle: Option<&str>) 
 }
 
 fn empty_state(p: &mut Painter, col: Rect, top: f32, bottom: f32, title: &str, detail: &str) {
+    empty_state_with_action(p, col, top, bottom, title, detail, None);
+}
+
+fn empty_state_with_action(
+    p: &mut Painter,
+    col: Rect,
+    top: f32,
+    bottom: f32,
+    title: &str,
+    detail: &str,
+    action: Option<(&str, UiAction)>,
+) {
     let pal = p.pal;
     let avail = (bottom - top).max(0.0);
     if avail < 24.0 {
         return;
     }
-    let pad = (avail - 64.0).clamp(4.0, 36.0);
+    let detail_lines = if detail.is_empty() {
+        Vec::new()
+    } else {
+        dialog::clamp_lines(dialog::wrap_text(detail, col.width, 12.5), 3)
+    };
+    let detail_h = (detail_lines.len() as f32) * 18.0;
+    let btn_h = 32.0;
+    let has_btn_space = action.is_some() && avail >= 26.0 + detail_h + 10.0 + btn_h + 4.0;
+    let block_h = 26.0 + detail_h + if has_btn_space { 10.0 + btn_h } else { 0.0 };
+    let pad = ((avail - block_h) * 0.4).clamp(4.0, 36.0);
     let title_y = top + pad;
     p.centered(
         r(col.x, title_y, col.width, 24.0),
@@ -1301,14 +1472,14 @@ fn empty_state(p: &mut Painter, col: Rect, top: f32, bottom: f32, title: &str, d
         FontWeight::SemiBold,
     );
     let detail_y = title_y + 26.0;
-    let detail_h = (bottom - detail_y).min(38.0);
-    if detail_h >= 16.0 && !detail.is_empty() {
+    let avail_detail_h = (bottom - detail_y).min(detail_h + 2.0);
+    if avail_detail_h >= 16.0 && !detail.is_empty() {
         p.list.push_text(
             TextSpan::new(
                 col.x,
                 detail_y,
                 col.width,
-                detail_h,
+                avail_detail_h,
                 detail,
                 12.5,
                 pal.text_secondary,
@@ -1317,46 +1488,104 @@ fn empty_state(p: &mut Painter, col: Rect, top: f32, bottom: f32, title: &str, d
             .multiline(),
         );
     }
+    if has_btn_space {
+        if let Some((label, btn_action)) = action {
+            let btn_y = detail_y + detail_h + 10.0;
+            if btn_y + btn_h <= bottom {
+                let bw = (crate::draw::safe_text_width(label, TypeScale::BODY.size) + 28.0)
+                    .min(col.width);
+                if bw >= 32.0 {
+                    accent_button(
+                        p,
+                        r(col.x + (col.width - bw) * 0.5, btn_y, bw, btn_h),
+                        label,
+                        btn_action,
+                    );
+                }
+            }
+        }
+    }
 }
 
-/// Cadre d'une ligne de liste (survol selon `hover_action`).
+fn button_control_state(p: &Painter, action: Option<&UiAction>) -> ControlState {
+    match action {
+        Some(act) => ControlState {
+            hovered: p.is_hovered(act),
+            pressed: p.is_pressed(act),
+            focused: false,
+            keyboard_focus_visible: false,
+            disabled: false,
+        },
+        None => ControlState::disabled(),
+    }
+}
+
+fn button_size_for(rc: Rect) -> ButtonSize {
+    if rc.height >= ControlH::PRIMARY - 2.0 {
+        ButtonSize::Primary
+    } else if rc.height <= ControlH::COMPACT + 2.0 {
+        ButtonSize::Compact
+    } else {
+        ButtonSize::Standard
+    }
+}
+
+fn fitted_button(
+    p: &mut Painter,
+    rc: Rect,
+    label: &str,
+    variant: ButtonVariant,
+    action: Option<UiAction>,
+) {
+    let size = button_size_for(rc);
+    let pad = if matches!(size, ButtonSize::Compact) {
+        Space::SM
+    } else {
+        Space::MD
+    }
+    .min(rc.width * 0.25);
+    let font = if matches!(size, ButtonSize::Compact) {
+        TypeScale::CHROME.size
+    } else {
+        TypeScale::BODY.size
+    };
+    let inner_w = (rc.width - 2.0 * pad).max(0.0);
+    let fitted = crate::dialog::fit_text(label, inner_w, font);
+    let aligned = r(
+        rc.x,
+        rc.y + (rc.height - size.height()) * 0.5,
+        rc.width,
+        size.height(),
+    );
+    let state = button_control_state(p, action.as_ref());
+    components::button(p, aligned, &fitted, variant, size, state, action);
+}
+
+/// Cadre d'une ligne de liste (survol et appui sur les tokens du système).
 fn list_row(p: &mut Painter, row: Rect, hover_action: &UiAction) {
     let pal = p.pal;
-    let fill = if p.is_hovered(hover_action) {
+    let fill = if p.is_pressed(hover_action) {
+        pal.state_pressed
+    } else if p.is_hovered(hover_action) {
         pal.surface_hover
     } else {
         pal.surface
     };
-    p.bordered(row, fill, 9.0, pal.border);
+    p.bordered(row, fill, Radius::MD, pal.border);
 }
 
-/// Bouton texte compact (bordure fine, rayon 8).
+/// Bouton texte secondaire (délègue à `components::button`).
 pub(crate) fn small_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
-    button(p, rc, label, 12.0, Some(action));
+    fitted_button(p, rc, label, ButtonVariant::Secondary, Some(action));
 }
 
 /// Bouton secondaire. Sans action, il est désactivé : libellé estompé, ni survol ni clic.
-pub(crate) fn button(p: &mut Painter, rc: Rect, label: &str, size: f32, action: Option<UiAction>) {
-    let pal = p.pal;
-    let fill = if action.as_ref().is_some_and(|a| p.is_hovered(a)) {
-        pal.surface_hover
-    } else {
-        pal.surface_alt
-    };
-    let color = if action.is_some() {
-        pal.text_secondary
-    } else {
-        pal.text_muted.with_alpha(DISABLED_ALPHA)
-    };
-    p.bordered(rc, fill, 8.0, pal.border);
-    let label = fit_label(label, rc.width - 4.0, size);
-    p.centered(rc, &label, size, color, FontWeight::Medium);
-    if let Some(action) = action {
-        p.hit(rc, action);
-    }
+pub(crate) fn button(p: &mut Painter, rc: Rect, label: &str, _size: f32, action: Option<UiAction>) {
+    fitted_button(p, rc, label, ButtonVariant::Secondary, action);
 }
 
-/// Itère les lignes visibles d'une liste scrollable ; `f(painter, index, row_rect)`.
+/// Dessine les lignes visibles d'une liste défilante, avec découpe `clip_rect` et crop des
+/// hit-boxes. Les lignes hors écran ne laissent que leurs cibles dans `out.page_focus_targets`.
 #[allow(clippy::too_many_arguments)]
 fn scroll_rows(
     p: &mut Painter,
@@ -1367,31 +1596,40 @@ fn scroll_rows(
     n: usize,
     step: f32,
     row_h: f32,
+    out: &mut FrameOutput,
     mut f: impl FnMut(&mut Painter, usize, Rect),
 ) {
-    if n == 0 {
-        return;
-    }
     let bottom = rc.y + rc.height;
     let avail = (bottom - top).max(0.0);
+    let view = r(col.x, top, col.width, avail);
+    if n == 0 || avail <= 0.0 {
+        out.record_page_scroll(view, 0.0, []);
+        return;
+    }
     let content_h = (n.saturating_sub(1) as f32) * step + row_h;
     let max_scroll = (content_h - avail).max(0.0);
     let scroll = input.ui.page_scroll_y.clamp(0.0, max_scroll);
-    for i in 0..n {
-        let y = top + i as f32 * step - scroll;
-        if y < top - 0.5 || y + row_h > bottom {
-            continue;
+    let mut list_p = page_painter(p, input);
+    list_p.with_clip(view, |list_p| {
+        for i in 0..n {
+            let row = r(col.x, top + i as f32 * step - scroll, col.width, row_h);
+            if row.y + row_h <= view.y || row.y >= bottom {
+                list_p.targets_only(|list_p| f(list_p, i, row));
+            } else {
+                f(list_p, i, row);
+            }
         }
-        f(p, i, r(col.x, y, col.width, row_h));
-    }
+    });
+    out.record_page_scroll(view, content_h, list_p.hits.iter().cloned());
+    append_page_view(p, list_p, view);
 }
 
-fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     let pal = p.pal;
     let ui = input.ui;
-    let col = column(rc, 760.0);
+    let col = column(rc, MaxWidth::CONTENT);
     let stacked_header = col.width < 236.0;
-    let clear_w = 104.0_f32.min(col.width);
+    let clear_w = 112.0_f32.min(col.width);
     let title_w = if stacked_header {
         col.width
     } else {
@@ -1460,6 +1698,8 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 "Vérifiez l’orthographe ou essayez d’autres mots-clés dans le champ ci-dessus.",
             );
         }
+        let view = r(col.x, top, col.width, (rc.y + rc.height - top).max(0.0));
+        out.record_page_scroll(view, 0.0, []);
         return;
     }
     scroll_rows(
@@ -1471,6 +1711,7 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         entries.len(),
         LIST_ROW_STEP,
         LIST_ROW_H,
+        out,
         |p, i, row| {
             let e = &entries[i];
             list_row(p, row, &UiAction::OpenUrl(e.url.clone()));
@@ -1481,17 +1722,21 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 e.title.clone()
             };
             let tw = (row.width - 14.0 - 48.0).max(0.0);
-            p.label(
+            p.label_clipped(
                 r(row.x + 14.0, row.y + 5.0, tw, 20.0),
                 &fit_label(&title, tw, 13.0),
                 13.0,
                 pal.text_primary,
             );
             let visits = counted(e.visit_count as usize, "visite", "visites");
-            p.label(
+            p.label_clipped(
                 r(row.x + 14.0, row.y + 24.0, tw, 16.0),
-                &fit_label(&format!("{} · {}", short_host(&e.url), visits), tw, 11.5),
-                11.5,
+                &fit_label(
+                    &format!("{} · {}", short_host(&e.url), visits),
+                    tw,
+                    TypeScale::CAPTION.size,
+                ),
+                TypeScale::CAPTION.size,
                 pal.text_muted,
             );
             if row.width >= 44.0 {
@@ -1506,23 +1751,23 @@ fn draw_history(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     );
 }
 
-fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     let pal = p.pal;
     let ui = input.ui;
     let short = rc.height < 340.0;
-    let mut col = column(rc, 780.0);
+    let mut col = column(rc, MaxWidth::CONTENT);
     if short {
         let top = 12.0_f32.min(rc.height * 0.08);
         col.y = rc.y + top;
         col.height = (rc.height - top).max(0.0);
     }
-    let inline_badge = col.width >= 500.0;
+    let inline_badge = col.width >= 520.0;
     let stacked_add = col.width < 276.0;
     let add_w = 104.0_f32.min(col.width);
     let title_w = if stacked_add {
         col.width
     } else if inline_badge {
-        (col.width - add_w - 220.0 - 12.0).max(0.0)
+        (col.width - add_w - 232.0 - 12.0).max(0.0)
     } else {
         (col.width - add_w - 10.0).max(0.0)
     };
@@ -1544,18 +1789,27 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     if !inline_badge && !short {
         p.label(
             r(col.x, header_bottom, col.width, 18.0),
-            &fit_label("Chiffrés · ChaCha20-Poly1305", col.width, 11.5),
-            11.5,
+            &fit_label(
+                "Chiffrés · ChaCha20-Poly1305",
+                col.width,
+                TypeScale::CAPTION.size,
+            ),
+            TypeScale::CAPTION.size,
             pal.text_muted,
         );
         header_bottom += 18.0;
     }
     let add = if stacked_add {
-        let rc_add = r(col.x, header_bottom + 4.0, add_w, 30.0);
+        let rc_add = r(col.x, header_bottom + 4.0, add_w, ControlH::COMPACT);
         header_bottom = rc_add.y + rc_add.height;
         rc_add
     } else {
-        r(col.x + col.width - add_w, col.y + 2.0, add_w, 30.0)
+        r(
+            col.x + col.width - add_w,
+            col.y + 3.0,
+            add_w,
+            ControlH::COMPACT,
+        )
     };
     accent_button(
         p,
@@ -1564,10 +1818,11 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         UiAction::OpenAddPassword,
     );
     if inline_badge {
-        p.pill_badge(
-            r(add.x - 12.0 - 208.0, col.y + 6.0, 208.0, 22.0),
+        components::badge(
+            p,
+            r(add.x - 12.0 - 220.0, col.y + 6.0, 220.0, 22.0),
             "Chiffrés · ChaCha20-Poly1305",
-            11.0,
+            BadgeTone::Success,
         );
     }
 
@@ -1591,30 +1846,29 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         (sync_label, UiAction::ToggleOsKeychainSync),
         (import_label, UiAction::ImportFromOsKeychain),
     ] {
-        let bw = (approx_text_width(&label, 12.0) + 24.0).min(col.width);
+        let bw = (crate::draw::safe_text_width(&label, TypeScale::CHROME.size)
+            .max(approx_text_width(&label, TypeScale::CHROME.size))
+            + 24.0)
+            .min(col.width);
         if bx > col.x && bx + bw > col.x + col.width {
             bx = col.x;
             by += btn_h + if short { 4.0 } else { 6.0 };
         }
-        small_button(
-            p,
-            r(bx, by, bw, btn_h),
-            &fit_label(&label, (bw - 12.0).max(8.0), 12.0),
-            action,
-        );
+        small_button(p, r(bx, by, bw, btn_h), &label, action);
         bx += bw + 8.0;
     }
 
     let items = input.data.passwords;
     let top = by + btn_h + if short { 8.0 } else { 14.0 };
     if items.is_empty() {
-        empty_state(
+        empty_state_with_action(
             p,
             col,
             top,
             rc.y + rc.height,
             "Aucun mot de passe enregistré",
             "Ajoutez un identifiant avec « + Ajouter », importez un CSV ou synchronisez le coffre système.",
+            Some(("Ajouter un mot de passe", UiAction::OpenAddPassword)),
         );
     }
     let compact_rows = col.width < 560.0;
@@ -1632,6 +1886,7 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
         items.len(),
         row_step,
         row_h,
+        out,
         |p, i, row| {
             let it = &items[i];
             p.bordered(row, pal.surface, 9.0, pal.border);
@@ -1645,16 +1900,16 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             if compact_rows {
                 let del_x = row.x + row.width - 38.0;
                 let info_w = (del_x - (row.x + 14.0) - 6.0).max(0.0);
-                p.label(
+                p.label_clipped(
                     r(row.x + 14.0, row.y + 5.0, info_w, 20.0),
                     &fit_label(&short_host(&it.origin), info_w, 13.0),
                     13.0,
                     pal.text_primary,
                 );
-                p.label(
+                p.label_clipped(
                     r(row.x + 14.0, row.y + 23.0, info_w, 16.0),
-                    &fit_label(&it.username, info_w, 11.5),
-                    11.5,
+                    &fit_label(&it.username, info_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_muted,
                 );
                 if row.width >= 48.0 {
@@ -1671,12 +1926,17 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                     row.x + row.width - 10.0 - copy_w,
                     row.y + 44.0,
                     copy_w,
-                    28.0,
+                    ControlH::COMPACT,
                 );
-                let rev_rc = r(copy_rc.x - 6.0 - rev_w, row.y + 44.0, rev_w, 28.0);
+                let rev_rc = r(
+                    copy_rc.x - 6.0 - rev_w,
+                    row.y + 44.0,
+                    rev_w,
+                    ControlH::COMPACT,
+                );
                 let secret_w = (rev_rc.x - (row.x + 14.0) - 8.0).max(0.0);
                 if secret_w >= 24.0 {
-                    p.label(
+                    p.label_clipped(
                         r(row.x + 14.0, row.y + 44.0, secret_w, 28.0),
                         &fit_label(&shown, secret_w, 13.0),
                         13.0,
@@ -1686,36 +1946,36 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
                 small_button(
                     p,
                     rev_rc,
-                    &fit_label(reveal_text, rev_w - 8.0, 12.0),
+                    &fit_label(reveal_text, rev_w - 8.0, TypeScale::CAPTION.size),
                     UiAction::ToggleRevealPassword(it.id),
                 );
                 small_button(
                     p,
                     copy_rc,
-                    &fit_label("Copier", copy_w - 8.0, 12.0),
+                    &fit_label("Copier", copy_w - 8.0, TypeScale::CAPTION.size),
                     UiAction::CopyPassword(it.id),
                 );
             } else {
                 let bx = row.x + row.width - 38.0;
-                let copy_rc = r(bx - 8.0 - 64.0, row.y + 8.0, 64.0, 30.0);
-                let rev_rc = r(copy_rc.x - 8.0 - 76.0, row.y + 8.0, 76.0, 30.0);
+                let copy_rc = r(bx - 8.0 - 64.0, row.y + 9.0, 64.0, ControlH::COMPACT);
+                let rev_rc = r(copy_rc.x - 8.0 - 76.0, row.y + 9.0, 76.0, ControlH::COMPACT);
                 let avail_left = (rev_rc.x - (row.x + 14.0) - 12.0).max(0.0);
                 let info_w = (avail_left * 0.56).clamp(120.0, 230.0).min(avail_left);
                 let secret_x = row.x + 14.0 + info_w + 12.0;
                 let secret_w = (rev_rc.x - secret_x - 10.0).max(0.0);
-                p.label(
+                p.label_clipped(
                     r(row.x + 14.0, row.y + 5.0, info_w, 20.0),
                     &fit_label(&short_host(&it.origin), info_w, 13.0),
                     13.0,
                     pal.text_primary,
                 );
-                p.label(
+                p.label_clipped(
                     r(row.x + 14.0, row.y + 24.0, info_w, 16.0),
-                    &fit_label(&it.username, info_w, 11.5),
-                    11.5,
+                    &fit_label(&it.username, info_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
                     pal.text_muted,
                 );
-                p.label(
+                p.label_clipped(
                     r(secret_x, row.y, secret_w, row.height),
                     &fit_label(&shown, secret_w, 13.0),
                     13.0,
@@ -1745,27 +2005,13 @@ fn draw_passwords(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
 
 // ───────────────────────────── Import ─────────────────────────────
 
-/// `true` si `rect` est entièrement dans la zone de contenu (les éléments partiellement
-/// défilés ne sont pas dessinés pour ne jamais recouvrir la chrome).
-fn fits(rc: Rect, rect: Rect) -> bool {
-    rect.y >= rc.y - 0.5 && rect.y + rect.height <= rc.y + rc.height
-}
-
 pub(crate) fn accent_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
-    let pal = p.pal;
-    let fill = if p.is_hovered(&action) {
-        pal.accent_bright
-    } else {
-        pal.accent
-    };
-    p.quad(rc, fill, 8.0);
-    p.centered(rc, label, 12.5, pal.on_accent, FontWeight::SemiBold);
-    p.hit(rc, action);
+    fitted_button(p, rc, label, ButtonVariant::Primary, Some(action));
 }
 
-fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     let pal = p.pal;
-    let col = column(rc, 780.0);
+    let col = column(rc, MaxWidth::NARROW);
     let compact = col.width < 360.0;
     let card_h = if compact { 86.0 } else { 60.0 };
     let padding = if compact { 8.0 } else { 16.0 };
@@ -1781,268 +2027,286 @@ fn draw_import(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
     let total_h = 70.0 + report_h + 32.0 + detected_h + 6.0 + 32.0 + 5.0 * (card_h + 8.0);
     let max_scroll = (total_h - col.height).max(0.0);
     let mut y = col.y - input.ui.page_scroll_y.clamp(0.0, max_scroll);
-
-    let head = r(col.x, y, col.width, 34.0);
-    if fits(rc, head) {
-        p.text_ex(
-            head,
-            &fit_label("Importer dans Imagine", col.width, 22.0),
-            22.0,
-            pal.text_primary,
-            FontWeight::Bold,
-            TextAlign::Left,
-        );
-        p.label(
-            r(col.x, y + 34.0, col.width, 20.0),
-            &fit_label(
-                "Navigateurs · Favoris HTML · Mots de passe CSV · Cookies",
-                col.width,
-                12.5,
-            ),
-            12.5,
-            pal.text_muted,
-        );
-    }
-    y += 70.0;
-
-    if let Some(rep) = input.data.last_import_report {
-        let warn_h = if rep.warnings.is_empty() { 0.0 } else { 20.0 };
-        let banner = r(col.x, y, col.width, 46.0 + warn_h);
-        if fits(rc, banner) {
-            p.bordered(banner, pal.surface, 12.0, pal.accent_bright);
-            let msg = format!(
-                "Import {} : {}, {}, {}, {}",
-                rep.source_label,
-                counted(
-                    rep.history_imported,
-                    "page d’historique",
-                    "pages d’historique"
-                ),
-                counted(rep.bookmarks_imported, "favori", "favoris"),
-                counted(rep.passwords_imported, "mot de passe", "mots de passe"),
-                counted(rep.cookies_imported, "cookie", "cookies"),
-            );
-            let tw = (banner.width - 32.0).max(0.0);
-            p.text_ex(
-                r(banner.x + 16.0, banner.y + 4.0, tw, 36.0),
-                &truncate(&msg, (tw / 7.0) as usize),
-                13.0,
+    let bottom = rc.y + rc.height;
+    let mut list_p = page_painter(p, input);
+    list_p.with_clip(rc, |lp| {
+        let head = r(col.x, y, col.width, 34.0);
+        if head.y + 54.0 > rc.y && head.y < bottom {
+            lp.text_clipped(
+                head,
+                &fit_label("Importer dans Imagine", col.width, 22.0),
+                22.0,
                 pal.text_primary,
-                FontWeight::Medium,
+                FontWeight::Bold,
                 TextAlign::Left,
             );
-            if !rep.warnings.is_empty() {
-                let w = truncate(&rep.warnings.join(" · "), (tw / 6.5) as usize);
-                p.label(
-                    r(banner.x + 16.0, banner.y + 38.0, tw, 20.0),
-                    &w,
-                    11.5,
-                    pal.text_muted,
-                );
-            }
-        }
-        y += banner.height + 18.0;
-    }
-
-    // Section 1 : navigateurs détectés.
-    let title = r(col.x, y, col.width, 24.0);
-    if fits(rc, title) {
-        p.text_ex(
-            title,
-            &fit_label("Navigateurs détectés", col.width, 14.0),
-            14.0,
-            pal.text_primary,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-        );
-    }
-    y += 32.0;
-    if detected.is_empty() {
-        let card = r(col.x, y, col.width, 56.0);
-        if fits(rc, card) {
-            p.bordered(card, pal.surface, 12.0, pal.border);
-            p.centered(
-                card,
+            lp.label_clipped(
+                r(col.x, y + 34.0, col.width, 20.0),
                 &fit_label(
-                    "Aucun profil de navigateur détecté automatiquement",
-                    (card.width - 16.0).max(0.0),
-                    13.0,
+                    "Navigateurs · Favoris HTML · Mots de passe CSV · Cookies",
+                    col.width,
+                    12.5,
                 ),
-                13.0,
+                12.5,
                 pal.text_muted,
-                FontWeight::Medium,
             );
         }
-        y += 56.0 + 12.0;
-    }
-    for (i, b) in detected.iter().enumerate() {
-        let card = r(col.x, y, col.width, card_h);
-        y += card.height + 8.0;
-        if !fits(rc, card) || card.width <= 2.0 * padding {
-            continue;
-        }
-        p.bordered(card, pal.surface, 12.0, pal.border);
-        let name = if b.profile_name.is_empty() {
-            b.source.label().to_string()
-        } else {
-            format!("{} · {}", b.source.label(), b.profile_name)
-        };
-        let status = match &b.note {
-            Some(n) => n.clone(),
-            None => {
-                let parts: Vec<&str> =
-                    [(b.has_history, "Historique"), (b.has_bookmarks, "Favoris")]
-                        .into_iter()
-                        .filter_map(|(on, l)| on.then_some(l))
-                        .collect();
-                if parts.is_empty() {
-                    "Rien à importer".to_string()
-                } else {
-                    parts.join(" · ")
+        y += 70.0;
+
+        if let Some(rep) = input.data.last_import_report {
+            let warn_h = if rep.warnings.is_empty() { 0.0 } else { 20.0 };
+            let banner = r(col.x, y, col.width, 46.0 + warn_h);
+            if banner.y + banner.height > rc.y && banner.y < bottom {
+                lp.bordered(banner, pal.surface, Radius::LG, pal.accent_bright);
+                let msg = format!(
+                    "Import {} : {}, {}, {}, {}",
+                    rep.source_label,
+                    counted(
+                        rep.history_imported,
+                        "page d’historique",
+                        "pages d’historique"
+                    ),
+                    counted(rep.bookmarks_imported, "favori", "favoris"),
+                    counted(rep.passwords_imported, "mot de passe", "mots de passe"),
+                    counted(rep.cookies_imported, "cookie", "cookies"),
+                );
+                let tw = (banner.width - 32.0).max(0.0);
+                lp.text_clipped(
+                    r(banner.x + 16.0, banner.y + 4.0, tw, 36.0),
+                    &truncate(&msg, (tw / 7.0) as usize),
+                    13.0,
+                    pal.text_primary,
+                    FontWeight::Medium,
+                    TextAlign::Left,
+                );
+                if !rep.warnings.is_empty() {
+                    let w = truncate(&rep.warnings.join(" · "), (tw / 6.5) as usize);
+                    lp.label_clipped(
+                        r(banner.x + 16.0, banner.y + 38.0, tw, 20.0),
+                        &w,
+                        TypeScale::CAPTION.size,
+                        pal.text_muted,
+                    );
                 }
             }
-        };
-        let inner_w = (card.width - 2.0 * padding).max(0.0);
-        let tw = (inner_w - if compact { 0.0 } else { 110.0 }).max(0.0);
-        p.label(
-            r(card.x + padding, card.y + 8.0, tw, 22.0),
-            &truncate(&name, (tw / 7.5) as usize),
-            13.5,
-            pal.text_primary,
-        );
-        p.label(
-            r(card.x + padding, card.y + 31.0, tw, 20.0),
-            &truncate(&status, (tw / 6.5) as usize),
-            11.5,
-            pal.text_muted,
-        );
-        let bw = 90.0_f32.min(inner_w);
-        let btn_y = card.y + if compact { 51.0 } else { 15.0 };
-        accent_button(
-            p,
-            r(card.x + card.width - padding - bw, btn_y, bw, 30.0),
-            &fit_label("Importer", (bw - 8.0).max(0.0), 12.5),
-            UiAction::ImportBrowserProfile(i),
-        );
-    }
-
-    // Section 2 : fichiers et coffre du système.
-    y += 6.0;
-    let title = r(col.x, y, col.width, 24.0);
-    if fits(rc, title) {
-        p.text_ex(
-            title,
-            &fit_label("Fichiers & Trousseau système", col.width, 14.0),
-            14.0,
-            pal.text_primary,
-            FontWeight::SemiBold,
-            TextAlign::Left,
-        );
-    }
-    y += 32.0;
-    let vault = input.data.os_vault_name;
-    let cookies_desc = format!(
-        "cookies.txt / .json · {}",
-        counted(
-            input.data.imported_cookies_count,
-            "cookie stocké chiffré",
-            "cookies stockés chiffrés"
-        )
-    );
-    let cards = [
-        (
-            "Google Password Manager".to_string(),
-            "Ouvrir la page d’export officielle de votre compte Google".to_string(),
-            "Ouvrir Google",
-            UiAction::OpenGooglePasswordManager,
-        ),
-        (
-            "Mots de passe (.csv)".to_string(),
-            "Chrome, Safari, Arc, Edge, 1Password, Bitwarden".to_string(),
-            "Choisir un fichier…",
-            UiAction::ImportPasswordsCsv,
-        ),
-        (
-            "Cookies".to_string(),
-            cookies_desc,
-            "Choisir un fichier…",
-            UiAction::ImportCookiesFile,
-        ),
-        (
-            "Favoris (.html)".to_string(),
-            "Fichier de favoris exporté depuis un navigateur".to_string(),
-            "Choisir un fichier…",
-            UiAction::ImportBookmarksHtml,
-        ),
-        (
-            vault.to_string(),
-            "Identifiants enregistrés dans le coffre du système".to_string(),
-            "Importer",
-            UiAction::ImportFromOsKeychain,
-        ),
-    ];
-    for (title, desc, button, action) in cards {
-        let card = r(col.x, y, col.width, card_h);
-        y += card.height + 8.0;
-        let top = card.y.max(rc.y);
-        let bottom = (card.y + card.height).min(rc.y + rc.height);
-        if bottom <= top || card.width <= 2.0 * padding {
-            continue;
+            y += banner.height + 18.0;
         }
-        p.bordered(
-            r(card.x, top, card.width, bottom - top),
-            pal.surface,
-            12.0,
-            pal.border,
+
+        // Section 1 : navigateurs détectés.
+        let title = r(col.x, y, col.width, 24.0);
+        if title.y + title.height > rc.y && title.y < bottom {
+            lp.text_clipped(
+                title,
+                &fit_label("Navigateurs détectés", col.width, 14.0),
+                14.0,
+                pal.text_primary,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+            );
+        }
+        y += 32.0;
+        if detected.is_empty() {
+            let card = r(col.x, y, col.width, 56.0);
+            if card.y + card.height > rc.y && card.y < bottom {
+                lp.bordered(card, pal.surface, Radius::LG, pal.border);
+                lp.text_clipped(
+                    card,
+                    &fit_label(
+                        "Aucun profil de navigateur détecté automatiquement",
+                        (card.width - 16.0).max(0.0),
+                        13.0,
+                    ),
+                    13.0,
+                    pal.text_muted,
+                    FontWeight::Medium,
+                    TextAlign::Center,
+                );
+            }
+            y += 56.0 + 12.0;
+        }
+        for (i, b) in detected.iter().enumerate() {
+            let card = r(col.x, y, col.width, card_h);
+            y += card.height + 8.0;
+            // Hors écran, la carte est dessinée quand même : `append_page_view` n'en garde que la
+            // cible du bouton, atteignable au clavier.
+            if card.width <= 2.0 * padding {
+                continue;
+            }
+            lp.bordered(card, pal.surface, Radius::LG, pal.border);
+            let name = if b.profile_name.is_empty() {
+                b.source.label().to_string()
+            } else {
+                format!("{} · {}", b.source.label(), b.profile_name)
+            };
+            let status = match &b.note {
+                Some(n) => n.clone(),
+                None => {
+                    let parts: Vec<&str> =
+                        [(b.has_history, "Historique"), (b.has_bookmarks, "Favoris")]
+                            .into_iter()
+                            .filter_map(|(on, l)| on.then_some(l))
+                            .collect();
+                    if parts.is_empty() {
+                        "Rien à importer".to_string()
+                    } else {
+                        parts.join(" · ")
+                    }
+                }
+            };
+            let inner_w = (card.width - 2.0 * padding).max(0.0);
+            let tw = (inner_w - if compact { 0.0 } else { 110.0 }).max(0.0);
+            lp.label_clipped(
+                r(card.x + padding, card.y + 8.0, tw, 22.0),
+                &truncate(&name, (tw / 7.5) as usize),
+                13.5,
+                pal.text_primary,
+            );
+            lp.label_clipped(
+                r(card.x + padding, card.y + 31.0, tw, 20.0),
+                &truncate(&status, (tw / 6.5) as usize),
+                TypeScale::CAPTION.size,
+                pal.text_muted,
+            );
+            let bw = 90.0_f32.min(inner_w);
+            let btn_y = card.y + if compact { 51.0 } else { 16.0 };
+            accent_button(
+                lp,
+                r(
+                    card.x + card.width - padding - bw,
+                    btn_y,
+                    bw,
+                    ControlH::COMPACT,
+                ),
+                &fit_label("Importer", (bw - 8.0).max(0.0), 12.5),
+                UiAction::ImportBrowserProfile(i),
+            );
+        }
+
+        // Section 2 : fichiers et coffre du système.
+        y += 6.0;
+        let title = r(col.x, y, col.width, 24.0);
+        if title.y + title.height > rc.y && title.y < bottom {
+            lp.text_clipped(
+                title,
+                &fit_label("Fichiers & Trousseau système", col.width, 14.0),
+                14.0,
+                pal.text_primary,
+                FontWeight::SemiBold,
+                TextAlign::Left,
+            );
+        }
+        y += 32.0;
+        let vault = input.data.os_vault_name;
+        let cookies_desc = format!(
+            "cookies.txt / .json · {}",
+            counted(
+                input.data.imported_cookies_count,
+                "cookie stocké chiffré",
+                "cookies stockés chiffrés"
+            )
         );
-        let inner_w = card.width - 2.0 * padding;
-        let text_w = inner_w - if compact { 0.0 } else { 160.0 };
-        let label = r(card.x + padding, card.y + 8.0, text_w, 22.0);
-        if fits(rc, label) {
-            p.label(
+        let cards = [
+            (
+                "Google Password Manager".to_string(),
+                "Ouvrir la page d’export officielle de votre compte Google".to_string(),
+                "Ouvrir Google",
+                UiAction::OpenGooglePasswordManager,
+            ),
+            (
+                "Mots de passe (.csv)".to_string(),
+                "Chrome, Safari, Arc, Edge, 1Password, Bitwarden".to_string(),
+                "Choisir un fichier…",
+                UiAction::ImportPasswordsCsv,
+            ),
+            (
+                "Cookies".to_string(),
+                cookies_desc,
+                "Choisir un fichier…",
+                UiAction::ImportCookiesFile,
+            ),
+            (
+                "Favoris (.html)".to_string(),
+                "Fichier de favoris exporté depuis un navigateur".to_string(),
+                "Choisir un fichier…",
+                UiAction::ImportBookmarksHtml,
+            ),
+            (
+                vault.to_string(),
+                "Identifiants enregistrés dans le coffre du système".to_string(),
+                "Importer",
+                UiAction::ImportFromOsKeychain,
+            ),
+        ];
+        for (title, desc, button, action) in cards {
+            let card = r(col.x, y, col.width, card_h);
+            y += card.height + 8.0;
+            // Hors écran, la carte est dessinée quand même : `append_page_view` n'en garde que la
+            // cible du bouton, atteignable au clavier.
+            if card.width <= 2.0 * padding {
+                continue;
+            }
+            lp.bordered(card, pal.surface, Radius::LG, pal.border);
+            let inner_w = card.width - 2.0 * padding;
+            let text_w = inner_w - if compact { 0.0 } else { 160.0 };
+            let label = r(card.x + padding, card.y + 8.0, text_w, 22.0);
+            lp.label_clipped(
                 label,
                 &truncate(&title, (text_w / 7.5) as usize),
                 13.5,
                 pal.text_primary,
             );
-        }
-        let description = r(label.x, card.y + 31.0, text_w, 20.0);
-        if fits(rc, description) {
-            p.label(
+            let description = r(label.x, card.y + 31.0, text_w, 20.0);
+            lp.label_clipped(
                 description,
                 &truncate(&desc, (text_w / 6.5) as usize),
-                11.5,
+                TypeScale::CAPTION.size,
                 pal.text_muted,
             );
-        }
-        let bw = (if button == "Importer" {
-            90.0_f32
-        } else {
-            140.0
-        })
-        .min(inner_w);
-        let button_y = card.y + if compact { 51.0 } else { 15.0 };
-        let button_rect = r(card.x + card.width - padding - bw, button_y, bw, 30.0);
-        if fits(rc, button_rect) {
+            let bw = (if button == "Importer" {
+                90.0_f32
+            } else {
+                140.0
+            })
+            .min(inner_w);
+            let button_y = card.y + if compact { 51.0 } else { 16.0 };
+            let button_rect = r(
+                card.x + card.width - padding - bw,
+                button_y,
+                bw,
+                ControlH::COMPACT,
+            );
             accent_button(
-                p,
+                lp,
                 button_rect,
                 &truncate(button, ((bw - 8.0) / 7.0) as usize),
                 action,
             );
         }
-    }
+    });
+    out.record_page_scroll(
+        rc,
+        total_h + (rc.height - col.height),
+        list_p.hits.iter().cloned(),
+    );
+    append_page_view(p, list_p, rc);
 }
 
 fn draw_add_password_form(p: &mut Painter, input: &RenderInput<'_>, area: Rect) {
     let ui = input.ui;
     let masked = "•".repeat(ui.add_password_secret.chars().count());
-    let field = |i: u8, label, placeholder, value| dialog::FormField {
-        label,
-        placeholder,
-        value,
-        focus: FieldFocus::new(ui.add_password_field == i, ui),
-        action: UiAction::FocusAddPasswordField(i),
+    let field = |i: u8, label, placeholder, value| {
+        let active = ui.add_password_field == i
+            && ui
+                .focused_action
+                .as_ref()
+                .is_none_or(|a| matches!(a, UiAction::FocusAddPasswordField(_)));
+        dialog::FormField {
+            label,
+            placeholder,
+            value,
+            focus: FieldFocus::new(active, ui),
+            action: UiAction::FocusAddPasswordField(i),
+        }
     };
     dialog::draw_form(
         p,
@@ -2062,12 +2326,68 @@ fn draw_add_password_form(p: &mut Painter, input: &RenderInput<'_>, area: Rect) 
             cancel: UiAction::CancelAddPassword,
             submit: ("Enregistrer", UiAction::SubmitAddPassword),
         },
+        ui.motion.dialog,
     );
 }
 
-fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
+fn is_valid_download_retry_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn download_actions(d: &imagine_core::DownloadItem, compact: bool) -> Vec<(String, UiAction)> {
+    let mut actions = Vec::new();
+    match &d.status {
+        DownloadStatus::Completed => {
+            actions.push(("Ouvrir".to_string(), UiAction::OpenDownload(d.id)));
+            actions.push((
+                if compact {
+                    "Dossier".to_string()
+                } else {
+                    "Afficher dans le dossier".to_string()
+                },
+                UiAction::OpenDownloadFolder(d.id),
+            ));
+            actions.push(("Retirer".to_string(), UiAction::RemoveDownload(d.id)));
+        }
+        DownloadStatus::Failed(_) | DownloadStatus::Cancelled => {
+            if is_valid_download_retry_url(&d.url) {
+                actions.push(("Réessayer".to_string(), UiAction::RetryDownload(d.id)));
+            }
+            actions.push(("Retirer".to_string(), UiAction::RemoveDownload(d.id)));
+        }
+        // Retirer la ligne ne stoppe pas le transfert : rien à proposer avant la fin.
+        DownloadStatus::InProgress => {}
+    }
+    actions
+}
+
+fn layout_download_buttons(
+    actions: &[(String, UiAction)],
+    inner_w: f32,
+) -> (Vec<(usize, f32, f32, f32)>, f32) {
+    const BTN_H: f32 = 28.0;
+    const GAP: f32 = 8.0;
+    let mut placed = Vec::with_capacity(actions.len());
+    let mut x = 0.0_f32;
+    let mut y = 0.0_f32;
+    for (i, (label, _)) in actions.iter().enumerate() {
+        let bw = (crate::draw::safe_text_width(label, 12.0) + 20.0)
+            .max(54.0)
+            .min(inner_w);
+        if x > 0.0 && x + bw > inner_w + 0.5 {
+            x = 0.0;
+            y += BTN_H + 6.0;
+        }
+        placed.push((i, x, y, bw));
+        x += bw + GAP;
+    }
+    let total_h = if actions.is_empty() { 0.0 } else { y + BTN_H };
+    (placed, total_h)
+}
+
+fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect, out: &mut FrameOutput) {
     let pal = p.pal;
-    let col = column(rc, 760.0);
+    let col = column(rc, MaxWidth::CONTENT);
     let items = input.data.downloads;
     page_header(p, col, &fit_label("Téléchargements", col.width, 22.0), None);
     let top = col.y + 52.0;
@@ -2080,89 +2400,204 @@ fn draw_downloads(p: &mut Painter, input: &RenderInput<'_>, rc: Rect) {
             "Aucun téléchargement dans cette session",
             "Les fichiers que vous téléchargez depuis le Web s’affichent ici avec leur état.",
         );
+        let view = r(col.x, top, col.width, (rc.y + rc.height - top).max(0.0));
+        out.record_page_scroll(view, 0.0, []);
         return;
     }
-    let stacked = col.width < 340.0;
-    let (step, row_h) = if stacked { (78.0, 72.0) } else { (60.0, 54.0) };
-    scroll_rows(
-        p,
-        input,
-        rc,
-        col,
-        top,
-        items.len(),
-        step,
-        row_h,
-        |p, i, row| {
-            let d = &items[i];
-            p.bordered(row, pal.surface, 9.0, pal.border);
-            let (label, color) = match &d.status {
-                DownloadStatus::InProgress => ("En cours…".to_string(), pal.warning),
-                DownloadStatus::Completed => ("Terminé".to_string(), pal.text_secondary),
-                DownloadStatus::Failed(e) => (truncate(&format!("Échec : {e}"), 24), pal.danger),
+
+    let pad = 14.0_f32.min(col.width * 0.08);
+    let inner_w = (col.width - 2.0 * pad).max(0.0);
+    let stacked = col.width < 420.0;
+    let compact_btns = col.width < 460.0;
+    let view = r(col.x, top, col.width, (rc.y + rc.height - top).max(0.0));
+    let bottom = view.y + view.height;
+
+    struct CardSpec {
+        status_label: String,
+        status_color: Color,
+        progress: Option<f32>,
+        error_lines: Vec<String>,
+        actions: Vec<(String, UiAction)>,
+        buttons_layout: Vec<(usize, f32, f32, f32)>,
+        buttons_h: f32,
+        height: f32,
+    }
+
+    let specs: Vec<CardSpec> = items
+        .iter()
+        .map(|d| {
+            let progress = (d.status == DownloadStatus::InProgress)
+                .then(|| d.progress())
+                .flatten();
+            let (status_label, status_color, error_lines) = match &d.status {
+                DownloadStatus::InProgress => {
+                    let label = match d.progress_pct() {
+                        Some(pct) => format!("↓ En cours… {pct} %"),
+                        None => "↓ En cours…".to_string(),
+                    };
+                    (label, pal.accent_text, Vec::new())
+                }
+                DownloadStatus::Completed => ("✓ Terminé".to_string(), pal.success, Vec::new()),
+                DownloadStatus::Failed(err) => {
+                    let clean_err = dialog::clean(err.trim());
+                    let lines = if clean_err.is_empty() {
+                        Vec::new()
+                    } else {
+                        dialog::clamp_lines(
+                            dialog::wrap_text(&clean_err, inner_w, TypeScale::CAPTION.size),
+                            2,
+                        )
+                    };
+                    ("✕ Échec".to_string(), pal.danger, lines)
+                }
+                DownloadStatus::Cancelled => ("! Annulé".to_string(), pal.danger, Vec::new()),
             };
+            let actions = download_actions(d, compact_btns);
+            let (buttons_layout, buttons_h) = layout_download_buttons(&actions, inner_w);
+            let header_h = if stacked { 42.0 } else { 22.0 };
+            let path_h = 18.0;
+            let bar_h = if progress.is_some() { 10.0 } else { 0.0 };
+            let err_h = if error_lines.is_empty() {
+                0.0
+            } else {
+                error_lines.len() as f32 * 16.0 + 4.0
+            };
+            let act_gap = if buttons_h > 0.0 { 8.0 } else { 0.0 };
+            let height = 10.0 + header_h + path_h + bar_h + err_h + act_gap + buttons_h + 10.0;
+            CardSpec {
+                status_label,
+                status_color,
+                progress,
+                error_lines,
+                actions,
+                buttons_layout,
+                buttons_h,
+                height,
+            }
+        })
+        .collect();
+
+    const CARD_GAP: f32 = 8.0;
+    let total_h: f32 = specs.iter().map(|s| s.height).sum::<f32>()
+        + CARD_GAP * specs.len().saturating_sub(1) as f32;
+    let max_scroll = (total_h - view.height).max(0.0);
+    let scroll = input.ui.page_scroll_y.clamp(0.0, max_scroll);
+    let mut y = top - scroll;
+    let mut list_p = page_painter(p, input);
+    list_p.with_clip(view, |lp| {
+        let draw_card = |lp: &mut Painter, d: &DownloadItem, spec: &CardSpec, card_y: f32| {
+            let row = r(col.x, card_y, col.width, spec.height);
+            lp.bordered(row, pal.surface, Radius::MD, pal.border);
+            let x0 = row.x + pad;
+            let mut cy = row.y + 10.0;
             if stacked {
-                let tw = (row.width - 28.0).max(0.0);
-                p.label(
-                    r(row.x + 14.0, row.y + 5.0, tw, 19.0),
-                    &fit_label(&d.filename, tw, 13.0),
+                lp.label_clipped(
+                    r(x0, cy, inner_w, 20.0),
+                    &fit_label(&d.filename, inner_w, 13.0),
                     13.0,
                     pal.text_primary,
                 );
-                p.label(
-                    r(row.x + 14.0, row.y + 25.0, tw, 16.0),
-                    &fit_label(&d.path, tw, 11.5),
-                    11.5,
-                    pal.text_muted,
-                );
-                p.text_ex(
-                    r(row.x + 14.0, row.y + 46.0, tw, 20.0),
-                    &fit_label(&label, tw, 12.0),
-                    12.0,
-                    color,
+                cy += 20.0;
+                lp.text_clipped(
+                    r(x0, cy, inner_w, 20.0),
+                    &fit_label(&spec.status_label, inner_w, TypeScale::CAPTION.size),
+                    TypeScale::CAPTION.size,
+                    spec.status_color,
                     FontWeight::Medium,
                     TextAlign::Left,
                 );
+                cy += 22.0;
             } else {
-                let status_w = (approx_text_width(&label, 12.5) + 12.0)
-                    .max(76.0)
-                    .min(row.width * 0.44);
-                let tw = (row.width - 28.0 - status_w - 10.0).max(0.0);
-                p.label(
-                    r(row.x + 14.0, row.y + 6.0, tw, 20.0),
-                    &fit_label(&d.filename, tw, 13.0),
+                let status_w = (crate::draw::safe_text_width(&spec.status_label, 12.5) + 4.0)
+                    .min(inner_w * 0.45);
+                let name_w = (inner_w - status_w - 10.0).max(0.0);
+                lp.label_clipped(
+                    r(x0, cy, name_w, 20.0),
+                    &fit_label(&d.filename, name_w, 13.0),
                     13.0,
                     pal.text_primary,
                 );
-                p.label(
-                    r(row.x + 14.0, row.y + 28.0, tw, 16.0),
-                    &fit_label(&d.path, tw, 11.5),
-                    11.5,
-                    pal.text_muted,
-                );
-                p.text_ex(
-                    r(
-                        row.x + row.width - 14.0 - status_w,
-                        row.y,
-                        status_w,
-                        row.height,
-                    ),
-                    &fit_label(&label, status_w, 12.5),
+                lp.text_clipped(
+                    r(x0 + inner_w - status_w, cy, status_w, 20.0),
+                    &fit_label(&spec.status_label, status_w, 12.5),
                     12.5,
-                    color,
+                    spec.status_color,
                     FontWeight::Medium,
                     TextAlign::Right,
                 );
+                cy += 22.0;
             }
-        },
-    );
+            lp.label_clipped(
+                r(x0, cy, inner_w, 16.0),
+                &fit_label(&d.path, inner_w, TypeScale::CAPTION.size),
+                TypeScale::CAPTION.size,
+                pal.text_muted,
+            );
+            cy += 18.0;
+            if let Some(progress) = spec.progress {
+                let bar = r(x0, cy + 2.0, inner_w, 4.0);
+                lp.quad(bar, pal.border, 2.0);
+                if progress > 0.0 {
+                    lp.quad(
+                        r(bar.x, bar.y, (bar.width * progress).max(4.0), bar.height),
+                        pal.accent,
+                        2.0,
+                    );
+                }
+                cy += 10.0;
+            }
+            for line in &spec.error_lines {
+                lp.label_clipped(
+                    r(x0, cy, inner_w, 16.0),
+                    line,
+                    TypeScale::CAPTION.size,
+                    pal.danger,
+                );
+                cy += 16.0;
+            }
+            if !spec.error_lines.is_empty() {
+                cy += 4.0;
+            }
+            if spec.buttons_h > 0.0 {
+                cy += 8.0;
+                for &(idx, bx, by, bw) in &spec.buttons_layout {
+                    let (label, action) = &spec.actions[idx];
+                    small_button(
+                        lp,
+                        r(x0 + bx, cy + by, bw, ControlH::COMPACT),
+                        label,
+                        action.clone(),
+                    );
+                }
+            }
+        };
+        for (d, spec) in items.iter().zip(&specs) {
+            let card_y = y;
+            y += spec.height + CARD_GAP;
+            if card_y + spec.height <= view.y || card_y >= bottom {
+                lp.targets_only(|lp| draw_card(lp, d, spec, card_y));
+            } else {
+                draw_card(lp, d, spec, card_y);
+            }
+        }
+    });
+    out.record_page_scroll(view, total_h, list_p.hits.iter().cloned());
+    append_page_view(p, list_p, view);
 }
 
 // ───────────────────────────── Mode Lecture ─────────────────────────────
 
 const READER_BANNER_H: f32 = 44.0;
+/// Respiration au-dessus et en dessous du texte.
+const READER_PAD: f32 = 24.0;
 
-fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: Rect) {
+fn draw_reader(
+    p: &mut Painter,
+    doc: Option<&ReaderDocument>,
+    scroll: f32,
+    rc: Rect,
+    out: &mut FrameOutput,
+) {
     let pal = p.pal;
     let Some(doc) = doc else {
         p.centered(
@@ -2174,49 +2609,67 @@ fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: R
         );
         return;
     };
-    let col_w = 720.0_f32.min(rc.width - 48.0).max(120.0).min(rc.width);
+    let col_w = MaxWidth::CONTENT
+        .min((rc.width - 48.0).max(0.0))
+        .max(120.0_f32.min(rc.width))
+        .min(rc.width);
     let col_x = rc.x + (rc.width - col_w) / 2.0;
     let top = rc.y + READER_BANNER_H;
-    let mut y = top + 24.0 - scroll;
-
+    let view = r(rc.x, top, rc.width, (rc.y + rc.height - top).max(0.0));
+    // Mise en page complète d'abord : elle donne la hauteur exacte et les liens hors écran.
+    let mut y = top + READER_PAD;
+    let title = r(col_x, y, col_w, text_height(&doc.title, 30.0, 38.0, col_w));
     if !doc.title.is_empty() {
-        let hh = text_height(&doc.title, 30.0, 38.0, col_w);
-        reader_text(
-            p,
-            col_x,
-            &mut y,
-            col_w,
-            hh,
-            &doc.title,
-            30.0,
-            38.0,
-            FontWeight::Bold,
-            pal.text_primary,
-            rc,
-            top,
-        );
-        y += 6.0;
+        y += title.height + 6.0;
     }
-    if let Some(b) = &doc.byline {
-        reader_text(
-            p,
-            col_x,
-            &mut y,
-            col_w,
-            20.0,
-            b,
-            13.0,
-            20.0,
-            FontWeight::Regular,
-            pal.text_muted,
-            rc,
-            top,
-        );
-        y += 14.0;
+    let byline = r(col_x, y, col_w, 20.0);
+    if doc.byline.is_some() {
+        y += byline.height + 14.0;
     }
+    let mut blocks = Vec::with_capacity(doc.blocks.len());
     for block in &doc.blocks {
-        draw_block(p, block, col_x, &mut y, col_w, rc, top);
+        let (rect, next_y) = reader_block_layout(block, col_x, y, col_w);
+        blocks.push((rect, block));
+        y = next_y;
     }
+    let content_h = y + READER_PAD - top;
+    let scroll = scroll.clamp(0.0, (content_h - view.height).max(0.0));
+    let scrolled = |rect: Rect| r(rect.x, rect.y - scroll, rect.width, rect.height);
+    out.record_page_scroll(
+        view,
+        content_h,
+        blocks.iter().filter_map(|(rect, block)| match block {
+            ReaderBlock::Link { href, .. } => Some(HitBox {
+                rect: scrolled(*rect),
+                action: UiAction::OpenUrl(href.clone()),
+            }),
+            _ => None,
+        }),
+    );
+
+    p.with_clip(view, |p| {
+        if !doc.title.is_empty() {
+            let bold = FontWeight::Bold;
+            let rect = scrolled(title);
+            reader_text(
+                p,
+                view,
+                rect,
+                &doc.title,
+                (30.0, 38.0),
+                bold,
+                pal.text_primary,
+            );
+        }
+        if let Some(b) = &doc.byline {
+            let regular = FontWeight::Regular;
+            let rect = scrolled(byline);
+            reader_text(p, view, rect, b, (13.0, 20.0), regular, pal.text_muted);
+        }
+        for (rect, block) in blocks {
+            draw_block(p, view, scrolled(rect), block);
+        }
+    });
 
     // Bandeau supérieur (dessiné en dernier : recouvre le contenu défilé).
     let banner = r(rc.x, rc.y, rc.width, READER_BANNER_H);
@@ -2227,8 +2680,18 @@ fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: R
         counted(doc.word_count, "mot", "mots"),
         format_bytes(doc.estimated_bytes as u64)
     );
+    let quit_label = if rc.width >= 420.0 {
+        "Quitter le Mode Lecture"
+    } else {
+        "Quitter"
+    };
     let btn_w = 164.0_f32.min((rc.width - 32.0).max(48.0) * 0.48);
-    let btn = r(rc.x + rc.width - 20.0 - btn_w, rc.y + 8.0, btn_w, 28.0);
+    let btn = r(
+        rc.x + rc.width - 20.0 - btn_w,
+        rc.y + 8.0,
+        btn_w,
+        ControlH::COMPACT,
+    );
     let info_w = (btn.x - (rc.x + 20.0) - 12.0).max(0.0);
     p.label(
         r(rc.x + 20.0, rc.y, info_w, READER_BANNER_H),
@@ -2236,12 +2699,7 @@ fn draw_reader(p: &mut Painter, doc: Option<&ReaderDocument>, scroll: f32, rc: R
         12.5,
         pal.text_secondary,
     );
-    small_button(
-        p,
-        btn,
-        "Quitter le Mode Lecture",
-        UiAction::ToggleReaderMode,
-    );
+    small_button(p, btn, quit_label, UiAction::ToggleReaderMode);
 }
 
 fn text_height(text: &str, size: f32, line_h: f32, width: f32) -> f32 {
@@ -2253,170 +2711,106 @@ fn text_height(text: &str, size: f32, line_h: f32, width: f32) -> f32 {
     lines as f32 * line_h
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Texte multiligne du Mode Lecture, ignoré hors de `view`.
 fn reader_text(
     p: &mut Painter,
-    x: f32,
-    y: &mut f32,
-    w: f32,
-    h: f32,
+    view: Rect,
+    rect: Rect,
     text: &str,
-    size: f32,
-    line_h: f32,
+    (size, line_h): (f32, f32),
     weight: FontWeight,
-    color: imagine_gpu::Color,
-    rc: Rect,
-    top: f32,
+    color: Color,
 ) {
-    if *y + h >= top && *y <= rc.y + rc.height {
-        p.list.push_text(
-            TextSpan::new(x, *y, w, h, text, size, color)
+    if rect.y + rect.height >= view.y && rect.y <= view.y + view.height {
+        p.push_text(
+            TextSpan::new(rect.x, rect.y, rect.width, rect.height, text, size, color)
                 .with_weight(weight)
                 .with_line_height(line_h)
                 .multiline(),
         );
     }
-    *y += h;
 }
 
-fn draw_block(
-    p: &mut Painter,
-    block: &ReaderBlock,
-    x: f32,
-    y: &mut f32,
-    w: f32,
-    rc: Rect,
-    top: f32,
-) {
-    let pal = p.pal;
+/// Corps et interligne d'un bloc de lecture.
+fn reader_type(block: &ReaderBlock) -> (f32, f32) {
     match block {
-        ReaderBlock::Heading { level, text } => {
-            let (size, lh) = match level {
-                1 => (26.0, 34.0),
-                2 => (22.0, 30.0),
-                _ => (18.0, 26.0),
-            };
-            *y += 12.0;
-            let h = text_height(text, size, lh, w);
-            reader_text(
-                p,
-                x,
-                y,
-                w,
-                h,
-                text,
-                size,
-                lh,
-                FontWeight::Bold,
-                pal.text_primary,
-                rc,
-                top,
-            );
-            *y += 6.0;
-        }
-        ReaderBlock::Paragraph(t) => {
-            let h = text_height(t, 15.0, 24.0, w);
-            reader_text(
-                p,
-                x,
-                y,
-                w,
-                h,
-                t,
-                15.0,
-                24.0,
-                FontWeight::Regular,
-                pal.text_primary,
-                rc,
-                top,
-            );
-            *y += 12.0;
-        }
-        ReaderBlock::Quote(t) => {
-            let h = text_height(t, 15.0, 24.0, w - 24.0);
-            if *y + h >= top && *y <= rc.y + rc.height {
-                p.quad(r(x, *y, 3.0, h), pal.accent, 1.5);
-            }
-            reader_text(
-                p,
-                x + 20.0,
-                y,
-                w - 24.0,
-                h,
-                t,
-                15.0,
-                24.0,
-                FontWeight::Regular,
-                pal.text_secondary,
-                rc,
-                top,
-            );
-            *y += 12.0;
-        }
-        ReaderBlock::CodeBlock(t) => {
-            let h = text_height(t, 13.0, 20.0, w - 24.0) + 20.0;
-            if *y + h >= top && *y <= rc.y + rc.height {
-                p.quad(r(x, *y, w, h), pal.surface_alt, 8.0);
-                p.list.push_text(
-                    TextSpan::new(
-                        x + 12.0,
-                        *y + 10.0,
-                        w - 24.0,
-                        h - 20.0,
-                        t,
-                        13.0,
-                        pal.text_primary,
-                    )
-                    .with_line_height(20.0)
-                    .multiline(),
-                );
-            }
-            *y += h + 12.0;
-        }
-        ReaderBlock::ListItem(t) => {
-            let h = text_height(t, 15.0, 24.0, w - 24.0);
-            if *y + h >= top && *y <= rc.y + rc.height {
-                p.quad(r(x + 6.0, *y + 10.0, 5.0, 5.0), pal.text_muted, 2.5);
-            }
-            reader_text(
-                p,
-                x + 24.0,
-                y,
-                w - 24.0,
-                h,
-                t,
-                15.0,
-                24.0,
-                FontWeight::Regular,
-                pal.text_primary,
-                rc,
-                top,
-            );
-            *y += 4.0;
-        }
+        ReaderBlock::Heading { level: 1, .. } => (26.0, 34.0),
+        ReaderBlock::Heading { level: 2, .. } => (22.0, 30.0),
+        ReaderBlock::Heading { .. } => (18.0, 26.0),
+        ReaderBlock::CodeBlock(_) => (13.0, 20.0),
+        _ => (15.0, 24.0),
+    }
+}
+
+/// Rectangle du texte (ou du cadre de code) d'un bloc posé en `y`, et position du bloc suivant.
+fn reader_block_layout(block: &ReaderBlock, x: f32, y: f32, w: f32) -> (Rect, f32) {
+    let (size, line_h) = reader_type(block);
+    let height = |text: &str, width: f32| text_height(text, size, line_h, width);
+    let (rect, gap) = match block {
+        ReaderBlock::Heading { text, .. } => (r(x, y + 12.0, w, height(text, w)), 6.0),
+        ReaderBlock::Paragraph(t) => (r(x, y, w, height(t, w)), 12.0),
+        ReaderBlock::Quote(t) => (r(x + 20.0, y, w - 24.0, height(t, w - 24.0)), 12.0),
+        ReaderBlock::CodeBlock(t) => (r(x, y, w, height(t, w - 24.0) + 20.0), 12.0),
+        ReaderBlock::ListItem(t) => (r(x + 24.0, y, w - 24.0, height(t, w - 24.0)), 4.0),
         ReaderBlock::Link { text, href } => {
             let label = if text.is_empty() { href } else { text };
-            let h = text_height(label, 15.0, 24.0, w);
-            if *y + h >= top && *y <= rc.y + rc.height {
-                p.hit(r(x, *y, w, h), UiAction::OpenUrl(href.clone()));
-            }
-            reader_text(
-                p,
-                x,
-                y,
-                w,
-                h,
-                label,
-                15.0,
-                24.0,
-                FontWeight::Medium,
-                pal.accent_bright,
-                rc,
-                top,
-            );
-            *y += 8.0;
+            (r(x, y, w, height(label, w)), 8.0)
         }
-    }
+    };
+    (rect, rect.y + rect.height + gap)
+}
+
+fn draw_block(p: &mut Painter, view: Rect, rect: Rect, block: &ReaderBlock) {
+    let pal = p.pal;
+    let mark = |p: &mut Painter, mark: Rect, color: Color, radius: f32| {
+        let visible = page_intersection(mark, view);
+        if visible.width > 0.0 && visible.height > 0.0 {
+            p.quad(visible, color, radius);
+        }
+    };
+    let (mut rect, mut weight, mut color) = (rect, FontWeight::Regular, pal.text_primary);
+    let text = match block {
+        ReaderBlock::Heading { text, .. } => {
+            weight = FontWeight::Bold;
+            text
+        }
+        ReaderBlock::Paragraph(t) => t,
+        ReaderBlock::Quote(t) => {
+            let bar = r(rect.x - 20.0, rect.y, 3.0, rect.height);
+            mark(p, bar, pal.accent, 1.5);
+            color = pal.text_secondary;
+            t
+        }
+        ReaderBlock::CodeBlock(t) => {
+            mark(p, rect, pal.surface_alt, 8.0);
+            rect = r(
+                rect.x + 12.0,
+                rect.y + 10.0,
+                rect.width - 24.0,
+                rect.height - 20.0,
+            );
+            t
+        }
+        ReaderBlock::ListItem(t) => {
+            let bullet = r(rect.x - 18.0, rect.y + 10.0, 5.0, 5.0);
+            mark(p, bullet, pal.text_muted, 2.5);
+            t
+        }
+        ReaderBlock::Link { text, href } => {
+            let hit = page_intersection(rect, view);
+            if hit.width > 0.0 && hit.height > 0.0 {
+                p.hit(hit, UiAction::OpenUrl(href.clone()));
+            }
+            weight = FontWeight::Medium;
+            color = pal.accent_text;
+            if text.is_empty() {
+                href
+            } else {
+                text
+            }
+        }
+    };
+    reader_text(p, view, rect, text, reader_type(block), weight, color);
 }
 
 #[cfg(test)]
@@ -2746,6 +3140,8 @@ mod mission_c_tests {
             path: "/Users/test/Downloads/archive-longue-2026.tar.gz".into(),
             status: DownloadStatus::InProgress,
             started_at_ms: 1,
+            received_bytes: 0,
+            total_bytes: 0,
         }];
         let df = render(
             &db,
@@ -2823,6 +3219,8 @@ mod mission_c_tests {
                     DownloadStatus::Completed
                 },
                 started_at_ms: 1,
+                received_bytes: 0,
+                total_bytes: 0,
             })
             .collect();
         let bms: Vec<Bookmark> = (1..=14)
@@ -2887,9 +3285,19 @@ mod mission_c_tests {
                             if !inside || t.text.trim().is_empty() {
                                 continue;
                             }
-                            if t.x + t.max_width > rc.x + rc.width + 1.0
-                                || (t.y + t.max_height > rc.y + rc.height + 1.0
-                                    && t.y < rc.y + rc.height)
+                            let (eff_x, eff_y, eff_r, eff_b) = match t.clip_rect {
+                                Some(c) => (
+                                    t.x.max(c[0]),
+                                    t.y.max(c[1]),
+                                    (t.x + t.max_width).min(c[0] + c[2]),
+                                    (t.y + t.max_height).min(c[1] + c[3]),
+                                ),
+                                None => (t.x, t.y, t.x + t.max_width, t.y + t.max_height),
+                            };
+                            if eff_r > eff_x
+                                && eff_b > eff_y
+                                && (eff_r > rc.x + rc.width + 1.0
+                                    || (eff_b > rc.y + rc.height + 1.0 && eff_y < rc.y + rc.height))
                             {
                                 report.push(format!(
                                     "{tag}: TEXTE DEBORDE {:?} x={} w={} y={} h={} rc={:?}",

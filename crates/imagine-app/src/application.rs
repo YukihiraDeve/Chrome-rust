@@ -13,8 +13,8 @@ use imagine_engine::{EngineEvent, Rect};
 use imagine_engine_webview::WebViewHub;
 use imagine_gpu::{GpuContext, GpuSurface, ImageId};
 use imagine_platform::{
-    configure_main_window, install_cursor_monitor, now_ms, prefers_reduced_transparency,
-    sample_memory, window_native_id, CursorMonitor, UrlDragOutcome,
+    configure_main_window, install_cursor_monitor, now_ms, prefers_reduced_motion,
+    prefers_reduced_transparency, sample_memory, window_native_id, CursorMonitor, UrlDragOutcome,
 };
 use imagine_search::OmniboxWorker;
 use imagine_storage::{SavedSession, SavedWindows, Storage};
@@ -540,10 +540,15 @@ impl App {
                 imagine_engine_webview::purge_memory_caches();
                 shared.memory = sample_memory();
                 if notify {
-                    WindowContext::new(&mut self.windows[index], shared).show_toast(match count {
-                        0 => "Aucun onglet à mettre en veille".into(),
-                        n => counted(n, "onglet mis en veille", "onglets mis en veille"),
-                    });
+                    let mut cx = WindowContext::new(&mut self.windows[index], shared);
+                    match count {
+                        0 => cx.show_toast("Aucun onglet à mettre en veille"),
+                        n => cx.show_success_toast(counted(
+                            n,
+                            "onglet mis en veille",
+                            "onglets mis en veille",
+                        )),
+                    }
                 }
             }
             WindowCommand::TogglePipDetach(tab) => {
@@ -556,7 +561,7 @@ impl App {
         tracing::warn!("{message} : {error}");
         let shared = self.shared.as_mut().expect("application initialisée");
         let win = &mut self.windows[index];
-        WindowContext::new(win, shared).show_toast(message);
+        WindowContext::new(win, shared).show_error_toast(message);
         win.window.request_redraw();
     }
 
@@ -1048,7 +1053,12 @@ impl App {
                 let mut cx = WindowContext::new(win, shared);
                 match result {
                     PageToolResult::Source { html, .. } => cx.show_page_source(&html),
-                    PageToolResult::Message { text, .. } => cx.show_toast(text),
+                    PageToolResult::Message {
+                        text,
+                        is_error: true,
+                        ..
+                    } => cx.show_error_toast(text),
+                    PageToolResult::Message { text, .. } => cx.show_success_toast(text),
                 }
             }
         }
@@ -1080,7 +1090,12 @@ impl App {
                 spawn_apply_and_relaunch,
             );
             if let (Some(message), Some(win)) = (toast, self.windows.last_mut()) {
-                WindowContext::new(win, shared).show_toast(message);
+                let mut cx = WindowContext::new(win, shared);
+                match &cx.shared.update_status {
+                    UpdateStatus::Error(_) => cx.show_error_toast(message),
+                    UpdateStatus::UpToDate => cx.show_success_toast(message),
+                    _ => cx.show_toast(message),
+                }
                 win.window.request_redraw();
             }
             if shared.quit {
@@ -1154,6 +1169,7 @@ impl App {
             let fresh_total = cfg!(target_os = "windows").then_some(memory.total_bytes);
             Self::run_memory_governor(shared, &mut self.windows, memory.pressure, fresh_total);
             for win in &mut self.windows {
+                win.dirty |= win.refresh_accessibility_preferences();
                 win.dirty |= win
                     .browser
                     .active_tab_meta()
@@ -1380,6 +1396,14 @@ impl App {
         if let Some(frame) = &win.last_frame {
             let area = BookmarkDropArea::new(frame, preview.surface);
             win.bookmark_anim_targets = bookmark_drag_offsets(area.rows, &preview, target);
+            if win.reduced_motion {
+                super::drag::advance_bookmark_offsets(
+                    &mut win.ui.bookmark_anim_offsets,
+                    &win.bookmark_anim_targets,
+                    0.0,
+                    true,
+                );
+            }
         }
         match target {
             Some(BookmarkDrop::Between(index)) => preview.target_index = Some(index),
@@ -1469,17 +1493,23 @@ impl App {
             .to_logical::<f32>(cx.win.window.scale_factor());
         let next = cx.build(true, size.width, size.height);
         let area = BookmarkDropArea::new(&next, surface);
-        cx.win.ui.bookmark_anim_offsets = area
-            .rows
-            .iter()
-            .filter_map(|(id, rect)| {
-                let &(x, y) = previous.get(id)?;
-                let offset = (x - rect.x, y - rect.y);
-                (offset.0.hypot(offset.1) >= 0.4).then_some((*id, offset))
-            })
-            .collect();
-        cx.win.ui.bookmark_anim_surface = Some(surface);
-        cx.win.bookmark_anim_tick = Some(Instant::now());
+        if cx.win.reduced_motion {
+            cx.win.ui.bookmark_anim_offsets.clear();
+            cx.win.ui.bookmark_anim_surface = None;
+            cx.win.bookmark_anim_tick = None;
+        } else {
+            cx.win.ui.bookmark_anim_offsets = area
+                .rows
+                .iter()
+                .filter_map(|(id, rect)| {
+                    let &(x, y) = previous.get(id)?;
+                    let offset = (x - rect.x, y - rect.y);
+                    (offset.0.hypot(offset.1) >= 0.4).then_some((*id, offset))
+                })
+                .collect();
+            cx.win.ui.bookmark_anim_surface = Some(surface);
+            cx.win.bookmark_anim_tick = Some(Instant::now());
+        }
         cx.win.dirty = true;
         cx.win.window.request_redraw();
     }
@@ -1842,7 +1872,8 @@ impl App {
                     .or_else(|| self.windows.len().checked_sub(1));
                 if let Some(index) = index {
                     let shared = self.shared.as_mut().expect("application initialisée");
-                    WindowContext::new(&mut self.windows[index], shared).show_toast("Page envoyée");
+                    WindowContext::new(&mut self.windows[index], shared)
+                        .show_success_toast("Page envoyée");
                 }
             }
             self.set_drag_visuals(None, None, None);
@@ -2298,6 +2329,8 @@ impl WinState {
             now,
             true,
         );
+        let reduced_motion = prefers_reduced_motion();
+        let motion_channels = super::MotionChannels::from_state(&browser, &ui);
         let mut win = Self {
             key,
             native_id,
@@ -2315,6 +2348,9 @@ impl WinState {
             browser,
             ui,
             compact,
+            reduced_motion,
+            motion: Default::default(),
+            motion_channels,
             pip_drag: None,
             dragging_opacity_slider: None,
             split_anim: Default::default(),
@@ -2329,6 +2365,7 @@ impl WinState {
             video_tabs: Default::default(),
             modifiers: Default::default(),
             cursor: (0.0, 0.0),
+            cursor_in_window: true,
             resize_edge_hover: false,
             title_bar_click: None,
             overlay_cursor: (0.0, 0.0),
@@ -2336,7 +2373,11 @@ impl WinState {
             last_frame: None,
             dirty: true,
             focus_chrome_pending: false,
-            load_started_at: None,
+            load_tracker: Default::default(),
+            focus_origin: None,
+            pending_focus_restore: None,
+            hover_tooltip_deadline: None,
+            hover_tooltip_action: None,
             overlay_failed: false,
             overlay_opaque: false,
             omnibox_request: None,

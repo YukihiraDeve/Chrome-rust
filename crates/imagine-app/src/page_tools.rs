@@ -13,27 +13,38 @@ pub(super) const RELEASES_URL: &str = "https://github.com/YukihiraDeve/Chrome-ru
 const PAGE_HTML: &str = "(document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '') + document.documentElement.outerHTML";
 
 pub(super) enum PageToolResult {
-    Source { window: u32, html: String },
-    Message { window: u32, text: String },
+    Source {
+        window: u32,
+        html: String,
+    },
+    Message {
+        window: u32,
+        text: String,
+        is_error: bool,
+    },
 }
 
 impl WindowContext<'_> {
     pub(super) fn run_page_tool(&mut self, action: UiAction) {
         let Some(view) = self.shared.tabs.active_webview(&self.win.browser) else {
-            self.show_toast("Ouvrez une page Web pour utiliser cet outil");
+            self.show_warning_toast("Ouvrez une page Web pour utiliser cet outil");
             return;
         };
         let window = self.win.key;
         let tx = self.shared.page_tools_tx.clone();
         let notify = move |result: io::Result<PathBuf>| {
-            let text = match result {
-                Ok(path) => format!("Fichier enregistré : {}", path.display()),
+            let (text, is_error) = match result {
+                Ok(path) => (format!("Fichier enregistré : {}", path.display()), false),
                 Err(e) => {
                     tracing::warn!("enregistrement : {e}");
-                    "Impossible d’enregistrer le fichier".into()
+                    ("Impossible d’enregistrer le fichier".into(), true)
                 }
             };
-            let _ = tx.send(PageToolResult::Message { window, text });
+            let _ = tx.send(PageToolResult::Message {
+                window,
+                text,
+                is_error,
+            });
         };
         let webview = view.native_view();
         let result = match action {
@@ -46,6 +57,7 @@ impl WindowContext<'_> {
                             let _ = tx.send(PageToolResult::Message {
                                 window,
                                 text: "Impossible de lire la page".into(),
+                                is_error: true,
                             });
                             return;
                         };
@@ -74,7 +86,7 @@ impl WindowContext<'_> {
         };
         if let Err(e) = result {
             tracing::warn!("outil de page : {e}");
-            self.show_toast("Impossible d’exécuter cet outil");
+            self.show_error_toast("Impossible d’exécuter cet outil");
         }
     }
 

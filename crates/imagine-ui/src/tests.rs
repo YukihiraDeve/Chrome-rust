@@ -516,7 +516,7 @@ fn fullscreen_clears_chrome_and_uses_the_entire_window() {
             username: String::new(),
             password: String::new(),
         }),
-        toast: Some("Message".into()),
+        toast: Some(crate::ToastMessage::info("Message")),
         ..UiState::default()
     };
     for inline_overlay in [true, false] {
@@ -2457,7 +2457,7 @@ fn settings_sections_expose_their_controls() {
                 .main_list
                 .texts
                 .iter()
-                .any(|t| t.text == "✓" && t.color == pal.accent));
+                .any(|t| t.text == "✓" && t.color == pal.accent_text));
         }
     }
 }
@@ -2699,7 +2699,7 @@ fn memory_page_eco_toggle_shows_current_mode() {
             "Mode Éco désactivé",
             pal.surface_alt,
             1.0,
-            pal.text_secondary,
+            pal.text_primary,
         ),
         (1, "Mode Éco activé", pal.accent, 0.0, pal.on_accent),
     ] {
@@ -2718,11 +2718,10 @@ fn memory_page_eco_toggle_shows_current_mode() {
         assert_eq!(f.hit_test_main(x, y), Some(UiAction::ToggleEcoMode));
         assert_eq!(eco.y, free.y);
         assert!(eco.x + eco.width < free.x);
-        assert!(f
-            .main_list
-            .texts
-            .iter()
-            .any(|t| t.text == label && t.x == eco.x && t.color == color));
+        assert!(f.main_list.texts.iter().any(|t| t.text == label
+            && t.x >= eco.x
+            && t.x + t.max_width <= eco.x + eco.width
+            && t.color == color));
         assert!(f
             .main_list
             .quads
@@ -3237,6 +3236,8 @@ fn new_internal_pages_render_and_empty_states() {
         path: "/tmp/f.zip".into(),
         status: DownloadStatus::InProgress,
         started_at_ms: 1,
+        received_bytes: 0,
+        total_bytes: 0,
     }];
     let data = PageData {
         history: &hist,
@@ -4114,7 +4115,7 @@ fn find_bar_renders_the_match_count_before_the_controls() {
     };
     for (results, label, color) in [
         ((2, 14), "2 / 14", pal.text_secondary),
-        ((0, 0), "0 / 0", pal.accent_bright),
+        ((0, 0), "0 / 0", pal.accent_text),
     ] {
         ui.find_results = Some(results);
         let f = frame_data(&b, &ui, false, PageData::default());
@@ -4287,7 +4288,7 @@ fn find_history_and_add_password_editing() {
 fn toast_is_drawn_in_overlay_layer() {
     let b = browser(LayoutMode::Horizontal);
     let ui = UiState {
-        toast: Some("Mot de passe copié".into()),
+        toast: Some(crate::ToastMessage::success("Mot de passe copié")),
         ..UiState::default()
     };
     let f = frame_data(&b, &ui, true, PageData::default());
@@ -4303,26 +4304,41 @@ fn google_export_toast_is_visible_below_the_native_webview() {
     let mut b = browser(LayoutMode::Horizontal);
     b.open_url_in_new_tab("https://passwords.google.com/options", 1);
     let message = "Exportez en CSV sur Google, puis cliquez sur Importer CSV";
+    let base_frame = build_frame(&RenderInput {
+        width: 1280.0,
+        height: 800.0,
+        ..test_input(&b, &UiState::default())
+    });
     let ui = UiState {
-        toast: Some(message.into()),
+        toast: Some(crate::ToastMessage::info(message)),
         ..UiState::default()
     };
     for (width, height) in [(240.0, 180.0), (1280.0, 800.0)] {
+        let base = build_frame(&RenderInput {
+            width,
+            height,
+            ..test_input(&b, &UiState::default())
+        });
         let f = build_frame(&RenderInput {
             width,
             height,
             ..test_input(&b, &ui)
         });
-        let toast = f
-            .main_list
-            .overlay_texts
+        assert_eq!(f.content_rect, base.content_rect);
+        let list = f.overlay_list.as_ref().expect("overlay toast pour WebView");
+        let toast = list
+            .texts
             .iter()
-            .find(|t| t.text == message)
+            .find(|t| t.text.contains("Exportez en CSV"))
             .unwrap();
-        assert!(toast.y >= f.content_rect.y + f.content_rect.height);
-        assert!(toast.y + toast.max_height <= height);
+        let rect = f.overlay_rect.unwrap();
+        let abs_y = rect.y + toast.y;
+        assert!(abs_y >= f.content_rect.y);
+        assert!(abs_y + toast.max_height <= f.content_rect.y + f.content_rect.height);
         assert_eq!(toast.single_line, width >= 450.0);
+        assert!(f.overlay_pointer_passthrough);
     }
+    let _ = base_frame;
 }
 
 #[test]
@@ -5856,7 +5872,7 @@ fn bookmark_popover_is_anchored_and_owns_its_editing_actions() {
     assert!(f.main_list.texts.iter().any(|t| t.text == "★"
         && t.color
             == ThemePalette::for_theme_and_accent(ResolvedTheme::Light, AccentColor::Purple)
-                .accent));
+                .accent_text));
     assert!(f
         .overlay_list
         .as_ref()
@@ -7101,7 +7117,7 @@ fn split_tab_groups_render_one_pill_and_keep_each_segment_clickable() {
             }));
             assert!(quads.iter().any(|q| {
                 q.width == 13.0
-                    && q.border_color == pal.accent
+                    && q.border_color == pal.accent_text
                     && q.x + q.width < first.x
                     && q.y > first.y
                     && q.y + q.height < first.y + first.height
@@ -8113,7 +8129,12 @@ fn split_panes_use_per_tab_reader_data_and_clip_native_content() {
     };
     let doc_c = ReaderDocument {
         title: "Second document".into(),
-        blocks: vec![ReaderBlock::Paragraph("Fin du second document".into())],
+        // Assez long pour pouvoir défiler de 48 px.
+        blocks: ["Fin du second document"]
+            .into_iter()
+            .chain(["Suite"; 40])
+            .map(|text| ReaderBlock::Paragraph(text.into()))
+            .collect(),
         ..doc_a.clone()
     };
     let ui = UiState::default();
@@ -10213,11 +10234,18 @@ mod extensions_ui {
             Some(UiAction::ConfirmExtensionInstall)
         );
 
-        let ok_span = narrow
-            .main_list
-            .overlay_texts
-            .iter()
-            .find(|t| (t.x - ok_rect.x).abs() < 0.5 && (t.max_width - ok_rect.width).abs() < 0.5)
+        fn span_in_btn(
+            spans: &[imagine_gpu::TextSpan],
+            rect: Rect,
+        ) -> Option<&imagine_gpu::TextSpan> {
+            spans.iter().find(|t| {
+                t.x >= rect.x - 0.5
+                    && t.x + t.max_width <= rect.x + rect.width + 0.5
+                    && t.y >= rect.y - 0.5
+                    && t.y + t.max_height <= rect.y + rect.height + 0.5
+            })
+        }
+        let ok_span = span_in_btn(&narrow.main_list.overlay_texts, ok_rect)
             .expect("libellé du bouton de confirmation à 200×420");
         assert!(
             ok_span.text.starts_with("Mettre") && ok_span.text.ends_with('…'),
@@ -10233,13 +10261,7 @@ mod extensions_ui {
             ok_rect.width
         );
 
-        let cancel_span = narrow
-            .main_list
-            .overlay_texts
-            .iter()
-            .find(|t| {
-                (t.x - cancel_rect.x).abs() < 0.5 && (t.max_width - cancel_rect.width).abs() < 0.5
-            })
+        let cancel_span = span_in_btn(&narrow.main_list.overlay_texts, cancel_rect)
             .expect("libellé du bouton d’annulation à 200×420");
         assert!(
             cancel_span.text.chars().count() as f32 * cancel_span.size * 0.56
@@ -10254,23 +10276,10 @@ mod extensions_ui {
         let normal_ok = find(&normal, &UiAction::ConfirmExtensionInstall);
         let normal_cancel = find(&normal, &UiAction::CancelExtensionInstall);
         assert!(!overlaps(normal_cancel, normal_ok));
-        let normal_ok_span = normal
-            .main_list
-            .overlay_texts
-            .iter()
-            .find(|t| {
-                (t.x - normal_ok.x).abs() < 0.5 && (t.max_width - normal_ok.width).abs() < 0.5
-            })
+        let normal_ok_span = span_in_btn(&normal.main_list.overlay_texts, normal_ok)
             .expect("libellé du bouton de confirmation à 700×520");
         assert_eq!(normal_ok_span.text, "Mettre à jour");
-        let normal_cancel_span = normal
-            .main_list
-            .overlay_texts
-            .iter()
-            .find(|t| {
-                (t.x - normal_cancel.x).abs() < 0.5
-                    && (t.max_width - normal_cancel.width).abs() < 0.5
-            })
+        let normal_cancel_span = span_in_btn(&normal.main_list.overlay_texts, normal_cancel)
             .expect("libellé du bouton d’annulation à 700×520");
         assert_eq!(normal_cancel_span.text, "Annuler");
     }
@@ -11003,7 +11012,10 @@ mod readable_labels {
         let narrow = at(&b, &ui, (480.0, 400.0));
         let texts = &narrow.main_list.texts;
         assert!(texts.iter().all(|t| t.text != "Moteur"));
-        let details = texts.iter().find(|t| t.text.contains(" · Actif")).unwrap();
+        let details = texts
+            .iter()
+            .find(|t| t.text.starts_with("Actif · ") && t.text.contains("Épinglé"))
+            .unwrap();
         assert!(!details.text.ends_with('…'), "{}", details.text);
         for h in &narrow.hit_boxes {
             if matches!(h.action, UiAction::TogglePinTab(_)) {
@@ -11033,5 +11045,1546 @@ mod readable_labels {
                 assert!((panel.x - right).abs() <= 1.0, "{} / {right}", panel.x);
             }
         }
+    }
+}
+
+mod ux2_lot2_tests {
+    use super::*;
+    use crate::layout::action_tooltip_label;
+    use crate::{ThemePalette, ToastTone};
+    use imagine_core::{DownloadItem, DownloadStatus};
+
+    fn at(b: &BrowserState, ui: &UiState, size: (f32, f32)) -> FrameOutput {
+        build_frame(&RenderInput {
+            width: size.0,
+            height: size.1,
+            inline_overlay: true,
+            ..test_input(b, ui)
+        })
+    }
+
+    #[test]
+    fn keyboard_global_focus_order_ring_and_modal_confinement() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab(InternalPage::Settings.url(), 1);
+
+        // Sans keyboard_focus_visible, aucun anneau de focus de 2 px en text_primary n'est dessiné.
+        let mut ui = UiState::default();
+        let plain = at(&b, &ui, (1280.0, 800.0));
+        let pal = ThemePalette::for_theme_accent_platform(
+            ResolvedTheme::Light,
+            b.settings.accent,
+            PlatformChrome::MacOs,
+        );
+        assert!(!plain
+            .main_list
+            .quads
+            .iter()
+            .chain(&plain.main_list.overlay_quads)
+            .any(|q| q.border_width == 2.0 && q.border_color == pal.text_primary));
+
+        let targets = plain.focusable_targets(&ui);
+        assert!(targets.len() >= 8);
+        // Toutes les cibles non interactives sont exclues.
+        assert!(targets
+            .iter()
+            .all(|h| h.action != UiAction::NoOp && h.action != UiAction::StartWindowDrag));
+        // Ordre de lecture haut -> bas, gauche -> droite (tolérance de rangée 10 px).
+        let row_cy = |rc: Rect| rc.y + rc.height * 0.5;
+        let mut row_anchor_cy = row_cy(targets[0].rect);
+        for pair in targets.windows(2) {
+            let a = pair[0].rect;
+            let c = pair[1].rect;
+            if row_cy(c) - row_anchor_cy > 10.0 {
+                assert!(
+                    row_cy(a) < row_cy(c),
+                    "ordre Y inversé: {:?} avant {:?}",
+                    pair[0].action,
+                    pair[1].action
+                );
+                row_anchor_cy = row_cy(c);
+            } else {
+                assert!(
+                    a.x <= c.x + 0.5,
+                    "ordre X inversé dans la même rangée: {:?} avant {:?}",
+                    pair[0].action,
+                    pair[1].action
+                );
+            }
+        }
+        // Coque + page interne présentes dans le parcours Tab global.
+        assert!(targets.iter().any(|h| h.action == UiAction::ToggleMenu));
+        assert!(targets
+            .iter()
+            .any(|h| h.action == UiAction::FocusSettingsSearch));
+
+        // Lorsque keyboard_focus_visible == true et focused_action est défini, l'anneau entoure
+        // la boîte exacte de l'élément focusé.
+        let target = targets
+            .iter()
+            .find(|h| h.action == UiAction::ToggleMenu)
+            .unwrap()
+            .clone();
+        ui.focused_action = Some(target.action.clone());
+        ui.keyboard_focus_visible = true;
+        let focused = at(&b, &ui, (1280.0, 800.0));
+        assert!(
+            focused.main_list.quads.iter().any(|q| {
+                q.border_width == 2.0
+                    && q.border_color == pal.text_primary
+                    && (q.x - (target.rect.x - 2.0)).abs() < 0.5
+                    && (q.y - (target.rect.y - 2.0)).abs() < 0.5
+                    && (q.width - (target.rect.width + 4.0)).abs() < 0.5
+            }),
+            "anneau focus_ring attendu sur ToggleMenu"
+        );
+
+        // Confinement du focus dans une modale (Ajout de mot de passe) et dans un popover.
+        b.navigate_active(InternalPage::Passwords.url(), 2);
+        ui.add_password_open = true;
+        let modal = at(&b, &ui, (1280.0, 800.0));
+        let modal_targets = modal.focusable_targets(&ui);
+        assert!(!modal_targets.is_empty());
+        assert!(modal_targets.iter().all(|h| matches!(
+            h.action,
+            UiAction::FocusAddPasswordField(_)
+                | UiAction::CancelAddPassword
+                | UiAction::SubmitAddPassword
+        )));
+
+        ui.add_password_open = false;
+        ui.split_popover_open = true;
+        let popover = at(&b, &ui, (1280.0, 800.0));
+        let pop_targets = popover.focusable_targets(&ui);
+        assert!(!pop_targets.is_empty());
+        assert!(pop_targets.iter().all(|h| matches!(
+            h.action,
+            UiAction::SetSplitLayout(_) | UiAction::ExitSplitView
+        )));
+    }
+
+    #[test]
+    fn action_tooltips_show_on_keyboard_focus_or_stationary_hover_and_hide_with_menus() {
+        for action in [
+            UiAction::GoBack,
+            UiAction::GoForward,
+            UiAction::Reload,
+            UiAction::StopLoading,
+            UiAction::GoHome,
+            UiAction::OpenBookmarkPopover,
+            UiAction::OpenInternalPage(InternalPage::Downloads),
+            UiAction::ToggleSplitPopover,
+            UiAction::ToggleReaderMode,
+            UiAction::TogglePip,
+            UiAction::ToggleMenu,
+            UiAction::NewTab,
+            UiAction::CloseTab(imagine_core::TabId(1)),
+            UiAction::TogglePinTab(imagine_core::TabId(1)),
+            UiAction::WindowMinimize,
+            UiAction::WindowMaximize,
+            UiAction::WindowClose,
+        ] {
+            assert!(
+                action_tooltip_label(&action).is_some(),
+                "infobulle manquante pour {action:?}"
+            );
+        }
+
+        let mut b = browser(LayoutMode::Horizontal);
+        let id = b.open_url_in_new_tab("https://exemple.test/", 1);
+        b.tabs.iter_mut().find(|t| t.id == id).unwrap().is_loading = false;
+        let expected_label = action_tooltip_label(&UiAction::Reload).unwrap();
+
+        // Immédiate au focus clavier.
+        let ui_focus = UiState {
+            focused_action: Some(UiAction::Reload),
+            keyboard_focus_visible: true,
+            ..UiState::default()
+        };
+        let f_focus = build_frame(&test_input(&b, &ui_focus));
+        let ov_focus = f_focus.overlay_list.as_ref().expect("overlay infobulle");
+        assert!(ov_focus.texts.iter().any(|t| t.text == expected_label));
+
+        // Au survol : masquée tant que hover_tooltip_visible == false, visible après 500 ms.
+        let mut ui_hover = UiState {
+            hovered_action: Some(UiAction::Reload),
+            hover_tooltip_visible: false,
+            ..UiState::default()
+        };
+        let f_hover_wait = build_frame(&test_input(&b, &ui_hover));
+        assert!(f_hover_wait.overlay_list.is_none());
+
+        ui_hover.hover_tooltip_visible = true;
+        let f_hover_show = build_frame(&test_input(&b, &ui_hover));
+        let ov_hover = f_hover_show
+            .overlay_list
+            .as_ref()
+            .expect("overlay infobulle");
+        assert!(ov_hover.texts.iter().any(|t| t.text == expected_label));
+
+        // Masquée immédiatement quand un menu ou dialogue s'ouvre.
+        ui_hover.menu_open = true;
+        let f_menu = build_frame(&test_input(&b, &ui_hover));
+        assert!(!f_menu
+            .overlay_list
+            .as_ref()
+            .is_some_and(|l| l.texts.iter().any(|t| t.text == expected_label)));
+    }
+
+    #[test]
+    fn toast_floats_top_centered_without_resizing_content_or_overlay_envelope() {
+        for layout in [
+            LayoutMode::Horizontal,
+            LayoutMode::Vertical,
+            LayoutMode::Compact,
+        ] {
+            let mut b = browser(layout);
+            b.open_url_in_new_tab("https://exemple.test/", 1);
+            let baseline = build_frame(&test_input(&b, &UiState::default()));
+
+            for (tone, symbol) in [
+                (ToastTone::Info, "i"),
+                (ToastTone::Success, "✓"),
+                (ToastTone::Warning, "!"),
+                (ToastTone::Error, "✕"),
+            ] {
+                let mut ui = UiState::default();
+                match tone {
+                    ToastTone::Info => ui.show_info_toast("Action enregistrée"),
+                    ToastTone::Success => ui.show_success_toast("Action réussie"),
+                    ToastTone::Warning => ui.show_warning_toast("Attention requise"),
+                    ToastTone::Error => ui.show_error_toast("Erreur survenue"),
+                }
+                ui.motion.toast = 0.0;
+                let f_start = build_frame(&test_input(&b, &ui));
+                ui.motion.toast = 1.0;
+                let f_end = build_frame(&test_input(&b, &ui));
+
+                // Aucun redimensionnement de content_rect ni de la hauteur WebView.
+                assert_eq!(
+                    f_end.content_rect, baseline.content_rect,
+                    "{layout:?} {tone:?}"
+                );
+                // Enveloppe overlay fixe pendant l'animation d'entrée.
+                assert_eq!(
+                    f_start.overlay_rect, f_end.overlay_rect,
+                    "{layout:?} {tone:?}"
+                );
+                assert!(f_end.overlay_pointer_passthrough);
+
+                let ov = f_end.overlay_list.as_ref().expect("overlay toast");
+                assert!(ov.texts.iter().any(|t| t.text == symbol), "{symbol}");
+                let msg = ov
+                    .texts
+                    .iter()
+                    .find(|t| {
+                        t.text.contains("Action")
+                            || t.text.contains("Attention")
+                            || t.text.contains("Erreur")
+                    })
+                    .expect("texte du toast");
+                let abs_y = f_end.overlay_rect.unwrap().y + msg.y;
+                assert!(
+                    abs_y <= f_end.content_rect.y + 120.0,
+                    "toast attendu en haut de content_rect ({abs_y} vs {})",
+                    f_end.content_rect.y
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_progress_bar_renders_with_alpha_and_hides_at_zero() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.test/", 1);
+
+        let f_idle = build_frame(&test_input(&b, &UiState::default()));
+        let ui_fade = UiState {
+            load_progress: 1.0,
+            load_progress_alpha: 0.4,
+            ..UiState::default()
+        };
+        let f_fade = build_frame(&test_input(&b, &ui_fade));
+        let pal = ThemePalette::for_theme_accent_platform(
+            ResolvedTheme::Light,
+            b.settings.accent,
+            PlatformChrome::MacOs,
+        );
+        let accent_bar_count = |f: &FrameOutput| {
+            f.main_list
+                .quads
+                .iter()
+                .filter(|q| {
+                    q.height <= 3.5
+                        && q.fill.r == pal.accent_bright.r
+                        && q.fill.g == pal.accent_bright.g
+                        && q.fill.b == pal.accent_bright.b
+                        && q.width > 10.0
+                })
+                .count()
+        };
+        assert!(accent_bar_count(&f_fade) > accent_bar_count(&f_idle));
+        assert!(f_fade.main_list.quads.iter().any(|q| {
+            q.height <= 3.5
+                && q.fill.r == pal.accent_bright.r
+                && (q.fill.a - pal.accent_bright.a * 0.4).abs() < 0.05
+        }));
+    }
+
+    #[test]
+    fn downloads_page_shows_progress_accent_multiline_error_and_wired_actions() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::Downloads.url(), 1);
+        let long_err =
+            "Le serveur distant a fermé la connexion de manière inattendue pendant le transfert complet du fichier";
+        let downloads = [
+            DownloadItem {
+                id: 10,
+                url: "https://exemple.test/a.zip".into(),
+                filename: "archive.zip".into(),
+                path: "/tmp/archive.zip".into(),
+                status: DownloadStatus::InProgress,
+                started_at_ms: 1,
+                received_bytes: 512,
+                total_bytes: 1024,
+            },
+            DownloadItem {
+                id: 11,
+                url: "https://exemple.test/b.pdf".into(),
+                filename: "doc.pdf".into(),
+                path: "/tmp/doc.pdf".into(),
+                status: DownloadStatus::Completed,
+                started_at_ms: 2,
+                received_bytes: 2048,
+                total_bytes: 2048,
+            },
+            DownloadItem {
+                id: 12,
+                url: "https://exemple.test/c.dmg".into(),
+                filename: "app.dmg".into(),
+                path: "/tmp/app.dmg".into(),
+                status: DownloadStatus::Failed(long_err.into()),
+                started_at_ms: 3,
+                received_bytes: 0,
+                total_bytes: 4096,
+            },
+        ];
+        let ui = UiState::default();
+        let f = build_frame(&RenderInput {
+            data: PageData {
+                downloads: &downloads,
+                ..PageData::default()
+            },
+            inline_overlay: true,
+            width: 1024.0,
+            height: 760.0,
+            ..test_input(&b, &ui)
+        });
+        let pal = ThemePalette::for_theme_accent_platform(
+            ResolvedTheme::Light,
+            b.settings.accent,
+            PlatformChrome::MacOs,
+        );
+
+        let in_prog = f
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text.contains("En cours") && t.text.contains("50 %"))
+            .expect("pourcentage et statut En cours attendus");
+        assert_eq!(in_prog.color, pal.accent_text);
+        assert_ne!(in_prog.color, pal.warning);
+
+        let completed = f
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text.contains("Terminé"))
+            .expect("statut Terminé");
+        assert_eq!(completed.color, pal.success);
+
+        let failed = f
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text.contains("Échec"))
+            .expect("statut Échec");
+        assert_eq!(failed.color, pal.danger);
+
+        let err_lines: String = f
+            .main_list
+            .texts
+            .iter()
+            .filter(|t| {
+                t.text.contains("serveur")
+                    || t.text.contains("transfert")
+                    || t.text.contains("connexion")
+            })
+            .map(|t| t.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            err_lines.len() > 24 && err_lines.contains("serveur"),
+            "erreur tronquée à 24 car.: {err_lines:?}"
+        );
+
+        let targets = f.focusable_targets(&ui);
+        for action in [
+            UiAction::OpenDownload(11),
+            UiAction::OpenDownloadFolder(11),
+            UiAction::RemoveDownload(11),
+            UiAction::RetryDownload(12),
+            UiAction::RemoveDownload(12),
+        ] {
+            assert!(
+                targets.iter().any(|h| h.action == action),
+                "action téléchargement non focusable/câblée : {action:?}"
+            );
+        }
+
+        // État vide Passwords propose l'action « Ajouter un mot de passe ».
+        let mut b_pw = browser(LayoutMode::Horizontal);
+        b_pw.navigate_active(InternalPage::Passwords.url(), 2);
+        let f_pw = at(&b_pw, &ui, (1024.0, 760.0));
+        assert!(f_pw
+            .main_list
+            .texts
+            .iter()
+            .any(|t| t.text == "Ajouter un mot de passe"));
+        assert!(f_pw
+            .focusable_targets(&ui)
+            .iter()
+            .any(|h| h.action == UiAction::OpenAddPassword));
+    }
+}
+
+// ───────────────────────────── LOT 3 — NON-RÉGRESSION GLOBALE UX2 ─────────────────────────────
+
+mod ux2_lot3_tests {
+    use super::*;
+    use crate::tokens::MaxWidth;
+
+    const BREAKPOINTS: [f32; 6] = [320.0, 480.0, 640.0, 1024.0, 1366.0, 1920.0];
+
+    fn seeded_data<'a>(
+        history: &'a [imagine_search::HistoryEntry],
+        bookmarks: &'a [Bookmark],
+        passwords: &'a [imagine_core::PasswordMeta],
+        downloads: &'a [imagine_core::DownloadItem],
+        browsers: &'a [imagine_core::DetectedBrowser],
+    ) -> PageData<'a> {
+        PageData {
+            history,
+            bookmarks,
+            passwords,
+            downloads,
+            detected_browsers: browsers,
+            os_vault_name: "Trousseau macOS",
+            ..PageData::default()
+        }
+    }
+
+    #[test]
+    fn responsive_matrix_across_all_6_breakpoints_and_centered_max_widths() {
+        let history: Vec<imagine_search::HistoryEntry> = (0..6_i64)
+            .map(|i| imagine_search::HistoryEntry {
+                id: i + 1,
+                url: format!("https://exemple-{i}.org/article"),
+                title: format!("Article d'exemple numéro {i}"),
+                visit_count: 1 + i as u32,
+                last_visited_ms: 1_700_000_000_000 + i as u64 * 60_000,
+            })
+            .collect();
+        let bookmarks: Vec<Bookmark> = (0..6_i64)
+            .map(|i| super::bookmark(i + 1, &format!("Favori {i}"), BOOKMARKS_BAR_FOLDER_ID))
+            .collect();
+        let passwords = vec![imagine_core::PasswordMeta {
+            id: 1,
+            origin: "https://compte.exemple.fr".into(),
+            username: "alice@exemple.fr".into(),
+            updated_at_ms: 1_700_000_000_000,
+        }];
+        let downloads = vec![imagine_core::DownloadItem {
+            id: 1,
+            filename: "imagine-archive.tar.gz".into(),
+            url: "https://download.exemple.org/imagine.tar.gz".into(),
+            total_bytes: 12 << 20,
+            received_bytes: 12 << 20,
+            status: imagine_core::DownloadStatus::Completed,
+            path: "/tmp/imagine-archive.tar.gz".into(),
+            started_at_ms: 1_700_000_000_000,
+        }];
+        let browsers = vec![imagine_core::DetectedBrowser {
+            source: imagine_core::BrowserSource::Chrome,
+            profile_name: "Default".into(),
+            has_bookmarks: true,
+            has_history: true,
+            history_path: None,
+            bookmarks_path: None,
+            note: None,
+        }];
+        let reader_doc = ReaderDocument {
+            url: "https://carnet.exemple.org/lecture".into(),
+            title: "Architecture d’un navigateur sobre en Rust".into(),
+            byline: Some("Rédaction Imagine · 4 min".into()),
+            blocks: vec![
+                ReaderBlock::Heading {
+                    level: 2,
+                    text: "Introduction".into(),
+                },
+                ReaderBlock::Paragraph(
+                    "Un moteur natif garde sa mémoire et sa géométrie prévisibles sur chaque point de rupture.".into(),
+                ),
+            ],
+            word_count: 16,
+            estimated_bytes: 512,
+        };
+        let data = seeded_data(&history, &bookmarks, &passwords, &downloads, &browsers);
+
+        for width in BREAKPOINTS {
+            let height = 800.0;
+            for page in [
+                InternalPage::NewTab,
+                InternalPage::Memory,
+                InternalPage::Settings,
+                InternalPage::History,
+                InternalPage::Bookmarks,
+                InternalPage::Passwords,
+                InternalPage::Downloads,
+                InternalPage::Extensions,
+                InternalPage::Import,
+            ] {
+                let mut b = browser(LayoutMode::Horizontal);
+                b.open_url_in_new_tab("https://site-un.example.org/", 1);
+                b.navigate_active(page.url(), 2);
+                let mut ui = UiState::default();
+                if page == InternalPage::Extensions {
+                    ui.extensions = vec![imagine_core::extensions::InstalledExtension {
+                        manifest: imagine_core::extensions::ExtensionManifest {
+                            id: "reader-helper".into(),
+                            name: "Assistant de lecture".into(),
+                            version: "1.0.0".into(),
+                            description: "Améliore la lisibilité.".into(),
+                            theme: None,
+                            accent: None,
+                            search: None,
+                            hide: Vec::new(),
+                        },
+                        enabled: true,
+                        catalog_sha256: None,
+                    }];
+                }
+                let f = build_frame(&RenderInput {
+                    width,
+                    height,
+                    inline_overlay: true,
+                    data,
+                    ..test_input(&b, &ui)
+                });
+                for t in &f.main_list.texts {
+                    assert!(
+                        t.x >= -0.5 && t.x + t.max_width <= width + 0.5,
+                        "{page:?} @ {width}px: texte hors largeur ({}, w={}): {:?}",
+                        t.x,
+                        t.max_width,
+                        t.text
+                    );
+                }
+                for hb in &f.hit_boxes {
+                    assert!(
+                        hb.rect.x >= -0.5 && hb.rect.x + hb.rect.width <= width + 0.5,
+                        "{page:?} @ {width}px: hit hors largeur {:?}: {:?}",
+                        hb.rect,
+                        hb.action
+                    );
+                }
+
+                if (width - 1920.0).abs() < 1.0 {
+                    let expected_max = match page {
+                        InternalPage::Settings | InternalPage::Import => MaxWidth::NARROW,
+                        InternalPage::History
+                        | InternalPage::Passwords
+                        | InternalPage::Downloads => MaxWidth::CONTENT,
+                        InternalPage::Bookmarks
+                        | InternalPage::Extensions
+                        | InternalPage::Memory => MaxWidth::WIDE,
+                        _ => MaxWidth::WIDE,
+                    };
+                    if page != InternalPage::NewTab {
+                        let page_quads: Vec<_> = f
+                            .main_list
+                            .quads
+                            .iter()
+                            .filter(|q| {
+                                q.y >= f.content_rect.y + 40.0
+                                    && q.width > 120.0
+                                    && q.width < width - 20.0
+                            })
+                            .collect();
+                        assert!(
+                            !page_quads.is_empty(),
+                            "{page:?} @ 1920 doit contenir des blocs de page"
+                        );
+                        for q in page_quads {
+                            assert!(
+                                q.width <= expected_max + 2.0,
+                                "{page:?} @ 1920 dépasse max width {expected_max}: w={}",
+                                q.width
+                            );
+                        }
+                    }
+                    if page == InternalPage::Settings {
+                        let card = f
+                            .main_list
+                            .quads
+                            .iter()
+                            .find(|q| {
+                                q.y >= f.content_rect.y + 40.0
+                                    && (q.width - MaxWidth::NARROW).abs() <= 2.0
+                            })
+                            .expect("colonne Paramètres à largeur MaxWidth::NARROW @ 1920");
+                        let view = crate::pages::split_page(f.content_rect, 0.0).1;
+                        let expected_x = view.x + (view.width - MaxWidth::NARROW) * 0.5;
+                        assert!(
+                            (card.x - expected_x).abs() <= 2.0,
+                            "Settings @ 1920 doit être centré dans view à {expected_x}, obtenu {}",
+                            card.x
+                        );
+                    }
+                }
+
+                if page == InternalPage::Memory {
+                    let ram_spans: Vec<_> = f
+                        .main_list
+                        .texts
+                        .iter()
+                        .filter(|t| {
+                            t.y >= f.content_rect.y + 120.0
+                                && t.align == TextAlign::Right
+                                && (t.text.ends_with(" o")
+                                    || t.text.ends_with(" Ko")
+                                    || t.text.ends_with(" Mo")
+                                    || t.text.ends_with(" Go"))
+                        })
+                        .collect();
+                    assert!(
+                        !ram_spans.is_empty(),
+                        "Colonne RAM alignée à droite manquante @ {width}px"
+                    );
+                    let right_edge = ram_spans[0].x + ram_spans[0].max_width;
+                    for s in &ram_spans {
+                        assert!(
+                            ((s.x + s.max_width) - right_edge).abs() <= 1.0,
+                            "RAM non aligné à droite @ {width}px: {ram_spans:?}"
+                        );
+                    }
+                }
+            }
+
+            // Mode Lecture
+            let mut b = browser(LayoutMode::Horizontal);
+            b.open_url_in_new_tab("https://carnet.exemple.org/lecture", 1);
+            b.switch_active_engine(imagine_core::EngineKind::Reader);
+            let f_reader = build_frame(&RenderInput {
+                width,
+                height,
+                reader_doc: Some(&reader_doc),
+                inline_overlay: true,
+                ..test_input(&b, &UiState::default())
+            });
+            for t in &f_reader.main_list.texts {
+                assert!(
+                    t.x >= -0.5 && t.x + t.max_width <= width + 0.5,
+                    "Reader @ {width}px déborde: {} ({:?})",
+                    t.text,
+                    t
+                );
+            }
+            if (width - 1920.0).abs() < 1.0 {
+                let title = f_reader
+                    .main_list
+                    .texts
+                    .iter()
+                    .find(|t| t.text.contains("Architecture"))
+                    .expect("titre Reader présent @ 1920");
+                assert!(title.max_width <= MaxWidth::CONTENT + 2.0);
+                assert!(title.x >= (width - MaxWidth::CONTENT) * 0.5 - 32.0);
+            }
+        }
+    }
+
+    #[test]
+    fn overlay_rect_is_invariant_during_entry_animations_and_closes_immediately() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.org/", 1);
+
+        // 1. MainMenu
+        let mut prev_rect = None;
+        let mut final_hit = None;
+        for progress in [1.0_f32, 0.75, 0.5, 0.25, 0.0] {
+            let mut ui = UiState {
+                menu_open: true,
+                ..UiState::default()
+            };
+            ui.motion.main_menu = progress;
+            let f = build_frame(&RenderInput {
+                inline_overlay: false,
+                ..test_input(&b, &ui)
+            });
+            let rect = f.overlay_rect.expect("overlay_rect menu présent");
+            if let Some(p) = prev_rect {
+                assert_eq!(rect, p, "overlay_rect MainMenu a varié à t={progress}");
+            }
+            prev_rect = Some(rect);
+            let new_tab = f
+                .overlay_hit_boxes
+                .iter()
+                .find(|h| h.action == UiAction::NewTab)
+                .expect("hit Nouvel onglet présent dès t=0")
+                .rect;
+            if let Some(fh) = final_hit {
+                assert_eq!(new_tab, fh, "hit-box menu a bougé à t={progress}");
+            }
+            final_hit = Some(new_tab);
+            let ol = f.overlay_list.as_ref().unwrap();
+            let panel = ol.quads.first().unwrap();
+            if progress == 0.0 {
+                assert_eq!(panel.fill.a, 0.0);
+            } else if progress == 1.0 {
+                assert!(panel.fill.a > 0.5);
+            }
+        }
+        // Fermeture immédiate du menu
+        let closed_menu = UiState {
+            menu_open: false,
+            ..UiState::default()
+        };
+        assert!(build_frame(&RenderInput {
+            inline_overlay: false,
+            ..test_input(&b, &closed_menu)
+        })
+        .overlay_rect
+        .is_none());
+
+        // 2. Omnibox (Horizontal & Vertical)
+        for layout in [LayoutMode::Horizontal, LayoutMode::Vertical] {
+            b.settings.layout = layout;
+            let mut omni_rect = None;
+            let mut omni_hit = None;
+            for progress in [1.0_f32, 0.5, 0.0] {
+                let mut ui = UiState {
+                    omnibox_open: true,
+                    omnibox_suggestions: vec![sugg("Rust", "https://rust-lang.org")],
+                    ..UiState::default()
+                };
+                ui.motion.omnibox = progress;
+                let f = build_frame(&RenderInput {
+                    inline_overlay: false,
+                    ..test_input(&b, &ui)
+                });
+                let rect = f.overlay_rect.expect("overlay_rect omnibox présent");
+                if let Some(p) = omni_rect {
+                    assert_eq!(
+                        rect, p,
+                        "overlay_rect Omnibox {layout:?} a varié à t={progress}"
+                    );
+                }
+                omni_rect = Some(rect);
+                let sg = f
+                    .overlay_hit_boxes
+                    .iter()
+                    .find(|h| h.action == UiAction::SelectSuggestion(0))
+                    .expect("hit suggestion présent dès t=0")
+                    .rect;
+                if let Some(fh) = omni_hit {
+                    assert_eq!(sg, fh, "hit-box omnibox a bougé à t={progress}");
+                }
+                omni_hit = Some(sg);
+            }
+        }
+        let closed_omni = UiState {
+            omnibox_open: false,
+            ..UiState::default()
+        };
+        assert!(build_frame(&RenderInput {
+            inline_overlay: false,
+            ..test_input(&b, &closed_omni)
+        })
+        .overlay_rect
+        .is_none());
+
+        // 3. Dialog
+        for opaque in [false, true] {
+            let mut dlg_rect = None;
+            let mut dlg_hit = None;
+            for progress in [1.0_f32, 0.5, 0.0] {
+                let mut ui = UiState {
+                    pending_confirmation: Some(crate::state::PendingConfirmation::ClearHistory),
+                    ..UiState::default()
+                };
+                ui.motion.dialog = progress;
+                let f = build_frame(&RenderInput {
+                    inline_overlay: false,
+                    overlay_opaque: opaque,
+                    ..test_input(&b, &ui)
+                });
+                let rect = f.overlay_rect.expect("overlay_rect Dialog présent");
+                if let Some(p) = dlg_rect {
+                    assert_eq!(rect, p, "overlay_rect Dialog opaque={opaque} a varié");
+                }
+                dlg_rect = Some(rect);
+                let ok = f
+                    .overlay_hit_boxes
+                    .iter()
+                    .find(|h| h.action == UiAction::ConfirmPendingAction)
+                    .expect("hit Confirmer présent dès t=0")
+                    .rect;
+                if let Some(fh) = dlg_hit {
+                    assert_eq!(ok, fh, "hit-box Dialog a bougé à t={progress}");
+                }
+                dlg_hit = Some(ok);
+            }
+        }
+    }
+
+    #[test]
+    fn windows_fluent2_window_controls_and_macos_hig_onboarding_actions() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.org/", 1);
+        for theme in [ResolvedTheme::Light, ResolvedTheme::Dark] {
+            let pal = ThemePalette::for_theme_accent_platform(
+                theme,
+                b.settings.accent,
+                PlatformChrome::Windows,
+            );
+            // Survol sur Fermer
+            let ui_close = UiState {
+                hovered_action: Some(UiAction::WindowClose),
+                ..UiState::default()
+            };
+            let f_close = build_frame(&RenderInput {
+                theme,
+                platform: PlatformChrome::Windows,
+                inline_overlay: true,
+                ..test_input(&b, &ui_close)
+            });
+            let min_rc = find(&f_close, &UiAction::WindowMinimize);
+            let max_rc = find(&f_close, &UiAction::WindowMaximize);
+            let close_rc = find(&f_close, &UiAction::WindowClose);
+            assert_eq!(min_rc.width, max_rc.width);
+            assert_eq!(max_rc.width, close_rc.width);
+            let close_bg = f_close
+                .main_list
+                .quads
+                .iter()
+                .find(|q| {
+                    (q.x - close_rc.x).abs() < 0.5
+                        && (q.y - close_rc.y).abs() < 0.5
+                        && (q.width - close_rc.width).abs() < 0.5
+                })
+                .expect("quad fond Fermer Windows");
+            assert_eq!(close_bg.corner_radius, 0.0);
+            assert_eq!(close_bg.fill, pal.close_hover_bg);
+            let close_fg = f_close
+                .main_list
+                .texts
+                .iter()
+                .find(|t| t.text == "×" && t.x >= close_rc.x && t.x < close_rc.x + close_rc.width)
+                .expect("icône Fermer Windows");
+            assert_eq!(close_fg.color, pal.on_close_hover);
+
+            // Survol sur Agrandir (rectangulaire, state_hover)
+            let ui_max = UiState {
+                hovered_action: Some(UiAction::WindowMaximize),
+                ..UiState::default()
+            };
+            let f_max = build_frame(&RenderInput {
+                theme,
+                platform: PlatformChrome::Windows,
+                inline_overlay: true,
+                ..test_input(&b, &ui_max)
+            });
+            let max_bg = f_max
+                .main_list
+                .quads
+                .iter()
+                .find(|q| {
+                    (q.x - max_rc.x).abs() < 0.5
+                        && (q.y - max_rc.y).abs() < 0.5
+                        && (q.width - max_rc.width).abs() < 0.5
+                })
+                .expect("quad fond Agrandir Windows");
+            assert_eq!(max_bg.corner_radius, 0.0);
+            assert_eq!(max_bg.fill, pal.state_hover);
+        }
+
+        // macOS ne dessine pas les contrôles Windows
+        let f_mac = frame(
+            &b,
+            &UiState::default(),
+            ResolvedTheme::Light,
+            PlatformChrome::MacOs,
+            true,
+            None,
+        );
+        assert!(!has(&f_mac, &UiAction::WindowClose));
+
+        // Onboarding HIG macOS vs Windows (étapes 1..4)
+        for step in [
+            crate::onboarding::OnboardingStep::Import,
+            crate::onboarding::OnboardingStep::Personalization,
+            crate::onboarding::OnboardingStep::SearchEngine,
+            crate::onboarding::OnboardingStep::FinalSettings,
+        ] {
+            let ob = crate::onboarding::OnboardingState {
+                step,
+                ..Default::default()
+            };
+            let ui = UiState {
+                onboarding: Some(ob),
+                ..UiState::default()
+            };
+            let f_mac = build_frame(&RenderInput {
+                width: 1280.0,
+                height: 800.0,
+                platform: PlatformChrome::MacOs,
+                inline_overlay: true,
+                ..test_input(&b, &ui)
+            });
+            let primary_mac = find(&f_mac, &step.primary_action());
+            let back_mac = find(&f_mac, &UiAction::OnboardingBack);
+            assert!(
+                primary_mac.y + primary_mac.height < 800.0 - 72.0,
+                "macOS HIG: {step:?} bouton collé en pied de fenêtre ({:?})",
+                primary_mac
+            );
+            assert!(
+                back_mac.y + back_mac.height < 800.0 - 72.0,
+                "macOS HIG: {step:?} Retour collé en pied de fenêtre ({:?})",
+                back_mac
+            );
+
+            let f_win = build_frame(&RenderInput {
+                width: 1280.0,
+                height: 800.0,
+                platform: PlatformChrome::Windows,
+                inline_overlay: true,
+                ..test_input(&b, &ui)
+            });
+            let primary_win = find(&f_win, &step.primary_action());
+            assert!(
+                primary_win.y >= 800.0 - 72.0,
+                "Windows: {step:?} attendu dans le footer ({:?})",
+                primary_win
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_scrolling_renders_partially_visible_rows_with_bounded_hits() {
+        // 1. Historique à demi-ligne défilée : ligne partielle rendue avec `clip_rect` et hit borné au viewport.
+        let history: Vec<imagine_search::HistoryEntry> = (0..24_i64)
+            .map(|i| imagine_search::HistoryEntry {
+                id: i + 1,
+                url: format!("https://page-{i}.exemple.org/"),
+                title: format!("Entrée d'historique {i}"),
+                visit_count: 1,
+                last_visited_ms: 1_700_000_000_000 + i as u64 * 1000,
+            })
+            .collect();
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::History.url(), 1);
+        let ui = UiState {
+            page_scroll_y: 14.0, // coupe au milieu du titre de la 1re ligne (step = 58)
+            ..UiState::default()
+        };
+        let f = build_frame(&RenderInput {
+            width: 800.0,
+            height: 460.0,
+            inline_overlay: true,
+            data: PageData {
+                history: &history,
+                ..PageData::default()
+            },
+            ..test_input(&b, &ui)
+        });
+        let row0_hit = find(&f, &UiAction::OpenUrl(history[0].url.clone()));
+        let row0_text = f
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text == "Entrée d'historique 0")
+            .expect("ligne partiellement visible conservée (zéro pop brutal)");
+        let clip = row0_text
+            .clip_rect
+            .expect("ligne partielle découpée via TextSpan::clip_rect");
+        let view_top = clip[1];
+        let view_bottom = f.content_rect.y + f.content_rect.height;
+        assert!(
+            row0_text.y < view_top,
+            "texte partiellement scrollé au-dessus du viewport"
+        );
+        assert!(
+            row0_hit.y >= view_top - 0.5 && row0_hit.y + row0_hit.height <= view_bottom + 0.5,
+            "hit-box {:?} non bornée au viewport scrollable ({view_top}..{view_bottom})",
+            row0_hit,
+        );
+        // Même garantie sur la dernière ligne partiellement visible en bas du viewport.
+        let last_visible_hit = f
+            .hit_boxes
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::OpenUrl(_)))
+            .max_by(|a, b| (a.rect.y + a.rect.height).total_cmp(&(b.rect.y + b.rect.height)))
+            .expect("ligne inférieure visible");
+        assert!(
+            last_visible_hit.rect.y + last_visible_hit.rect.height <= view_bottom + 0.5,
+            "hit-box inférieure déborde sous {view_bottom}: {:?}",
+            last_visible_hit.rect
+        );
+
+        // 2. Virtualisation 220 favoris toujours active + hit-boxes bornées.
+        let folders = vec![
+            BookmarkFolder {
+                id: BOOKMARKS_BAR_FOLDER_ID,
+                parent_id: None,
+                name: "Barre de favoris".into(),
+                created_at_ms: 0,
+            },
+            BookmarkFolder {
+                id: OTHER_BOOKMARKS_FOLDER_ID,
+                parent_id: None,
+                name: "Autres favoris".into(),
+                created_at_ms: 0,
+            },
+        ];
+        let bookmarks: Vec<Bookmark> = (1..=220_i64)
+            .map(|i| super::bookmark(i, &format!("Marque-page {i}"), BOOKMARKS_BAR_FOLDER_ID))
+            .collect();
+        b.navigate_active(InternalPage::Bookmarks.url(), 2);
+        let ui_bm = UiState {
+            bookmarks_selected_folder: BOOKMARKS_BAR_FOLDER_ID,
+            page_scroll_y: 430.0 + 18.0, // coupe au milieu d'une ligne virtualisée
+            ..UiState::default()
+        };
+        let f_bm = build_frame(&RenderInput {
+            width: 960.0,
+            height: 520.0,
+            inline_overlay: true,
+            data: PageData {
+                bookmarks: &bookmarks,
+                bookmark_folders: &folders,
+                ..PageData::default()
+            },
+            ..test_input(&b, &ui_bm)
+        });
+        let rendered_bm_hits = f_bm
+            .hit_boxes
+            .iter()
+            .filter(|h| matches!(h.action, UiAction::OpenBookmark { .. }))
+            .count();
+        assert!(
+            rendered_bm_hits > 0 && rendered_bm_hits <= 20,
+            "virtualisation 220 favoris attendue <= 20 lignes visibles, reçu {rendered_bm_hits}"
+        );
+        for t in f_bm
+            .main_list
+            .texts
+            .iter()
+            .filter(|t| t.text.starts_with("Marque-page "))
+        {
+            assert!(
+                t.clip_rect.is_some(),
+                "favori défilable {:?} doit porter clip_rect",
+                t.text
+            );
+        }
+    }
+
+    #[test]
+    fn find_password_tab_indicator_and_page_transition_respect_geometry_and_motion() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.open_url_in_new_tab("https://exemple.org/", 1);
+
+        // FindBar + PasswordBar : content_rect constant, seul le contenu interne fond à alpha = 0 -> 1.
+        let mut ui = UiState {
+            find_open: true,
+            find_query: "rust".into(),
+            pending_password: Some(crate::state::PendingPassword {
+                origin: "https://compte.test".into(),
+                username: "alice".into(),
+                password: "secret".into(),
+            }),
+            ..UiState::default()
+        };
+        ui.motion.find_bar = 1.0;
+        ui.motion.password_bar = 1.0;
+        let settled = build_frame(&RenderInput {
+            inline_overlay: true,
+            ..test_input(&b, &ui)
+        });
+        ui.motion.find_bar = 0.0;
+        ui.motion.password_bar = 0.0;
+        let started = build_frame(&RenderInput {
+            inline_overlay: true,
+            ..test_input(&b, &ui)
+        });
+        assert_eq!(settled.content_rect, started.content_rect);
+        let save_text = started
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text == "Enregistrer")
+            .expect("texte Enregistrer présent à t=0");
+        assert_eq!(save_text.color.a, 0.0);
+
+        // PageTransition sur page interne (Native) sans redimensionner content_rect.
+        b.navigate_active(InternalPage::History.url(), 2);
+        let mut ui_pt = UiState::default();
+        ui_pt.motion.page_transition = 0.0;
+        let pt0 = build_frame(&RenderInput {
+            inline_overlay: true,
+            ..test_input(&b, &ui_pt)
+        });
+        ui_pt.motion.page_transition = 1.0;
+        let pt1 = build_frame(&RenderInput {
+            inline_overlay: true,
+            ..test_input(&b, &ui_pt)
+        });
+        assert_eq!(pt0.content_rect, pt1.content_rect);
+        let t0 = pt0
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text == "Historique" && t.y >= pt0.content_rect.y)
+            .expect("titre Historique de la page à t=0");
+        let t1 = pt1
+            .main_list
+            .texts
+            .iter()
+            .find(|t| t.text == "Historique" && t.y >= pt1.content_rect.y)
+            .expect("titre Historique de la page à t=1");
+        assert_eq!(t0.color.a, 0.0);
+        assert!(t1.color.a > 0.9);
+        assert_eq!(t0.size, t1.size);
+    }
+}
+
+/// Contrat `page_*` de `FrameOutput` : borne de défilement, viewport et cibles hors écran.
+mod scroll_contract {
+    use imagine_core::{DownloadItem, DownloadStatus, PasswordMeta};
+    use imagine_search::HistoryEntry;
+
+    use super::*;
+    use crate::reveal_scroll;
+    use crate::state::HitBox;
+
+    #[derive(Default)]
+    struct LongPages {
+        history: Vec<HistoryEntry>,
+        passwords: Vec<PasswordMeta>,
+        downloads: Vec<DownloadItem>,
+        bookmarks: Vec<Bookmark>,
+        folders: Vec<BookmarkFolder>,
+    }
+
+    impl LongPages {
+        fn new() -> Self {
+            Self {
+                history: (1..=100_i64)
+                    .map(|id| HistoryEntry {
+                        id,
+                        url: format!("https://page-{id}.exemple.org/"),
+                        title: format!("Entrée {id}"),
+                        visit_count: 1,
+                        last_visited_ms: 1_700_000_000_000 + id as u64,
+                    })
+                    .collect(),
+                passwords: (1..=40)
+                    .map(|id| PasswordMeta {
+                        id,
+                        origin: format!("https://compte-{id}.exemple.org"),
+                        username: format!("alice-{id}"),
+                        updated_at_ms: 1,
+                    })
+                    .collect(),
+                downloads: (1..=40)
+                    .map(|id| DownloadItem {
+                        id,
+                        url: format!("https://fichiers.exemple.org/{id}"),
+                        filename: format!("archive-{id}.zip"),
+                        path: format!("/tmp/archive-{id}.zip"),
+                        status: match id % 3 {
+                            0 => DownloadStatus::InProgress,
+                            1 => DownloadStatus::Completed,
+                            _ => DownloadStatus::Failed("Connexion interrompue".into()),
+                        },
+                        started_at_ms: 1,
+                        received_bytes: 40,
+                        total_bytes: 100,
+                    })
+                    .collect(),
+                bookmarks: (10..=230)
+                    .map(|id| bookmark(id, &format!("Site {id}"), BOOKMARKS_BAR_FOLDER_ID))
+                    .collect(),
+                folders: (3..=9)
+                    .map(|id| folder(id, &format!("Dossier {id}"), BOOKMARKS_BAR_FOLDER_ID))
+                    .collect(),
+            }
+        }
+
+        fn data(&self) -> PageData<'_> {
+            PageData {
+                history: &self.history,
+                passwords: &self.passwords,
+                downloads: &self.downloads,
+                bookmarks: &self.bookmarks,
+                bookmark_folders: &self.folders,
+                ..PageData::default()
+            }
+        }
+
+        fn frame(
+            &self,
+            b: &BrowserState,
+            ui: &UiState,
+            (width, height): (f32, f32),
+        ) -> FrameOutput {
+            build_frame(&RenderInput {
+                width,
+                height,
+                inline_overlay: true,
+                data: self.data(),
+                ..test_input(b, ui)
+            })
+        }
+    }
+
+    fn bottom(rect: Rect) -> f32 {
+        rect.y + rect.height
+    }
+
+    fn assert_reading_order(targets: &[HitBox], context: &str) {
+        for pair in targets.windows(2) {
+            let cy = |hb: &HitBox| hb.rect.y + hb.rect.height / 2.0;
+            assert!(
+                cy(&pair[1]) >= cy(&pair[0]) - 10.0,
+                "{context} : {pair:?} hors ordre de lecture"
+            );
+        }
+    }
+
+    /// Vérifie le contrat en haut, au milieu et en bas d'une vue plus longue que la fenêtre.
+    fn assert_contract(context: &str, frame_at: impl Fn(f32) -> FrameOutput) {
+        let top = frame_at(0.0);
+        let view = top.page_scroll_viewport.expect(context);
+        let max = top.page_max_scroll_y;
+        assert!(max > 0.0, "{context} : contenu long mais aucune borne");
+        assert!(
+            top.page_focus_targets
+                .iter()
+                .any(|t| t.rect.y >= bottom(view)),
+            "{context} : aucune cible sous l'écran"
+        );
+        for scroll in [0.0, (max / 2.0).round(), max, f32::MAX] {
+            let f = frame_at(scroll);
+            let context = format!("{context}, défilement {scroll}");
+            let applied = scroll.min(max);
+            assert_eq!(f.page_max_scroll_y, max, "{context}");
+            assert_eq!(f.page_scroll_viewport, Some(view), "{context}");
+            assert_reading_order(&f.page_focus_targets, &context);
+            assert_eq!(
+                f.page_focus_targets.len(),
+                top.page_focus_targets.len(),
+                "{context}"
+            );
+            for (target, origin) in f.page_focus_targets.iter().zip(&top.page_focus_targets) {
+                assert_eq!(target.action, origin.action, "{context}");
+                assert!(target.action.is_focusable(), "{context}");
+                assert!(
+                    (target.rect.y + applied - origin.rect.y).abs() < 0.1
+                        && (target.rect.height - origin.rect.height).abs() < 0.1,
+                    "{context} : {target:?} devrait suivre {origin:?} sans découpe"
+                );
+                let hits: Vec<_> = f
+                    .hit_boxes
+                    .iter()
+                    .filter(|h| {
+                        // Hors barre d'outils et navigation latérale, qui partagent des commandes.
+                        h.action == target.action
+                            && h.rect.y >= f.content_rect.y
+                            && h.rect.x + h.rect.width > view.x
+                    })
+                    .collect();
+                assert!(
+                    hits.iter()
+                        .all(|h| h.rect.y >= view.y - 0.1 && bottom(h.rect) <= bottom(view) + 0.1),
+                    "{context} : clic hors du viewport pour {target:?}"
+                );
+                let on_screen =
+                    target.rect.y < bottom(view) - 0.1 && bottom(target.rect) > view.y + 0.1;
+                // Une recherche peut montrer deux fois la même commande : seul compte ce rectangle.
+                let clickable = hits.iter().any(|h| {
+                    let shared = crate::pages::page_intersection(h.rect, target.rect);
+                    shared.width > 0.0 && shared.height > 0.0
+                });
+                assert_eq!(clickable, on_screen, "{context} : {target:?}");
+            }
+        }
+        let end = frame_at(max);
+        let last = end.page_focus_targets.last().unwrap();
+        assert!(
+            bottom(last.rect) <= bottom(view) + 0.1,
+            "{context} : la dernière cible reste inatteignable à la borne"
+        );
+    }
+
+    #[test]
+    fn every_scrollable_page_exposes_its_bound_and_off_screen_targets() {
+        let pages = LongPages::new();
+        for size in [(480.0, 400.0), (800.0, 460.0), (1280.0, 800.0)] {
+            for page in [
+                InternalPage::History,
+                InternalPage::Passwords,
+                InternalPage::Downloads,
+                InternalPage::Bookmarks,
+                InternalPage::Settings,
+                InternalPage::Memory,
+                InternalPage::Import,
+            ] {
+                if page == InternalPage::Import && size.1 > 500.0 {
+                    continue; // La page tient entièrement dans une grande fenêtre.
+                }
+                let mut b = browser(LayoutMode::Horizontal);
+                if page == InternalPage::Memory {
+                    for i in 0..30 {
+                        b.open_url_in_new_tab(&format!("https://site-{i}.exemple.org"), 1);
+                    }
+                }
+                b.navigate_active(page.url(), 2);
+                assert_contract(&format!("{page:?} en {size:?}"), |scroll| {
+                    let ui = UiState {
+                        page_scroll_y: scroll,
+                        // Une recherche large affiche toutes les rubriques des Paramètres.
+                        settings_search: "e".into(),
+                        ..UiState::default()
+                    };
+                    pages.frame(&b, &ui, size)
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn reader_mode_exposes_its_bound_and_every_link() {
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active("https://carnet.example.org", 1);
+        let id = b.active_tab.unwrap();
+        b.tabs.iter_mut().find(|t| t.id == id).unwrap().engine = EngineKind::Reader;
+        let link = |i: usize| ReaderBlock::Link {
+            text: format!("Lien {i}"),
+            href: format!("https://carnet.example.org/{i}"),
+        };
+        let doc = ReaderDocument {
+            title: "Un long article".into(),
+            url: "https://carnet.example.org".into(),
+            byline: Some("Alice".into()),
+            blocks: (0..40)
+                .flat_map(|i| {
+                    [
+                        ReaderBlock::Heading {
+                            level: 2,
+                            text: format!("Partie {i}"),
+                        },
+                        ReaderBlock::Quote("Une citation un peu longue. ".repeat(8)),
+                        ReaderBlock::ListItem("Un point".into()),
+                        ReaderBlock::CodeBlock("let x = 1;\nlet y = 2;".into()),
+                        ReaderBlock::Paragraph("Du texte courant. ".repeat(20)),
+                        link(i),
+                    ]
+                })
+                .collect(),
+            word_count: 4_000,
+            estimated_bytes: 32_000,
+        };
+        assert_contract("Mode Lecture", |scroll| {
+            let ui = UiState {
+                reader_scroll_y: scroll,
+                ..UiState::default()
+            };
+            let f = build_frame(&RenderInput {
+                reader_doc: Some(&doc),
+                inline_overlay: true,
+                ..test_input(&b, &ui)
+            });
+            assert_eq!(f.page_focus_targets.len(), 40);
+            f
+        });
+    }
+
+    #[test]
+    fn customize_panel_has_its_own_contract_and_leaves_the_page_one_alone() {
+        let pages = LongPages::new();
+        let size = (1280.0, 460.0);
+        let mut b = browser(LayoutMode::Horizontal);
+        let ui_at = |scroll| UiState {
+            customize_open: true,
+            customize_scroll_y: scroll,
+            ..UiState::default()
+        };
+        // Page Web : le panneau est la seule vue défilable.
+        b.navigate_active("https://example.org", 1);
+        assert_contract("Personnaliser", |scroll| {
+            let f = pages.frame(&b, &ui_at(scroll), size);
+            assert_eq!(f.customize_max_scroll_y, f.page_max_scroll_y);
+            assert_eq!(f.customize_scroll_viewport, f.page_scroll_viewport);
+            f
+        });
+        // À côté d'une page défilable, chacun garde le sien.
+        b.navigate_active(InternalPage::History.url(), 2);
+        let f = pages.frame(&b, &ui_at(0.0), size);
+        assert!(f.customize_max_scroll_y > 0.0 && f.page_max_scroll_y > 0.0);
+        assert_ne!(f.customize_scroll_viewport, f.page_scroll_viewport);
+        assert!(f.page_focus_targets.iter().all(|t| !f
+            .customize_focus_targets
+            .iter()
+            .any(|c| c.action == t.action)));
+    }
+
+    #[test]
+    fn long_bookmark_lists_keep_every_target_without_drawing_hidden_rows() {
+        let pages = LongPages::new();
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::Bookmarks.url(), 1);
+        let f = pages.frame(&b, &UiState::default(), (1280.0, 800.0));
+        let rows = |boxes: &[HitBox]| {
+            boxes
+                .iter()
+                .filter(|h| matches!(h.action, UiAction::OpenBookmark { .. }))
+                .count()
+        };
+        assert_eq!(rows(&f.page_focus_targets), pages.bookmarks.len());
+        let visible = rows(&f.hit_boxes);
+        assert!((1..=20).contains(&visible), "{visible} lignes cliquables");
+        let drawn = f
+            .main_list
+            .texts
+            .iter()
+            .filter(|t| t.text.starts_with("Site "))
+            .count();
+        assert!(drawn <= 2 * visible, "{drawn} titres pour {visible} lignes");
+        assert!(f.main_list.quads.len() < 400);
+    }
+
+    #[test]
+    fn only_the_active_pane_and_an_unconfined_focus_feed_the_page_contract() {
+        let pages = LongPages::new();
+        let mut b = browser(LayoutMode::Horizontal);
+        let (_, tabs) = open_split_tabs(&mut b, SplitLayout::TwoColumns);
+        for (id, page) in [
+            (tabs[0], InternalPage::History),
+            (tabs[1], InternalPage::Downloads),
+        ] {
+            let tab = b.tabs.iter_mut().find(|t| t.id == id).unwrap();
+            tab.engine = EngineKind::Native;
+            tab.url = page.url().to_string();
+        }
+        for pane in 0..2 {
+            b.activate_split_pane(tabs[pane], 3);
+            let f = pages.frame(&b, &UiState::default(), (1280.0, 800.0));
+            let view = f.page_scroll_viewport.unwrap();
+            assert!(contains(&f.pane_rects[pane].1, view.x + 1.0, view.y + 1.0));
+            let from_history = f
+                .page_focus_targets
+                .iter()
+                .any(|t| matches!(t.action, UiAction::DeleteHistoryEntry(_)));
+            assert_eq!(from_history, pane == 0);
+        }
+
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::Passwords.url(), 1);
+        let mut ui = UiState {
+            add_password_open: true,
+            ..UiState::default()
+        };
+        ui.motion.dialog = 1.0;
+        let f = pages.frame(&b, &ui, (1280.0, 800.0));
+        assert!(f.page_focus_targets.is_empty(), "liste sous une modale");
+        assert!(f.page_max_scroll_y > 0.0);
+    }
+
+    #[test]
+    fn keyboard_targets_reach_every_row_once_scrolled_into_view() {
+        let pages = LongPages::new();
+        let mut b = browser(LayoutMode::Horizontal);
+        b.navigate_active(InternalPage::History.url(), 1);
+        let mut ui = UiState::default();
+        let size = (800.0, 460.0);
+        let first = pages.frame(&b, &ui, size);
+        let order = first.keyboard_targets(&ui);
+        let at = |action: &UiAction| order.iter().position(|t| t.action == *action);
+        // Commandes fixes de la page, puis toute la liste d'un seul tenant.
+        let start = at(&UiAction::OpenUrl(pages.history[0].url.clone())).unwrap();
+        assert!(at(&UiAction::FocusHistorySearch).unwrap() < start);
+        assert_eq!(
+            order[start..start + 200]
+                .iter()
+                .map(|t| &t.action)
+                .collect::<Vec<_>>(),
+            first
+                .page_focus_targets
+                .iter()
+                .map(|t| &t.action)
+                .collect::<Vec<_>>()
+        );
+        for step in (0..200).chain((0..200).rev()) {
+            let action = &order[start + step].action;
+            let f = pages.frame(&b, &ui, size);
+            let target = f
+                .page_focus_targets
+                .iter()
+                .find(|t| t.action == *action)
+                .unwrap();
+            let view = f.page_scroll_viewport.unwrap();
+            ui.page_scroll_y =
+                reveal_scroll(view, target.rect, ui.page_scroll_y, f.page_max_scroll_y);
+            let f = pages.frame(&b, &ui, size);
+            let hit = f.hit_boxes.iter().find(|h| h.action == *action).unwrap();
+            assert!(
+                (hit.rect.height - target.rect.height).abs() < 0.1,
+                "{hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_scroll_moves_only_as_far_as_needed() {
+        let view = r(0.0, 100.0, 400.0, 200.0);
+        // Déjà visible : rien ne bouge.
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 150.0, 80.0, 40.0), 30.0, 500.0),
+            30.0
+        );
+        // Sous l'écran, au-dessus, puis borné aux deux extrémités.
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 300.0, 80.0, 40.0), 30.0, 500.0),
+            78.0
+        );
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 60.0, 80.0, 40.0), 90.0, 500.0),
+            42.0
+        );
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 900.0, 80.0, 40.0), 30.0, 500.0),
+            500.0
+        );
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 60.0, 80.0, 40.0), 30.0, 500.0),
+            0.0
+        );
+        // Plus haute que la zone : son début d'abord.
+        assert_eq!(
+            reveal_scroll(view, r(0.0, 140.0, 80.0, 300.0), 0.0, 500.0),
+            40.0
+        );
     }
 }

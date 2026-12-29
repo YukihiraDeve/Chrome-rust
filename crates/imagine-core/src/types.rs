@@ -661,6 +661,7 @@ pub enum DownloadStatus {
     InProgress,
     Completed,
     Failed(String),
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -671,6 +672,23 @@ pub struct DownloadItem {
     pub path: String,
     pub status: DownloadStatus,
     pub started_at_ms: u64,
+    #[serde(default)]
+    pub received_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+}
+
+impl DownloadItem {
+    /// Progression dans `[0.0, 1.0]` lorsque `total_bytes > 0`.
+    pub fn progress(&self) -> Option<f32> {
+        (self.total_bytes > 0)
+            .then(|| (self.received_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0))
+    }
+
+    /// Pourcentage entier (`0..=100`) lorsque `total_bytes > 0`.
+    pub fn progress_pct(&self) -> Option<u8> {
+        self.progress().map(|p| (p * 100.0).round() as u8)
+    }
 }
 
 #[cfg(test)]

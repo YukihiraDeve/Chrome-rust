@@ -9,18 +9,20 @@
 //! - si la fenêtre ne permet pas de lire le message, seule l'annulation est proposée.
 
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+use imagine_gpu::{FontWeight, Quad, TextAlign};
 
+use crate::components::{self, ButtonSize, ButtonVariant, ControlState};
 use crate::draw::{char_em, counted, r, safe_text_width, truncate, Painter};
 use crate::pages::{accent_button, small_button, text_field, FieldFocus};
 use crate::state::{PendingConfirmation, UiAction};
+use crate::tokens::{ControlH, Radius, Space, TypeScale};
 
 /// Hauteur d'une ligne de texte secondaire.
 pub(crate) const LINE_H: f32 = 16.0;
 /// Hauteur d'une ligne de message.
 const BODY_LINE_H: f32 = 18.0;
 const TITLE_H: f32 = 28.0;
-pub(crate) const BTN_H: f32 = 34.0;
+pub(crate) const BTN_H: f32 = ControlH::STANDARD;
 const BTN_GAP: f32 = 8.0;
 const BTN_MAX_W: f32 = 130.0;
 const CARD_RADIUS: f32 = 14.0;
@@ -119,11 +121,22 @@ pub(crate) fn padding(area: Rect) -> f32 {
     }
 }
 
-/// Voile sur `area` ; un clic en dehors de la carte déclenche `dismiss`.
-pub(crate) fn scrim(p: &mut Painter, area: Rect, radius: f32, dismiss: UiAction) {
+/// Voile sur `area` avec opacité modulée ; un clic en dehors de la carte déclenche `dismiss`.
+pub(crate) fn scrim_alpha(p: &mut Painter, area: Rect, radius: f32, alpha: f32, dismiss: UiAction) {
     let fill = p.pal.scrim;
-    p.quad(area, fill, radius);
+    p.quad(
+        area,
+        fill.with_alpha(fill.a * alpha.clamp(0.0, 1.0)),
+        radius,
+    );
     p.hit(area, dismiss);
+}
+
+/// Décalage vertical d'entrée d'une modale (+8 px → 0 px, arrondi au pixel physique et borné au viewport).
+pub(crate) fn modal_slide_y(viewport: Rect, card: Rect, progress: f32) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    let max_down = (viewport.y + viewport.height - card.y - card.height).max(0.0);
+    ((1.0 - t) * 8.0).round().min(max_down)
 }
 
 pub(crate) fn card(p: &mut Painter, card: Rect) {
@@ -173,33 +186,40 @@ pub(crate) enum Tone {
     Danger,
 }
 
-/// Bouton plein qui valide une action destructive.
+/// Bouton plein qui valide une action destructive (délègue au composant unifié `Danger`).
 pub(crate) fn danger_fill_button(p: &mut Painter, rc: Rect, label: &str, action: UiAction) {
-    let pal = p.pal;
-    let fill = if p.is_hovered(&action) {
-        pal.danger_bg_hover
+    let size = if rc.height <= ControlH::COMPACT + 2.0 {
+        ButtonSize::Compact
     } else {
-        pal.danger_bg
+        ButtonSize::Standard
     };
-    p.quad(rc, fill, 8.0);
-    p.centered(rc, label, 12.5, pal.on_danger, FontWeight::SemiBold);
-    p.hit(rc, action);
+    let state = ControlState {
+        hovered: p.is_hovered(&action),
+        pressed: p.is_pressed(&action),
+        focused: false,
+        keyboard_focus_visible: false,
+        disabled: false,
+    };
+    let aligned = r(
+        rc.x,
+        rc.y + (rc.height - size.height()) * 0.5,
+        rc.width,
+        size.height(),
+    );
+    components::button(
+        p,
+        aligned,
+        label,
+        ButtonVariant::Danger,
+        size,
+        state,
+        Some(action),
+    );
 }
 
-/// Cercle de focus clavier, à l'extérieur du bouton pour rester visible sur tous les fonds.
+/// Cercle de focus clavier unifié (`components::focus_ring`), à l'extérieur du bouton.
 fn focus_ring(p: &mut Painter, rc: Rect) {
-    let color = p.pal.text_primary;
-    p.push_quad(
-        Quad::rounded(
-            rc.x - 3.0,
-            rc.y - 3.0,
-            rc.width + 6.0,
-            rc.height + 6.0,
-            Color::TRANSPARENT,
-            11.0,
-        )
-        .with_border(color, 1.5),
-    );
+    components::focus_ring(p, rc, Radius::SM, true);
 }
 
 /// Pied d'une boîte de dialogue. `confirm_focused` désigne le bouton visé par Entrée ;
@@ -214,12 +234,25 @@ pub(crate) fn buttons(
     confirm_focused: Option<bool>,
 ) {
     let bw = ((card.width - 2.0 * pad - BTN_GAP) / 2.0).clamp(40.0, BTN_MAX_W);
-    let by = card.y + card.height - pad - BTN_H;
-    let ok_rect = r(card.x + card.width - pad - bw, by, bw, BTN_H);
-    let cancel_rect = r(ok_rect.x - BTN_GAP - bw, by, bw, BTN_H);
-    let label_w = (bw - 10.0).max(8.0);
-    small_button(p, cancel_rect, &fit_text("Annuler", label_w, 12.0), cancel);
-    let ok_label = fit_text(ok.0, label_w, 12.5);
+    let compact = bw < 96.0;
+    let bh = if compact { ControlH::COMPACT } else { BTN_H };
+    let by = card.y + card.height - pad - BTN_H + (BTN_H - bh) * 0.5;
+    let ok_rect = r(card.x + card.width - pad - bw, by, bw, bh);
+    let cancel_rect = r(ok_rect.x - BTN_GAP - bw, by, bw, bh);
+    let label_pad = if compact { Space::SM } else { Space::MD }.min(bw * 0.25);
+    let label_w = (bw - 2.0 * label_pad).max(8.0);
+    let font_size = if compact {
+        TypeScale::CHROME.size
+    } else {
+        TypeScale::BODY.size
+    };
+    small_button(
+        p,
+        cancel_rect,
+        &fit_text("Annuler", label_w, font_size),
+        cancel,
+    );
+    let ok_label = fit_text(ok.0, label_w, font_size);
     match tone {
         Tone::Accent => accent_button(p, ok_rect, &ok_label, ok.1),
         Tone::Danger => danger_fill_button(p, ok_rect, &ok_label, ok.1),
@@ -238,13 +271,18 @@ pub(crate) fn too_small(p: &mut Painter, rc: Rect, message: &str, cancel: UiActi
     let pal = p.pal;
     let pad = 8.0;
     let avail_h = (rc.height - 16.0).max(60.0);
-    let btn_h = if avail_h < 140.0 { 28.0 } else { BTN_H };
+    let btn_h = if avail_h < 140.0 {
+        ControlH::COMPACT
+    } else {
+        BTN_H
+    };
     let width = rc.width.clamp(40.0, 520.0);
     let iw = (width - 2.0 * pad).max(8.0);
     let max_lines = (((avail_h - 2.0 * pad - btn_h - 6.0) / LINE_H)
         .floor()
         .max(1.0)) as usize;
-    let lines = clamp_lines(wrap_text(message, iw, 11.5), max_lines);
+    let font_size = TypeScale::CAPTION.size;
+    let lines = clamp_lines(wrap_text(message, iw, font_size), max_lines);
     let h = 2.0 * pad + lines.len() as f32 * LINE_H + 6.0 + btn_h;
     let frame = centered_card(rc, width, h);
     card(p, frame);
@@ -252,7 +290,7 @@ pub(crate) fn too_small(p: &mut Painter, rc: Rect, message: &str, cancel: UiActi
         p.label(
             r(frame.x + pad, frame.y + pad + i as f32 * LINE_H, iw, LINE_H),
             line,
-            11.5,
+            font_size,
             pal.text_secondary,
         );
     }
@@ -315,7 +353,7 @@ pub(crate) fn draw_confirm(p: &mut Painter, area: Rect, confirm: Confirm<'_>) ->
         p.label(
             r(x, y + 6.0 + i as f32 * LINE_H, iw, LINE_H),
             line,
-            11.5,
+            TypeScale::CAPTION.size,
             pal.danger,
         );
     }
@@ -478,12 +516,14 @@ const DENSITIES: [Density; 3] = [
 ];
 
 /// Dessine le voile et le formulaire dans la couche overlay, au-dessus de la page `area`.
-pub(crate) fn draw_form(p: &mut Painter, area: Rect, form: Form<'_>) {
+pub(crate) fn draw_form(p: &mut Painter, area: Rect, form: Form<'_>, dialog_progress: f32) {
+    let progress = dialog_progress.clamp(0.0, 1.0);
     let mut layer = p.layer();
-    scrim(&mut layer, area, 0.0, form.cancel.clone());
+    scrim_alpha(&mut layer, area, 0.0, progress, form.cancel.clone());
+    let after_scrim = layer.hits.len();
     if area.width < 40.0 || area.height < 60.0 {
         // Même le message d'agrandissement ne tient pas : un clic ou Échap annule.
-        p.append_as_overlay(layer);
+        p.append_modal_overlay(layer, after_scrim);
         return;
     }
     let n = form.fields.len() as f32;
@@ -493,61 +533,66 @@ pub(crate) fn draw_form(p: &mut Painter, area: Rect, form: Form<'_>) {
         .iter()
         .find(|d| height(d) <= area.height - 8.0)
         .filter(|_| area.width >= MIN_W);
-    let Some(d) = density else {
-        too_small(
-            &mut layer,
+    let mut card_layer = layer.layer();
+    let frame = match density {
+        None => too_small(
+            &mut card_layer,
             area,
             "Fenêtre trop petite : agrandissez-la pour remplir ce formulaire.",
             form.cancel,
-        );
-        p.append_as_overlay(layer);
-        return;
-    };
-    let h = height(d);
-    let w = CONFIRM_W.min(area.width - 16.0);
-    let frame = r(
-        area.x + (area.width - w) / 2.0,
-        area.y + (area.height - h) / 2.0,
-        w,
-        h,
-    );
-    card(&mut layer, frame);
-    let (x, iw) = (frame.x + d.pad, w - 2.0 * d.pad);
-    let mut y = frame.y + d.pad;
-    title(&mut layer, r(x, y - 4.0, iw, d.title_h), form.title);
-    y += d.title_h;
-    for field in form.fields {
-        let mut placeholder = field.placeholder;
-        if d.label_h > 0.0 {
-            let color = layer.pal.text_secondary;
-            layer.label(
-                r(x, y, iw, d.label_h),
-                &fit_text(field.label, iw, 12.0),
-                12.0,
-                color,
+        ),
+        Some(d) => {
+            let h = height(d);
+            let w = CONFIRM_W.min(area.width - 16.0);
+            let frame = r(
+                area.x + (area.width - w) / 2.0,
+                area.y + (area.height - h) / 2.0,
+                w,
+                h,
             );
-            y += d.label_h;
-        } else {
-            placeholder = field.label;
+            card(&mut card_layer, frame);
+            let (x, iw) = (frame.x + d.pad, w - 2.0 * d.pad);
+            let mut y = frame.y + d.pad;
+            title(&mut card_layer, r(x, y - 4.0, iw, d.title_h), form.title);
+            y += d.title_h;
+            for field in form.fields {
+                let mut placeholder = field.placeholder;
+                if d.label_h > 0.0 {
+                    let color = card_layer.pal.text_secondary;
+                    card_layer.label(
+                        r(x, y, iw, d.label_h),
+                        &fit_text(field.label, iw, TypeScale::CAPTION.size),
+                        TypeScale::CAPTION.size,
+                        color,
+                    );
+                    y += d.label_h;
+                } else {
+                    placeholder = field.label;
+                }
+                text_field(
+                    &mut card_layer,
+                    r(x, y, iw, d.field_h),
+                    field.value,
+                    placeholder,
+                    field.focus,
+                    field.action,
+                );
+                y += d.field_h + d.gap;
+            }
+            buttons(
+                &mut card_layer,
+                frame,
+                d.pad,
+                form.cancel,
+                form.submit,
+                Tone::Accent,
+                None,
+            );
+            frame
         }
-        text_field(
-            &mut layer,
-            r(x, y, iw, d.field_h),
-            field.value,
-            placeholder,
-            field.focus,
-            field.action,
-        );
-        y += d.field_h + d.gap;
-    }
-    buttons(
-        &mut layer,
-        frame,
-        d.pad,
-        form.cancel,
-        form.submit,
-        Tone::Accent,
-        None,
-    );
-    p.append_as_overlay(layer);
+    };
+    card_layer.multiply_alpha(progress);
+    card_layer.translate_visual(0.0, modal_slide_y(area, frame, progress));
+    layer.append(card_layer);
+    p.append_modal_overlay(layer, after_scrim);
 }

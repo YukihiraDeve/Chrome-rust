@@ -35,6 +35,21 @@ pub use window::{
     set_window_frame, set_window_translucent, win_nchittest_resize, WINDOWS_RESIZE_BORDER,
 };
 
+/// Laisse passer (`true`) ou capte (`false`) les clics sur une fenêtre overlay.
+///
+/// Actif sous Windows seulement : ailleurs, `Window::set_cursor_hittest` de winit suffit
+/// et cette fonction ne fait rien.
+pub fn set_overlay_click_through(overlay: &winit::window::Window, click_through: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        windows::set_overlay_click_through(overlay, click_through);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (overlay, click_through);
+    }
+}
+
 /// Thème système courant.
 pub fn detect_system_theme() -> ResolvedTheme {
     #[cfg(target_os = "macos")]
@@ -124,6 +139,51 @@ pub fn downloads_dir() -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Ouvre un fichier local avec l'application par défaut du système.
+pub fn open_file(path: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_file(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::open_file(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        Err("Ouverture de fichier non supportée sur cette plateforme".into())
+    }
+}
+
+/// Révèle un fichier dans le gestionnaire de fichiers (Finder / Explorateur).
+pub fn reveal_in_folder(path: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::reveal_in_folder(path)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::reveal_in_folder(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        Err("Affichage dans le dossier non supporté sur cette plateforme".into())
+    }
+}
+
+/// Argument brut `/select,"chemin"` attendu par l'Explorateur Windows.
+///
+/// `None` si le chemin est vide ou contient un caractère qui permettrait de sortir des
+/// guillemets (`"`, caractère de contrôle).
+pub fn format_explorer_select_arg(path: &str) -> Option<String> {
+    if path.trim().is_empty() || path.chars().any(|c| c == '"' || c.is_control()) {
+        return None;
+    }
+    Some(format!("/select,\"{path}\""))
+}
+
 /// Convertit le thème winit (peut être absent) en `ResolvedTheme`.
 pub fn theme_from_winit(t: Option<winit::window::Theme>) -> ResolvedTheme {
     match t {
@@ -170,6 +230,21 @@ mod tests {
             format_bytes((1.25 * 1024.0 * 1024.0 * 1024.0) as u64),
             "1,25 Go"
         );
+    }
+
+    #[test]
+    fn explorer_select_arg_quotes_only_the_path_and_rejects_unsafe_input() {
+        assert_eq!(
+            format_explorer_select_arg("C:\\Users\\Alice Smith\\rapport (1).pdf").as_deref(),
+            Some("/select,\"C:\\Users\\Alice Smith\\rapport (1).pdf\"")
+        );
+        assert_eq!(
+            format_explorer_select_arg("C:\\Temp\\a.pdf").as_deref(),
+            Some("/select,\"C:\\Temp\\a.pdf\"")
+        );
+        for rejected in ["", "   ", "C:\\a\"b\\f", "C:\\a\nb"] {
+            assert_eq!(format_explorer_select_arg(rejected), None, "{rejected:?}");
+        }
     }
 
     #[test]

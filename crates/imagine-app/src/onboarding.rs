@@ -18,6 +18,38 @@ pub(super) fn save_onboarding_completion(
     Ok(settings)
 }
 
+/// Réglages à publier quand l'utilisateur ferme lui-même l'assistant avant la fin.
+/// `None` si l'assistant est déjà marqué terminé (réouverture depuis les Réglages).
+fn save_onboarding_dismissal(
+    storage: &Storage,
+    settings: &AppSettings,
+) -> StorageResult<Option<AppSettings>> {
+    if settings.onboarding_completed {
+        return Ok(None);
+    }
+    save_onboarding_completion(storage, settings).map(Some)
+}
+
+/// Étape visée par une action de navigation, ou l'étape courante si elle ne s'y applique pas.
+fn onboarding_step_after(step: OnboardingStep, action: &UiAction) -> OnboardingStep {
+    match action {
+        UiAction::OnboardingNext if step != OnboardingStep::Import => step.next(),
+        UiAction::OnboardingSkip if step == OnboardingStep::Import => step.next(),
+        UiAction::OnboardingBack => step.back(),
+        _ => step,
+    }
+}
+
+/// Change d'étape et revient en haut de page ; `false` si l'étape est déjà affichée.
+fn set_onboarding_step(state: &mut OnboardingState, next: OnboardingStep) -> bool {
+    if state.step == next {
+        return false;
+    }
+    state.step = next;
+    state.scroll_y = 0.0;
+    true
+}
+
 impl WindowContext<'_> {
     pub(super) fn open_onboarding(&mut self) -> Result<(), String> {
         if self.win.ui.onboarding.is_some() {
@@ -42,9 +74,11 @@ impl WindowContext<'_> {
         self.win.history_cache = Vec::new();
         self.win.passwords_cache = Vec::new();
         self.win.ui.customize_open = false;
+        self.win.ui.clear_focus();
         self.win.ui.toast = None;
         self.win.toast_until = None;
         self.shared.tabs.hide_webviews(&self.win.browser);
+        self.shared.tabs.invalidate_focus(self.win.window.id());
         imagine_platform::focus_chrome(&self.win.window);
 
         let detected = imagine_storage::detect_installed_browsers();
@@ -76,14 +110,9 @@ impl WindowContext<'_> {
         let Some(state) = self.win.ui.onboarding.as_mut() else {
             return;
         };
-        let next = match action {
-            UiAction::OnboardingNext if state.step != OnboardingStep::Import => state.step.next(),
-            UiAction::OnboardingSkip if state.step == OnboardingStep::Import => state.step.next(),
-            UiAction::OnboardingBack => state.step.back(),
-            _ => state.step,
-        };
-        if state.step != next {
-            state.step = next;
+        let next = onboarding_step_after(state.step, &action);
+        if set_onboarding_step(state, next) {
+            self.win.ui.focused_action = None;
             self.invalidate_onboarding_frame();
         }
     }
@@ -116,6 +145,38 @@ impl WindowContext<'_> {
         state.import_status = None;
     }
 
+    pub(super) fn dismiss_onboarding(&mut self) {
+        let Some(state) = self.win.ui.onboarding.as_ref() else {
+            return;
+        };
+        if state.step == OnboardingStep::Ready {
+            self.finish_onboarding();
+            return;
+        }
+        // Une fermeture explicite vaut fin de l'assistant. Un échec d'écriture ne doit pas
+        // retenir l'utilisateur : l'assistant sera seulement reproposé au prochain lancement.
+        let completed = save_onboarding_dismissal(&self.shared.storage, &self.win.browser.settings)
+            .unwrap_or_else(|e| {
+                tracing::warn!("sauvegarde de la fermeture de l'assistant : {e}");
+                None
+            });
+        self.win.ui.onboarding = None;
+        self.win.ui.clear_focus();
+        if let Some(settings) = completed {
+            self.win.browser.settings = settings;
+            self.publish_settings();
+        }
+        self.win.ui.toast = None;
+        self.win.toast_until = None;
+        self.invalidate_onboarding_frame();
+        self.win.apply_chrome_translucency();
+        if self.win.browser.tabs.is_empty() {
+            self.open_url_in_new_tab(InternalPage::NewTab.url(), now_ms());
+        } else {
+            self.reset_active_tab_ui();
+        }
+    }
+
     pub(super) fn finish_onboarding(&mut self) {
         if !self
             .win
@@ -131,13 +192,16 @@ impl WindowContext<'_> {
                 Ok(settings) => settings,
                 Err(e) => {
                     tracing::warn!("sauvegarde de la fin de l'assistant : {e}");
-                    self.show_toast("Impossible d’enregistrer la fin de l’assistant. Réessayez.");
+                    self.show_error_toast(
+                        "Impossible d’enregistrer la fin de l’assistant. Réessayez.",
+                    );
                     return;
                 }
             };
 
         self.win.browser.settings = settings;
         self.win.ui.onboarding = None;
+        self.win.ui.clear_focus();
         self.invalidate_onboarding_frame();
         self.publish_settings();
         self.win.ui.toast = None;
@@ -157,9 +221,13 @@ impl WindowContext<'_> {
     }
 
     pub(super) fn request_default_browser(&mut self) {
-        let message = imagine_platform::request_default_browser().unwrap_or_else(|e| e);
+        let result = imagine_platform::request_default_browser();
+        let failed = result.is_err();
+        let message = result.unwrap_or_else(|e| e);
         if let Some(state) = self.win.ui.onboarding.as_mut() {
             state.default_browser_status = Some(message);
+        } else if failed {
+            self.show_error_toast(message);
         } else {
             self.show_toast(message);
         }
@@ -168,7 +236,7 @@ impl WindowContext<'_> {
     pub(super) fn toggle_launch_at_login(&mut self) {
         let previous = self.win.browser.settings.launch_at_login;
         if let Err(e) = imagine_platform::set_launch_at_login(!previous) {
-            self.show_toast(e);
+            self.show_error_toast(e);
             return;
         }
 
@@ -177,11 +245,11 @@ impl WindowContext<'_> {
         if let Err(e) = self.shared.storage.save_settings(&settings) {
             tracing::warn!("sauvegarde du lancement à l'ouverture de session : {e}");
             match imagine_platform::set_launch_at_login(previous) {
-                Ok(()) => self.show_toast("Impossible d’enregistrer le réglage de démarrage"),
+                Ok(()) => self.show_error_toast("Impossible d’enregistrer le réglage de démarrage"),
                 Err(e) => {
                     self.win.browser.settings = settings;
                     self.publish_settings();
-                    self.show_toast(format!(
+                    self.show_warning_toast(format!(
                         "Le réglage système a changé, mais sa sauvegarde a échoué. {e}"
                     ));
                 }
@@ -204,7 +272,7 @@ impl WindowContext<'_> {
             }
             Err(e) => {
                 tracing::warn!("import de favoris HTML : {e}");
-                self.show_toast("Impossible d’importer ce fichier de favoris");
+                self.show_error_toast("Impossible d’importer ce fichier de favoris");
             }
         }
     }
@@ -361,7 +429,8 @@ impl WindowContext<'_> {
         };
         self.shared.last_import_report = Some(report);
         if !needs_feedback {
-            state.step = state.step.next();
+            let next = state.step.next();
+            set_onboarding_step(state, next);
             self.invalidate_onboarding_frame();
         }
     }
@@ -378,5 +447,73 @@ impl WindowContext<'_> {
         if let Some(state) = &mut self.win.ui.onboarding {
             state.import_status = Some(message.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_step_returns_to_the_top_of_the_page() {
+        let mut state = OnboardingState {
+            scroll_y: 120.0,
+            ..OnboardingState::default()
+        };
+        let first = state.step;
+        let next = onboarding_step_after(first, &UiAction::OnboardingNext);
+        assert_ne!(next, first);
+        assert!(set_onboarding_step(&mut state, next));
+        assert_eq!((state.step, state.scroll_y), (next, 0.0));
+
+        state.scroll_y = 80.0;
+        let back = onboarding_step_after(state.step, &UiAction::OnboardingBack);
+        assert!(set_onboarding_step(&mut state, back));
+        assert_eq!((state.step, state.scroll_y), (first, 0.0));
+    }
+
+    #[test]
+    fn staying_on_the_same_step_keeps_the_scroll_position() {
+        let mut state = OnboardingState {
+            step: OnboardingStep::Import,
+            scroll_y: 40.0,
+            ..OnboardingState::default()
+        };
+        // « Suivant » ne quitte pas l'étape Import : seuls « Passer » et l'import le font.
+        let next = onboarding_step_after(state.step, &UiAction::OnboardingNext);
+        assert!(!set_onboarding_step(&mut state, next));
+        assert_eq!(state.scroll_y, 40.0);
+    }
+
+    #[test]
+    fn dismissing_the_first_run_assistant_does_not_show_it_again() {
+        let dir =
+            std::env::temp_dir().join(format!("imagine-onboarding-dismiss-{}", std::process::id()));
+        let args = crate::Args::default();
+        let storage = Storage::open_at(&dir).unwrap();
+        let settings = AppSettings {
+            onboarding_completed: false,
+            launch_at_login: true,
+            ..AppSettings::default()
+        };
+        assert!(args.opens_onboarding(storage.has_saved_settings(), false));
+
+        let saved = save_onboarding_dismissal(&storage, &settings)
+            .unwrap()
+            .expect("première fermeture enregistrée");
+        assert!(saved.onboarding_completed);
+        // Déjà terminé : rien à réécrire ni à republier.
+        assert_eq!(save_onboarding_dismissal(&storage, &saved).unwrap(), None);
+        drop(storage);
+
+        let storage = Storage::open_at(&dir).unwrap();
+        let reloaded = storage.load_settings();
+        assert!(
+            reloaded.launch_at_login,
+            "les autres réglages sont conservés"
+        );
+        assert!(!args.opens_onboarding(storage.has_saved_settings(), reloaded.onboarding_completed));
+        drop(storage);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

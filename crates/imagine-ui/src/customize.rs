@@ -4,13 +4,16 @@ use imagine_core::{
     AccentColor, BookmarksBarMode, LayoutMode, ThemeMode, MAX_CHROME_OPACITY, MIN_CHROME_OPACITY,
 };
 use imagine_engine::Rect;
-use imagine_gpu::{Color, FontWeight, Quad, TextAlign};
+use imagine_gpu::{FontWeight, Quad, TextAlign};
 
+use crate::components::{self, ControlState};
 use crate::draw::{r, truncate, Painter};
-use crate::layout::{FrameOutput, RenderInput};
+use crate::layout::{focus_order, FrameOutput, RenderInput};
 use crate::menu::{bookmarks_bar_shortcut, compact_tabs_shortcut};
-use crate::state::UiAction;
+use crate::pages::{append_page_view, page_painter};
+use crate::state::{UiAction, UiState};
 use crate::theme::ThemePalette;
+use crate::tokens::{ControlH, Radius, TypeScale};
 
 pub const CUSTOMIZE_PANEL_W: f32 = 320.0;
 const HEADER_H: f32 = 52.0;
@@ -94,9 +97,17 @@ pub(crate) fn draw_customize(
         BODY_H,
     );
 
-    let mut content = Painter::new(Color::TRANSPARENT, pal, input.ui.hovered_action.clone());
+    let mut content = page_painter(p, input);
     let slider_track = draw_body(&mut content, input, body);
-    append_visible(p, content, view);
+    out.customize_max_scroll_y = limit;
+    out.customize_scroll_viewport = Some(view);
+    out.customize_focus_targets = focus_order(content.hits.iter().cloned());
+    if out.page_scroll_viewport.is_none() {
+        out.page_max_scroll_y = limit;
+        out.page_scroll_viewport = Some(view);
+        out.page_focus_targets = out.customize_focus_targets.clone();
+    }
+    append_page_view(p, content, view);
     if let Some(track) = slider_track {
         let band = r(track.x, track.y - 11.0, track.width, track.height + 22.0);
         if intersection(band, view).height > 0.0 {
@@ -166,13 +177,14 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
             height: 48.0,
         }
     };
-    switch_card(p, at(320.0, 48.0), &[tabs_switch]);
+    switch_card(p, input.ui, at(320.0, 48.0), &[tabs_switch]);
 
     heading(p, at(384.0, 24.0), "Barre d’outils");
     let toolbar = at(414.0, 96.0);
     let disabled = "Disponible en disposition Classique";
     switch_card(
         p,
+        input.ui,
         toolbar,
         &[
             Switch {
@@ -216,7 +228,12 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
     } else {
         bookmarks_bar_shortcut(input.platform)
     };
-    p.label(at(538.0, 16.0), mode_detail, 11.5, pal.text_muted);
+    p.label(
+        at(538.0, 16.0),
+        mode_detail,
+        TypeScale::CAPTION.size,
+        pal.text_muted,
+    );
     segments(
         p,
         at(558.0, 32.0),
@@ -232,6 +249,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
 
     switch_card(
         p,
+        input.ui,
         at(598.0, 62.0),
         &[Switch {
             title: "Transparence de la barre",
@@ -252,6 +270,7 @@ fn draw_body(p: &mut Painter, input: &RenderInput<'_>, body: Rect) -> Option<Rec
     let shortcut_h = if vertical { 62.0 } else { 48.0 };
     switch_card(
         p,
+        input.ui,
         at(newtab_y + 30.0, shortcut_h + 48.0),
         &[
             Switch {
@@ -322,7 +341,11 @@ pub(crate) fn draw_opacity_slider(p: &mut Painter, card: Rect, opacity: u8, enab
             r(inner_x + inner_w - value_w, card.y + 8.0, value_w, 18.0),
             &value_text,
             12.0,
-            if enabled { pal.accent } else { pal.text_muted },
+            if enabled {
+                pal.accent_text
+            } else {
+                pal.text_muted
+            },
             FontWeight::SemiBold,
             TextAlign::Right,
         );
@@ -364,7 +387,7 @@ pub(crate) fn draw_opacity_slider(p: &mut Painter, card: Rect, opacity: u8, enab
             thumb_cy - thumb_r,
             thumb_r * 2.0,
             thumb_r * 2.0,
-            Color::from_hex(0xFFFFFF),
+            pal.surface,
             thumb_r,
         )
         .with_border(
@@ -380,10 +403,15 @@ pub(crate) fn draw_opacity_slider(p: &mut Painter, card: Rect, opacity: u8, enab
 
     let half_w = (inner_w * 0.5 - 4.0).max(0.0);
     if half_w >= 28.0 {
+        let label_size = if half_w >= 68.0 {
+            TypeScale::CAPTION.size
+        } else {
+            11.0
+        };
         p.text_ex(
             r(inner_x, card.y + 56.0, half_w, 16.0),
             "Opaque",
-            11.0,
+            label_size,
             pal.text_muted,
             FontWeight::Regular,
             TextAlign::Left,
@@ -391,7 +419,7 @@ pub(crate) fn draw_opacity_slider(p: &mut Painter, card: Rect, opacity: u8, enab
         p.text_ex(
             r(inner_x + inner_w - half_w, card.y + 56.0, half_w, 16.0),
             "Transparent",
-            11.0,
+            label_size,
             pal.text_muted,
             FontWeight::Regular,
             TextAlign::Right,
@@ -498,7 +526,7 @@ fn draw_accents(p: &mut Painter, input: &RenderInput<'_>, row: Rect) {
         );
         if active && inner.width >= 12.0 {
             let check = if input.theme == imagine_core::ResolvedTheme::Dark {
-                Color::from_hex(0x18181B)
+                p.pal.content_bg
             } else {
                 p.pal.on_accent
             };
@@ -596,10 +624,11 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
         }
         let label_w = (card.width - 10.0).max(0.0);
         if label_w >= 12.0 {
+            let sz = TypeScale::CAPTION.size;
             p.centered(
                 r(card.x + 5.0, card.y + 54.0, label_w, 24.0),
-                &truncate(mode.label(), (label_w / 6.2).max(1.0) as usize),
-                11.5,
+                &crate::pages::fit_label(mode.label(), label_w, sz),
+                sz,
                 pal.text_primary,
                 if selected {
                     FontWeight::SemiBold
@@ -614,7 +643,7 @@ fn draw_layouts(p: &mut Painter, row: Rect, current: LayoutMode) {
 
 fn segments(p: &mut Painter, bar: Rect, enabled: bool, choices: [(&str, UiAction, bool); 3]) {
     let pal = p.pal;
-    p.bordered(bar, pal.content_bg, 8.0, pal.border);
+    p.bordered(bar, pal.content_bg, Radius::MD, pal.border);
     let width = bar.width / 3.0;
     for (i, (label, action, selected)) in choices.into_iter().enumerate() {
         let cell = r(
@@ -629,16 +658,17 @@ fn segments(p: &mut Painter, bar: Rect, enabled: bool, choices: [(&str, UiAction
                 if selected && enabled {
                     pal.accent_soft
                 } else {
-                    pal.surface_hover
+                    pal.state_hover
                 },
-                6.0,
+                Radius::SM,
             );
         }
         if cell.width >= 24.0 {
+            let sz = TypeScale::CAPTION.size;
             p.centered(
                 cell,
-                &truncate(label, ((cell.width - 4.0) / 5.6) as usize),
-                11.5,
+                &crate::pages::fit_label(label, (cell.width - 4.0).max(0.0), sz),
+                sz,
                 if enabled {
                     pal.text_primary
                 } else {
@@ -662,9 +692,9 @@ struct Switch<'a> {
     height: f32,
 }
 
-fn switch_card(p: &mut Painter, card: Rect, switches: &[Switch<'_>]) {
+fn switch_card(p: &mut Painter, ui: &UiState, card: Rect, switches: &[Switch<'_>]) {
     let pal = p.pal;
-    p.bordered(card, pal.content_bg, 10.0, pal.border);
+    p.bordered(card, pal.content_bg, Radius::LG, pal.border);
     let mut y = card.y;
     for (i, switch) in switches.iter().enumerate() {
         let row = r(card.x + 1.0, y, card.width - 2.0, switch.height);
@@ -672,14 +702,18 @@ fn switch_card(p: &mut Painter, card: Rect, switches: &[Switch<'_>]) {
         if i > 0 {
             p.separator_h(row.x, row.y, row.width);
         }
-        if switch.enabled && p.is_hovered(&switch.action) {
+        if switch.enabled && (p.is_pressed(&switch.action) || p.is_hovered(&switch.action)) {
             p.quad(
                 r(row.x + 1.0, row.y + 1.0, row.width - 2.0, row.height - 2.0),
-                pal.surface_hover,
-                8.0,
+                if p.is_pressed(&switch.action) {
+                    pal.state_pressed
+                } else {
+                    pal.state_hover
+                },
+                Radius::MD,
             );
         }
-        let text_w = row.width - 65.0;
+        let text_w = row.width - 68.0;
         let primary = if switch.enabled {
             pal.text_primary
         } else {
@@ -694,26 +728,33 @@ fn switch_card(p: &mut Painter, card: Rect, switches: &[Switch<'_>]) {
             .chain(switch.detail.lines())
             .enumerate()
         {
-            let font = if line == 0 { 12.5 } else { 11.5 };
+            let font = if line == 0 {
+                12.5
+            } else {
+                TypeScale::CAPTION.size
+            };
             if text_w > font {
-                let max_chars = (text_w / (font * 0.49)) as usize;
-                let text = truncate(text, max_chars);
+                let text = crate::pages::fit_label(text, text_w, font);
                 p.label(
-                    r(row.x + 12.0, row.y + 7.0 + line as f32 * 15.0, text_w, 17.0),
+                    r(row.x + 12.0, row.y + 7.0 + line as f32 * 16.0, text_w, 17.0),
                     &text,
                     font,
                     if line == 0 { primary } else { secondary },
                 );
             }
         }
-        if row.width >= 58.0 {
+        if row.width >= ControlH::SWITCH_W + 20.0 {
             let track = r(
-                row.x + row.width - 49.0,
-                row.y + (row.height - 22.0) / 2.0,
-                38.0,
-                22.0,
+                row.x + row.width - 12.0 - ControlH::SWITCH_W,
+                row.y + (row.height - ControlH::SWITCH_H) * 0.5,
+                ControlH::SWITCH_W,
+                ControlH::SWITCH_H,
             );
-            draw_switch(p, track, switch.value, switch.enabled);
+            let switch_t = ui
+                .motion
+                .toggle_value(switch.action.anim_tag(), switch.value);
+            let state = ControlState::from_ui(ui, &switch.action, false, !switch.enabled);
+            components::toggle_switch(p, track, switch_t, state, None);
         }
         if switch.enabled {
             p.hit(row, switch.action.clone());
@@ -721,31 +762,14 @@ fn switch_card(p: &mut Painter, card: Rect, switches: &[Switch<'_>]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn draw_switch(p: &mut Painter, track: Rect, value: bool, enabled: bool) {
-    let pal = p.pal;
-    let on = enabled && value;
-    let fill = if on {
-        pal.accent_bright
-    } else if enabled {
-        pal.text_muted
+    let state = if enabled {
+        ControlState::normal()
     } else {
-        pal.border_strong
+        ControlState::disabled()
     };
-    let pad = 2.0_f32.min(track.height * 0.2);
-    let knob = (track.height - 2.0 * pad).max(4.0);
-    let knob_x = if on {
-        track.x + track.width - pad - knob
-    } else {
-        track.x + pad
-    };
-    p.quad(track, fill, track.height * 0.5);
-    // Graphite sombre a une piste active presque blanche : le curseur y prend la couleur `on_accent`.
-    let knob_color = if on {
-        pal.on_accent
-    } else {
-        Color::from_hex(0xFFFFFF)
-    };
-    p.quad(r(knob_x, track.y + pad, knob, knob), knob_color, knob * 0.5);
+    components::toggle_switch(p, track, if value { 1.0 } else { 0.0 }, state, None);
 }
 
 fn intersection(a: Rect, b: Rect) -> Rect {
@@ -759,34 +783,6 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     )
 }
 
-fn append_visible(p: &mut Painter, content: Painter, view: Rect) {
-    for mut quad in content.list.quads {
-        let visible = intersection(r(quad.x, quad.y, quad.width, quad.height), view);
-        if visible.width > 0.0 && visible.height > 0.0 {
-            quad.x = visible.x;
-            quad.y = visible.y;
-            quad.width = visible.width;
-            quad.height = visible.height;
-            p.push_quad(quad);
-        }
-    }
-    for mut text in content.list.texts {
-        if text.x >= view.x && text.y >= view.y && text.y + text.max_height <= view.y + view.height
-        {
-            text.max_width = text.max_width.min(view.x + view.width - text.x);
-            if text.max_width > 0.0 {
-                p.list.push_text(text);
-            }
-        }
-    }
-    for hit in content.hits {
-        let visible = intersection(hit.rect, view);
-        if visible.width > 0.0 && visible.height > 0.0 {
-            p.hit(visible, hit.action);
-        }
-    }
-}
-
 #[cfg(test)]
 mod mission_c_tests {
     use imagine_core::{
@@ -797,12 +793,19 @@ mod mission_c_tests {
     use super::customize_scroll_limit;
     use crate::layout::{build_frame, PageData, RenderInput};
     use crate::state::{PlatformChrome, UiAction, UiState};
+    use crate::tokens::ControlH;
 
     #[test]
     fn switch_knob_stays_visible_on_its_track_for_every_theme_and_accent() {
         use crate::draw::{r, Painter};
         use crate::theme::ThemePalette;
 
+        let blend_over = |fg: imagine_gpu::Color, bg: imagine_gpu::Color| imagine_gpu::Color {
+            r: fg.r * fg.a + bg.r * (1.0 - fg.a),
+            g: fg.g * fg.a + bg.g * (1.0 - fg.a),
+            b: fg.b * fg.a + bg.b * (1.0 - fg.a),
+            a: 1.0,
+        };
         let luminance = |color: imagine_gpu::Color| {
             let [r, g, b, _] = color.to_linear_rgba();
             0.2126 * r + 0.7152 * g + 0.0722 * b
@@ -812,11 +815,18 @@ mod mission_c_tests {
                 let pal = ThemePalette::for_theme_and_accent(theme, accent);
                 for on in [true, false] {
                     let mut p = Painter::new(imagine_gpu::Color::TRANSPARENT, pal, None);
-                    super::draw_switch(&mut p, r(0.0, 0.0, 38.0, 22.0), on, true);
+                    super::draw_switch(
+                        &mut p,
+                        r(0.0, 0.0, ControlH::SWITCH_W, ControlH::SWITCH_H),
+                        on,
+                        true,
+                    );
                     let [track, knob] = &p.list.quads[..] else {
                         panic!("un interrupteur est une piste et un curseur");
                     };
-                    let (a, b) = (luminance(track.fill), luminance(knob.fill));
+                    let track_bg = blend_over(track.fill, pal.surface);
+                    let knob_fg = blend_over(knob.fill, track_bg);
+                    let (a, b) = (luminance(track_bg), luminance(knob_fg));
                     let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
                     assert!(ratio >= 3.0, "{theme:?}/{accent:?}/{on} : {ratio:.2}:1");
                 }

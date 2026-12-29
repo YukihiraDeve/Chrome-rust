@@ -264,7 +264,26 @@ fn text_area_layout(span: &TextSpan, scale: f32) -> (f32, f32, TextBounds) {
         right: (left + (span.max_width * scale).ceil().max(0.0) + spill) as i32,
         bottom: (top + (span.max_height * scale).ceil().max(0.0)) as i32,
     };
+    let bounds = match span.clip_rect {
+        Some(clip) => clip_text_bounds(bounds, clip, scale),
+        None => bounds,
+    };
     (left, top, bounds)
+}
+
+/// Intersection de `bounds` (pixels physiques) avec `clip` (`[x, y, largeur, hauteur]` logiques).
+/// Une intersection nulle donne des bornes vides, jamais inversées.
+fn clip_text_bounds(bounds: TextBounds, clip: [f32; 4], scale: f32) -> TextBounds {
+    let [x, y, w, h] = clip;
+    let edge = |v: f32| (v * scale).round() as i32;
+    let left = bounds.left.max(edge(x));
+    let top = bounds.top.max(edge(y));
+    TextBounds {
+        left,
+        top,
+        right: bounds.right.min(edge(x + w.max(0.0))).max(left),
+        bottom: bounds.bottom.min(edge(y + h.max(0.0))).max(top),
+    }
 }
 
 fn pick_alpha(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::CompositeAlphaMode {
@@ -1013,6 +1032,32 @@ mod tests {
     }
 
     #[test]
+    fn text_clip_intersects_bounds_in_physical_pixels_without_moving_the_origin() {
+        let base = TextSpan::new(10.0, 8.0, 100.0, 20.0, "abc", 13.0, Color::TRANSPARENT);
+        assert_eq!(base.clip_rect, None);
+        let edges = |span: &TextSpan, scale: f32| {
+            let (left, top, b) = text_area_layout(span, scale);
+            ((left, top), (b.left, b.top, b.right, b.bottom))
+        };
+        for (clip, scale, expected) in [
+            // Découpe intérieure, à 2x puis à une échelle fractionnaire.
+            ([20.0, 10.0, 30.0, 8.0], 2.0, (40, 20, 100, 36)),
+            ([20.5, 10.0, 30.0, 8.0], 1.25, (26, 13, 63, 23)),
+            // Une découpe plus grande que le texte ne l'agrandit pas.
+            ([0.0, 0.0, 500.0, 500.0], 2.0, (20, 16, 220, 56)),
+            // Aucune intersection ou découpe négative : bornes vides, jamais inversées.
+            ([300.0, 8.0, 40.0, 20.0], 2.0, (600, 16, 600, 56)),
+            ([0.0, 0.0, 5.0, 5.0], 2.0, (20, 16, 20, 16)),
+            ([20.0, 10.0, -4.0, -4.0], 2.0, (40, 20, 40, 20)),
+        ] {
+            let clipped = base.clone().with_clip(clip[0], clip[1], clip[2], clip[3]);
+            let (origin, bounds) = edges(&clipped, scale);
+            assert_eq!(bounds, expected, "découpe {clip:?} à {scale}x");
+            assert_eq!(origin, edges(&base, scale).0, "l'origine du texte a bougé");
+        }
+    }
+
+    #[test]
     fn ui_sans_serif_selection_uses_candidate_order_and_ignores_case() {
         let available = ["Helvetica Neue", "sf pro TEXT"];
         let candidates = [".SF NS", "SF Pro Text", "Helvetica Neue"];
@@ -1108,6 +1153,40 @@ mod tests {
         let mut slots = Vec::new();
         prepare_text_slots(font_system, &mut slots, list, scale);
         layouts(&slots, list)
+    }
+
+    #[test]
+    fn animating_position_alpha_and_clip_for_60_frames_never_reshapes_text() {
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 96);
+        let mut fs = FontSystem::new();
+        let mut slots = Vec::new();
+        for scale in [1.25, 2.0] {
+            slots.clear();
+            let rest = sample_list();
+            assert_eq!(prepare_text_slots(&mut fs, &mut slots, &rest, scale), 4);
+            let shaped = layouts(&slots, &rest);
+            let mut seen = std::collections::HashSet::new();
+            for frame in 0..60 {
+                let t = frame as f32 / 59.0;
+                let mut list = rest.clone();
+                for span in list.texts.iter_mut().chain(&mut list.overlay_texts) {
+                    span.x += 24.0 * t;
+                    span.y -= 12.0 * t;
+                    span.color.a = t;
+                    span.clip_rect = Some([span.x, span.y, 180.0 * t, 40.0]);
+                }
+                let reshaped = prepare_text_slots(&mut fs, &mut slots, &list, scale);
+                assert_eq!(reshaped, 0, "image {frame} à {scale}x : texte refaçonné");
+                assert_eq!(
+                    layouts(&slots, &list),
+                    shaped,
+                    "image {frame} à {scale}x : mise en page modifiée"
+                );
+                let (left, top, b) = text_area_layout(&list.texts[0], scale);
+                seen.insert((left as i32, top as i32, b.right));
+            }
+            assert!(seen.len() > 30, "l'animation n'a pas atteint les bornes");
+        }
     }
 
     #[test]
